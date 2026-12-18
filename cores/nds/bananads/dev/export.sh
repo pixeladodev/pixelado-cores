@@ -17,7 +17,7 @@ TREE=${PIXELADO_CORE_DEV_TREE:-$ROOT/.cache/dev}
 CHECK=0; [ "${1:-}" = --check ] && CHECK=1
 export LC_COLLATE=C
 B=$TREE/bananads M=$TREE/melonds
-[ -d "$B/.git" ] && [ -d "$M/.git" ] || { echo "dev/export.sh: no tree in $TREE (dev/tree.sh)" >&2; exit 1; }
+[ -e "$B/.git" ] && [ -e "$M/.git" ] || { echo "dev/export.sh: no tree in $TREE (dev/tree.sh)" >&2; exit 1; }  # -e, not -d: a git worktree has a .git file
 g() { git -C "$1" -c core.abbrev=7 "${@:2}"; }
 for r in "$B" "$M"; do
     if [ -n "$(g "$r" status --porcelain)" ]; then

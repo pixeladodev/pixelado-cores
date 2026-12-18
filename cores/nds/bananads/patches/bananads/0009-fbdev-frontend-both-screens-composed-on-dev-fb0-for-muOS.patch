@@ -1,0 +1,1780 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] fbdev frontend: both screens composed on /dev/fb0 for muOS
+
+frontend=fbdev for panels without DRM/KMS (the H700 under muOS): the two DS screens composed by the CPU on /dev/fb0 (double buffer with pan, the saved frame and mode restored on exit), the pad from evdev in muOS-Keys order, a virtual cursor on the right stick for the stylus, ALSA through the default PCM, and the engine thread publishing into a one-frame-deep queue. The in-game menu is Pixelado Party's over party.fd when Party runs the engine (ceding the screen means not presenting), and BananaDS's own menu on one panel otherwise.
+
+The screen layouts are Stream's Pantallas (top, bottom, stacked, side and the four PiP corners, same names and order), offered to Party's menu over party.fd (OPT/CMD screen.layout) and cycled with L3. The menu's volume goes to the ALSA mixer control muOS drives and its brightness to the dispdbg setbl console muOS uses, restored on close. Without /etc/machine-id (muOS), the DS's MAC is derived from this handheld's wireless MAC (then a persisted id in our data folder), so two consoles never share it and the firmware dump is untouched.
+---
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 2cb52c7..5aadeb2 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -18,6 +18,8 @@ option(BANANADS_LAN "Local wireless between two handhelds over the network (need
+ # The handheld frontend (frontend=kms: both screens on the panels through DRM/KMS, evdev input; needs libdrm): auto
+ # builds it when libdrm is there, ON requires it (BananaLinux's package), OFF leaves it out.
+ set(BANANADS_KMS "auto" CACHE STRING "The KMS frontend: auto, ON or OFF")
++# The fbdev frontend (frontend=fbdev: one /dev/fb0 panel, no DRM/KMS; muOS on the H700). OFF leaves it out.
++option(BANANADS_FBDEV "The fbdev frontend (a single /dev/fb0 panel)" OFF)
+ set(BANANADS_MELONDS_DIR "" CACHE PATH "A melonDS checkout to build against instead of the pinned one")
+ set(BANANADS_JIT "melonds" CACHE STRING "The CPU recompiler on aarch64: melonds (melonDS's) or banana (BananaJIT, docs/JIT.md)")
+ 
+@@ -288,6 +290,13 @@ if(DRM_FOUND AND BANANADS_KMS)
+     target_sources(bananads PRIVATE src/compoverlay.cpp src/third_party/bcomp/bovl.c)
+     target_link_libraries(bananads PRIVATE rcheevos ${CMAKE_DL_LIBS})
+ endif()
++if(BANANADS_FBDEV)
++    target_sources(bananads PRIVATE src/frontend_fbdev.cpp)
++    target_compile_definitions(bananads PRIVATE BANANADS_FBDEV=1)
++    if(NOT (DRM_FOUND AND BANANADS_KMS))
++        target_sources(bananads PRIVATE src/cpugov.cpp src/menu.c src/lang.c)
++    endif()
++endif()
+ if(BANANADS_ALSA)
+     pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)
+     target_sources(bananads PRIVATE src/alsa.cpp src/stretch.cpp)
+diff --git a/bananads/src/frontend.h b/bananads/src/frontend.h
+index 8d9ac9e..4555ccf 100644
+--- a/bananads/src/frontend.h
++++ b/bananads/src/frontend.h
+@@ -22,6 +22,12 @@ int run_sdl(Emu& emu, const Config& cfg);
+ int run_kms(Emu& emu, const Config& cfg);
+ #endif
+ 
++#ifdef BANANADS_FBDEV
++// The single-panel handheld path (muOS): both screens composed on /dev/fb0, evdev pad, ALSA sound
++// (frontend_fbdev.cpp). The menu is Pixelado Party's when it runs us, our own (menu.c, one panel) otherwise.
++int run_fbdev(Emu& emu, const Config& cfg);
++#endif
++
+ #ifdef BANANADS_ALSA
+ // Sound out and the microphone in through ALSA, on their own threads (audio.out_device, mic.device).
+ struct Alsa;
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+new file mode 100644
+index 0000000..8967542
+--- /dev/null
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -0,0 +1,1402 @@
++// frontend=fbdev: the handheld path for panels without DRM/KMS (muOS on the H700: a single /dev/fb0).
++// Both DS screens are composed into one frame by the CPU and presented on the framebuffer (double buffer
++// with pan where the driver has room, overwritten in place where it has not); the pad is evdev in muOS-Keys
++// order (the same virtual device Pixelado Party's fbdev frontend reads); a virtual cursor on the right
++// stick stands in for the stylus on a panel without touch. The emulator runs on its own thread paced at
++// the DS rate and publishes into a one-frame-deep queue (the newest frame wins), as frontend=kms does with
++// its presenter; this thread reads the pad, composes and presents. There is no DRM master to drop for
++// Pixelado Party's menu: dropping it here means not presenting while Party has the screen (partyctl).
++//
++// Settings (bananads.conf / --set): fbdev.device (/dev/fb0), fbdev.layout (top | bottom |
++// stacked | side | pip-tl | pip-tr | pip-bl | pip-br, Stream's names and order),
++// fbdev.menu (startselect | l3 | mode: the button that opens the in-game menu), fbdev.swap
++// (r3 | l3 | none: swap the screens), fbdev.layout_button (l3 | r3 | none: cycle the layout),
++// fbdev.cursor (rstick | lstick | off), fbdev.cursor_button (a | b | x | y: held, it presses the stylus
++// at the cursor), fbdev.stats (log every N presented frames).
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <dirent.h>
++#include <fcntl.h>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <linux/fb.h>
++#include <linux/input.h>
++#include <poll.h>
++#include <sched.h>
++#include <signal.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "Platform.h"
++#include "config.h"
++#include "cpugov.h"
++#include "emu.h"
++#include "frontend.h"
++#include "menu.h"
++#include "partyctl.h"
++#include "ra.h"
++#ifdef BANANADS_ALSA
++#include <alsa/asoundlib.h>
++#endif
++
++using melonDS::Platform::Log;
++using melonDS::Platform::LogLevel;
++
++namespace bananads {
++
++#ifndef BANANADS_KMS
++// RetroAchievements (ra.c) is compiled with the KMS frontend; menu.c reads its progress through these
++// two, so a build with the menu but without KMS links stubs: no achievements, no pop-ups (the menu hides
++// the row when ra_progress says none).
++extern "C" int ra_progress(unsigned* unlocked, unsigned* total) {
++    if (unlocked) *unlocked = 0;
++    if (total) *total = 0;
++    return 0;
++}
++extern "C" int ra_recent(ra_recent_t*, int) { return 0; }
++#endif
++
++namespace {
++
++std::atomic<bool> g_quit{false};
++std::atomic<bool> g_save{false};  // SIGUSR1: the quit writes the resume state, resume.on_quit or not
++void on_signal(int) { g_quit = true; }
++void on_save_quit(int) { g_save = true; g_quit = true; }
++
++long long now_us() {
++    timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
++}
++long long now_ms() { return now_us() / 1000; }
++
++// --- the framebuffer (the same contract as Pixelado Party's linux-fbdev frontend): save the mode and
++// the frame as found, hand them back on close, also after a signal (the pan survives close()).
++struct Fb {
++    int fd = -1;
++    int w = 0, h = 0, bpp = 0, line = 0;
++    size_t map_size = 0;
++    uint8_t* map = nullptr;
++    bool can_pan = false;
++    int pan_y = 0;  // the displayed half now (0 or h)
++    fb_var_screeninfo saved_var {};
++    bool have_saved = false;
++    std::vector<uint8_t> saved_frame;
++
++    bool open(const std::string& path) {
++        fd = ::open(path.c_str(), O_RDWR);
++        if (fd < 0) { Log(LogLevel::Error, "[fbdev] %s: %s\n", path.c_str(), strerror(errno)); return false; }
++        fb_var_screeninfo var {};
++        fb_fix_screeninfo fix {};
++        if (ioctl(fd, FBIOGET_VSCREENINFO, &var) < 0 || ioctl(fd, FBIOGET_FSCREENINFO, &fix) < 0) {
++            Log(LogLevel::Error, "[fbdev] geometry ioctl: %s\n", strerror(errno));
++            ::close(fd);
++            fd = -1;
++            return false;
++        }
++        w = var.xres; h = var.yres; bpp = var.bits_per_pixel; line = fix.line_length;
++        if (w <= 0 || h <= 0 || (bpp != 32 && bpp != 16)) {
++            Log(LogLevel::Error, "[fbdev] unsupported panel %dx%d at %d bpp\n", w, h, bpp);
++            ::close(fd);
++            fd = -1;
++            return false;
++        }
++        map_size = fix.smem_len > 0 ? (size_t)fix.smem_len : (size_t)line * (size_t)var.yres_virtual;
++        void* p = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        if (p == MAP_FAILED) {
++            Log(LogLevel::Error, "[fbdev] mmap: %s\n", strerror(errno));
++            ::close(fd);
++            fd = -1;
++            return false;
++        }
++        map = (uint8_t*)p;
++        can_pan = var.yres_virtual >= 2 * (unsigned)h;
++        saved_var = var;
++        have_saved = true;
++        pan_y = var.yoffset >= (unsigned)h ? h : 0;
++        const size_t visible = var.yres_virtual > 0 ? (size_t)line * var.yres_virtual : map_size;
++        saved_frame.assign(map, map + std::min(visible, map_size));
++        // present into the half that is not on screen
++        if (can_pan) pan_y = pan_y == 0 ? h : 0;
++        Log(LogLevel::Info, "[fbdev] panel %dx%d, %d bpp, line %d, pan %s\n", w, h, bpp, line, can_pan ? "yes" : "no");
++        return true;
++    }
++
++    // the not-yet-displayed buffer's start (compose straight into it: saves the shadow pass)
++    uint8_t* back_bits() { return map + (size_t)(can_pan ? pan_y : 0) * (size_t)line; }
++    void pan_to_back() {
++        if (!can_pan) return;
++        const int off = pan_y;
++        fb_var_screeninfo var {};
++        bool panned = false;
++        if (ioctl(fd, FBIOGET_VSCREENINFO, &var) == 0) {
++            var.yoffset = off;
++            panned = ioctl(fd, FBIOPAN_DISPLAY, &var) == 0 || ioctl(fd, FBIOPUT_VSCREENINFO, &var) == 0;
++        }
++        if (panned) pan_y = off == 0 ? h : 0;
++    }
++
++    void present(const uint32_t* shadow) {
++        const int off = can_pan ? pan_y : 0;
++        uint8_t* base = map + (size_t)off * (size_t)line;
++        if (bpp == 32) {
++            for (int y = 0; y < h; y++)
++                memcpy(base + (size_t)y * line, shadow + (size_t)y * w, (size_t)w * 4);
++        } else {  // RGB565
++            for (int y = 0; y < h; y++) {
++                uint16_t* dst = (uint16_t*)(base + (size_t)y * line);
++                const uint32_t* src = shadow + (size_t)y * w;
++                for (int x = 0; x < w; x++) {
++                    const uint32_t c = src[x];
++                    dst[x] = (uint16_t)((((c >> 16) & 0xF8) << 8) | (((c >> 8) & 0xF8) << 3) | ((c & 0xF8) >> 3));
++                }
++            }
++        }
++        pan_to_back();
++    }
++
++    void close() {
++        if (map && !saved_frame.empty())
++            memcpy(map, saved_frame.data(), std::min(saved_frame.size(), map_size));
++        if (fd >= 0 && have_saved) {
++            ioctl(fd, FBIOPUT_VSCREENINFO, &saved_var);
++            int crt = 0;
++            ioctl(fd, FBIO_WAITFORVSYNC, &crt);  // best-effort: some drivers lack it
++        }
++        if (map) munmap(map, map_size);
++        if (fd >= 0) ::close(fd);
++        map = nullptr;
++        fd = -1;
++    }
++};
++
++// --- input: every pad/touch evdev device, merged. muOS-Keys order (verified on the RG34XXSP:
++// A BTN_SOUTH, B BTN_EAST, X BTN_NORTH, Y BTN_WEST, L1 BTN_TL, R1 BTN_TR, L2 BTN_TL2, R2 BTN_TR2,
++// Start BTN_START, Select BTN_SELECT; D-pad and sticks are ABS_HAT0X/Y and ABS_X/Y + ABS_RX/RY).
++struct Dev {
++    int fd = -1;
++    bool touch = false, has_hat = false, has_lstick = false, has_rstick = false;
++    bool btn[KEY_MAX] = {};
++    int hatx = 0, haty = 0;
++    int lx = 0, ly = 0, rx = 0, ry = 0;
++    int lxc = 0, lyc = 0, lxt = 0, lyt = 0;  // left stick centre/threshold
++    int rxc = 0, ryc = 0, rxt = 0, ryt = 0;
++    int tx = 0, ty = 0, tminx = 0, tmaxx = 0, tminy = 0, tmaxy = 0;
++    bool tdown = false;
++};
++
++bool bit_on(int fd, int type, int code) {
++    unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1] = {};
++    if (ioctl(fd, EVIOCGBIT(type, sizeof bits), bits) < 0) return false;
++    return (bits[code / (8 * (int)sizeof(long))] >> (code % (8 * (int)sizeof(long)))) & 1UL;
++}
++
++struct Input {
++    std::vector<Dev> devs;
++    // merged state, recomputed by read_all()
++    bool btn[KEY_MAX] = {};
++    int hatx = 0, haty = 0;
++    bool has_rstick = false;
++    float rstick_x = 0, rstick_y = 0;  // -1..1 after the deadzone
++    float lstick_x = 0, lstick_y = 0;
++    bool touch_down = false;
++    int touch_px = 0, touch_py = 0;  // raw touch axes of the first touch device
++
++    bool discover() {
++        DIR* d = opendir("/dev/input");
++        if (!d) return false;
++        dirent* e;
++        while ((e = readdir(d)) != nullptr) {
++            if (strncmp(e->d_name, "event", 5) != 0) continue;
++            char path[320];
++            snprintf(path, sizeof path, "/dev/input/%s", e->d_name);
++            const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
++            if (fd < 0) continue;
++            Dev dv;
++            dv.fd = fd;
++            dv.touch = bit_on(fd, EV_ABS, ABS_MT_POSITION_X) || bit_on(fd, EV_KEY, BTN_TOUCH);
++            dv.has_hat = bit_on(fd, EV_ABS, ABS_HAT0X) || bit_on(fd, EV_ABS, ABS_HAT0Y);
++            dv.has_lstick = bit_on(fd, EV_ABS, ABS_X) && bit_on(fd, EV_ABS, ABS_Y);
++            dv.has_rstick = bit_on(fd, EV_ABS, ABS_RX) && bit_on(fd, EV_ABS, ABS_RY);
++            auto axes = [&](int cx, int cy, int& ax, int& ay, int& acx, int& acy, int& atx, int& aty) {
++                input_absinfo ix {}, iy {};
++                ioctl(fd, EVIOCGABS(cx), &ix);
++                ioctl(fd, EVIOCGABS(cy), &iy);
++                ax = ix.value; ay = iy.value;
++                acx = (ix.minimum + ix.maximum) / 2; acy = (iy.minimum + iy.maximum) / 2;
++                atx = (ix.maximum - ix.minimum) / 8; aty = (iy.maximum - iy.minimum) / 8;
++            };
++            if (dv.has_lstick) axes(ABS_X, ABS_Y, dv.lx, dv.ly, dv.lxc, dv.lyc, dv.lxt, dv.lyt);
++            if (dv.has_rstick) axes(ABS_RX, ABS_RY, dv.rx, dv.ry, dv.rxc, dv.ryc, dv.rxt, dv.ryt);
++            if (dv.touch) {
++                input_absinfo ix {}, iy {};
++                const int cx = bit_on(fd, EV_ABS, ABS_MT_POSITION_X) ? ABS_MT_POSITION_X : ABS_X;
++                const int cy = bit_on(fd, EV_ABS, ABS_MT_POSITION_Y) ? ABS_MT_POSITION_Y : ABS_Y;
++                ioctl(fd, EVIOCGABS(cx), &ix);
++                ioctl(fd, EVIOCGABS(cy), &iy);
++                dv.tminx = ix.minimum; dv.tmaxx = ix.maximum;
++                dv.tminy = iy.minimum; dv.tmaxy = iy.maximum;
++            }
++            devs.push_back(dv);
++            if (devs.size() >= 16) break;
++        }
++        closedir(d);
++        Log(LogLevel::Info, "[fbdev] %zu input devices\n", devs.size());
++        return !devs.empty();
++    }
++
++    static float stick_norm(int v, int center, int thresh, int half_hint) {
++        (void)half_hint;
++        const int d = v - center;
++        if (d >= -thresh && d <= thresh) return 0.0f;
++        const float n = thresh > 0 ? (float)(d > 0 ? d - thresh : d + thresh) / (float)thresh : 0.0f;
++        // thresh is a quarter of the half-range: scale so full deflection is ~1
++        return std::clamp(n / 3.0f, -1.0f, 1.0f);
++    }
++
++    void read_all() {
++        input_event ev[64];
++        for (auto& dv : devs) {
++            ssize_t n;
++            while ((n = read(dv.fd, ev, sizeof ev)) > 0) {
++                for (int j = 0; j < n / (int)sizeof(input_event); j++) {
++                    const input_event& x = ev[j];
++                    if (x.type == EV_KEY && x.code < KEY_MAX) dv.btn[x.code] = x.value != 0;
++                    else if (x.type == EV_ABS) {
++                        switch (x.code) {
++                            case ABS_HAT0X: dv.hatx = x.value; break;
++                            case ABS_HAT0Y: dv.haty = x.value; break;
++                            case ABS_X: dv.lx = x.value; if (dv.touch) dv.tx = x.value; break;
++                            case ABS_Y: dv.ly = x.value; if (dv.touch) dv.ty = x.value; break;
++                            case ABS_RX: dv.rx = x.value; break;
++                            case ABS_RY: dv.ry = x.value; break;
++                            case ABS_MT_POSITION_X: dv.tx = x.value; break;
++                            case ABS_MT_POSITION_Y: dv.ty = x.value; break;
++                            case ABS_MT_TRACKING_ID:
++                                if (dv.touch) dv.tdown = x.value >= 0;
++                                break;
++                            default: break;
++                        }
++                        if (dv.touch && x.code == BTN_TOUCH) dv.tdown = x.value != 0;
++                    }
++                }
++            }
++        }
++        // merge
++        memset(btn, 0, sizeof btn);
++        hatx = haty = 0;
++        has_rstick = false;
++        lstick_x = lstick_y = rstick_x = rstick_y = 0;
++        touch_down = false;
++        for (const auto& dv : devs) {
++            if (dv.touch) {
++                if ((dv.tdown || dv.btn[BTN_TOUCH]) && !touch_down) {
++                    touch_down = true;
++                    touch_px = dv.tmaxx > dv.tminx ? (dv.tx - dv.tminx) * 100000 / (dv.tmaxx - dv.tminx + 1) : dv.tx;
++                    touch_py = dv.tmaxy > dv.tminy ? (dv.ty - dv.tminy) * 100000 / (dv.tmaxy - dv.tminy + 1) : dv.ty;
++                }
++                continue;
++            }
++            for (int c = 0; c < KEY_MAX; c++) if (dv.btn[c]) btn[c] = true;
++            if (dv.hatx) hatx = dv.hatx;
++            if (dv.haty) haty = dv.haty;
++            if (dv.has_lstick) {
++                lstick_x = stick_norm(dv.lx, dv.lxc, dv.lxt, 0);
++                lstick_y = stick_norm(dv.ly, dv.lyc, dv.lyt, 0);
++            }
++            if (dv.has_rstick && !has_rstick) {
++                has_rstick = true;
++                rstick_x = stick_norm(dv.rx, dv.rxc, dv.rxt, 0);
++                rstick_y = stick_norm(dv.ry, dv.ryc, dv.ryt, 0);
++            }
++        }
++    }
++
++    bool down(int code) const { return code >= 0 && code < KEY_MAX && btn[code]; }
++
++    // the DS buttons (muOS-Keys order) plus the D-pad (hat or left stick)
++    uint32_t ds_keys() const {
++        uint32_t k = 0;
++        if (down(BTN_SOUTH) || down(KEY_ENTER)) k |= KeyA;
++        if (down(BTN_EAST) || down(KEY_ESC) || down(KEY_BACKSPACE)) k |= KeyB;
++        if (down(BTN_SELECT)) k |= KeySelect;
++        if (down(BTN_START)) k |= KeyStart;
++        if (down(BTN_TR)) k |= KeyR;
++        if (down(BTN_TL)) k |= KeyL;
++        if (down(BTN_NORTH)) k |= KeyX;
++        if (down(BTN_WEST)) k |= KeyY;
++        if (hatx < 0 || lstick_x < -0.01f) k |= KeyLeft;
++        if (hatx > 0 || lstick_x > 0.01f) k |= KeyRight;
++        if (haty < 0 || lstick_y < -0.01f) k |= KeyUp;
++        if (haty > 0 || lstick_y > 0.01f) k |= KeyDown;
++        return k;
++    }
++
++    bool menu_combo(const std::string& how) const {
++        if (how == "l3") return down(BTN_THUMBL);
++        if (how == "mode") return down(BTN_MODE);
++        return down(BTN_START) && down(BTN_SELECT);  // startselect (default)
++    }
++};
++
++// --- layouts: where each DS screen goes on the panel -------------------------------------------
++struct Rect { int x = 0, y = 0, w = 0, h = 0; };
++Rect fit43(int cw, int ch) {  // the largest 4:3 rect inside cw x ch, centred in it
++    int w = cw, h = w * 3 / 4;
++    if (h > ch) { h = ch; w = h * 4 / 3; }
++    return {(cw - w) / 2, (ch - h) / 2, w, h};
++}
++Rect place(int ox, int oy, Rect r) { return {ox + r.x, oy + r.y, r.w, r.h}; }
++
++// The layouts, in the order Pixelado Stream offers them in Emulator > Screens
++// (remote/libs/ui-screens ui_emulation.cpp): top, bottom, stacked, side, then the
++// four PiP corners. The ids are the same strings Stream stores.
++enum Layout {
++    LAY_TOP, LAY_BOTTOM, LAY_STACKED, LAY_SIDE,
++    LAY_PIP_TL, LAY_PIP_TR, LAY_PIP_BL, LAY_PIP_BR, LAY_COUNT
++};
++const char* const kLayoutNames[LAY_COUNT] = {
++    "top", "bottom", "stacked", "side", "pip-tl", "pip-tr", "pip-bl", "pip-br"};
++int layout_parse(const std::string& s) {
++    for (int i = 0; i < LAY_COUNT; i++)
++        if (s == kLayoutNames[i]) return i;
++    if (s == "stack") return LAY_STACKED;  // (the names this frontend used first)
++    if (s == "single") return LAY_TOP;
++    if (s == "hybrid") return LAY_PIP_BR;
++    return LAY_SIDE;
++}
++
++// Rects for the top and bottom screens, Stream's geometry (panel_layout.cpp):
++// equal holes with a gap for side/stacked, the upper screen whole with the lower
++// in a corner inset (a share of the height, inside a margin) for PiP. The swap
++// button exchanges the screens in side/stacked/PiP; top/bottom only is explicit.
++void layout_rects(int lay, bool swapped, int W, int H, Rect& top, Rect& bot,
++                  bool& top_shown, bool& bot_shown) {
++    top_shown = bot_shown = true;
++    switch (lay) {
++        case LAY_TOP:
++            top = fit43(W, H);
++            bot_shown = false;
++            break;
++        case LAY_BOTTOM:
++            bot = fit43(W, H);
++            top_shown = false;
++            break;
++        case LAY_STACKED: {
++            const int gap = std::max(1, H / 80);
++            const int half_h = std::max(1, (H - gap) / 2);
++            const int y0 = (H - (2 * half_h + gap)) / 2;
++            const Rect first = place(0, y0, fit43(W, half_h));
++            const Rect second = place(0, y0 + half_h + gap, fit43(W, half_h));
++            top = swapped ? second : first;
++            bot = swapped ? first : second;
++            break;
++        }
++        case LAY_PIP_TL: case LAY_PIP_TR: case LAY_PIP_BL: case LAY_PIP_BR: {
++            const Rect main = fit43(W, H);
++            const int side = std::max(1, H * 3 / 8), margin = std::max(0, W / 40);
++            const bool right = lay == LAY_PIP_TR || lay == LAY_PIP_BR;
++            const bool at_top = lay == LAY_PIP_TL || lay == LAY_PIP_TR;
++            const int bx = right ? W - side - margin : margin;
++            const int by = at_top ? margin : H - side - margin;
++            const Rect inset = place(bx, by, fit43(side, side));
++            top = swapped ? inset : main;
++            bot = swapped ? main : inset;
++            break;
++        }
++        default: {  // side by side (the default)
++            const int gap = std::max(1, W / 80);
++            const int half_w = std::max(1, (W - gap) / 2);
++            const int x0 = (W - (2 * half_w + gap)) / 2;
++            const Rect first = place(x0, 0, fit43(half_w, H));
++            const Rect second = place(x0 + half_w + gap, 0, fit43(half_w, H));
++            top = swapped ? second : first;
++            bot = swapped ? first : second;
++            break;
++        }
++    }
++}
++
++void scale_into(uint32_t* dst, int W, const Rect& r, const uint32_t* src, int sw, int sh) {
++    // nearest neighbour with an incremental fixed-point step: no division in the inner loop
++    // (the A53 divides slowly, and this runs over both screens every frame)
++    uint32_t* d = dst + (size_t)r.y * W + r.x;
++    const uint32_t xstep = (uint32_t)(((uint64_t)sw << 16) / (uint32_t)r.w);
++    const uint32_t ystep = (uint32_t)(((uint64_t)sh << 16) / (uint32_t)r.h);
++    uint32_t sy = 0;
++    for (int y = 0; y < r.h; y++, sy += ystep) {
++        const uint32_t* srow = src + (size_t)(sy >> 16) * sw;
++        uint32_t* drow = d + (size_t)y * W;
++        uint32_t sx = 0;
++        for (int x = 0; x < r.w; x++, sx += xstep) drow[x] = srow[sx >> 16];
++    }
++}
++void draw_px(uint32_t* dst, int W, int H, int x, int y, uint32_t c) {
++    if (x >= 0 && x < W && y >= 0 && y < H) dst[(size_t)y * W + x] = c;
++}
++void draw_cursor(uint32_t* dst, int pitch, int H, int cx, int cy) {
++    for (int i = -7; i <= 7; i++) {
++        if (!i) continue;
++        draw_px(dst, pitch, H, cx + i, cy, 0xFF000000);
++        draw_px(dst, pitch, H, cx + i, cy - 1, 0xFFFFFFFF);
++        draw_px(dst, pitch, H, cx, cy + i, 0xFF000000);
++        draw_px(dst, pitch, H, cx, cy + i - 1, 0xFFFFFFFF);
++    }
++    draw_px(dst, pitch, H, cx, cy, 0xFFFF0000);
++}
++
++// --- the one-frame-deep queue between the emulator thread and the presenter -----------------------
++struct FrameQueue {
++    struct Slot { std::vector<uint32_t> top, bot; };
++    Slot slots[2];
++    std::mutex mu;
++    std::condition_variable cv;
++    int ready = -1;              // slot with the newest unpublished frame, or -1
++    bool presenting[2] = {};
++    bool reserved[2] = {};
++    long dropped = 0;
++
++    // a slot for the emulator thread to copy into (the unpublished one is overwritten: newest wins)
++    int reserve() {
++        std::lock_guard<std::mutex> l(mu);
++        if (ready >= 0 && !presenting[ready]) { reserved[ready] = true; const int i = ready; ready = -1; return i; }
++        for (int i = 0; i < 2; i++)
++            if (!presenting[i] && !reserved[i]) { reserved[i] = true; return i; }
++        dropped++;
++        return -1;
++    }
++    void publish(int i) {
++        { std::lock_guard<std::mutex> l(mu); reserved[i] = false; ready = i; }
++        cv.notify_all();
++    }
++    // the presenter's take: the slot to present, or -1 (blocks up to ms)
++    int take(int ms) {
++        std::unique_lock<std::mutex> l(mu);
++        if (ready < 0) cv.wait_for(l, std::chrono::milliseconds(ms));
++        if (ready < 0 || g_quit) return -1;
++        const int i = ready;
++        ready = -1;
++        presenting[i] = true;
++        return i;
++    }
++    void done(int i) { std::lock_guard<std::mutex> l(mu); presenting[i] = false; }
++};
++
++// --- the menu / Party host ------------------------------------------------------------------------
++void lan_copy(char* d, size_t n, const std::string& s) { snprintf(d, n, "%s", s.c_str()); }
++int fill_lan(Emu& emu, bmenu_lan* st) {
++    const Emu::LanStatus l = emu.lan_status();
++    if (!l.built) return 0;
++    st->mode = l.mode == Emu::LanMode::Host ? BM_LAN_HOST : l.mode == Emu::LanMode::Join ? BM_LAN_JOIN
++             : l.mode == Emu::LanMode::Auto ? (l.join_only ? BM_LAN_AUTO_JOIN : BM_LAN_AUTO) : BM_LAN_OFF;
++    static const int phases[] = {BM_AUTO_WAIT, BM_AUTO_SEARCH, BM_AUTO_JOINING, BM_AUTO_HOST, BM_AUTO_JOINED,
++                                 BM_AUTO_ONLINE, BM_AUTO_HELD};
++    st->phase = phases[(int)l.phase];
++    st->untagged = l.host_untagged;
++    st->no_net = l.no_net;
++    st->on_direct_net = l.on_direct_net;
++    st->state = l.state == Emu::LanState::Busy ? BM_LAN_BUSY : l.state == Emu::LanState::Ready ? BM_LAN_READY
++              : l.state == Emu::LanState::Failed ? BM_LAN_FAILED : BM_LAN_IDLE;
++    st->max_players = l.max_players;
++    st->host_players = l.host_players;
++    lan_copy(st->name, sizeof st->name, emu.cfg().str("firmware.nickname", "BananaDS"));
++    lan_copy(st->addr, sizeof st->addr, l.addr);
++    lan_copy(st->msg, sizeof st->msg, l.msg);
++    st->link_avail = l.link_avail;
++    st->link = l.link_direct;
++    st->link_state = l.link_state;
++    lan_copy(st->link_ip, sizeof st->link_ip, l.link_ip);
++    st->link_channel = l.link_freq >= 2412 && l.link_freq <= 2472 ? (l.link_freq - 2407) / 5 : 0;
++    std::string env;
++    for (const char* k : {"BANANADS_WIFI_LOCAL", "BANANADS_WIFI_LOCAL_PLAYERS", "BANANADS_WIFI_LOCAL_LINK"}) {
++        const char* v = getenv(k);
++        if (v && *v) env += (env.empty() ? "" : ", ") + std::string(k);
++    }
++    lan_copy(st->env, sizeof st->env, env);
++    st->nplayers = (int)std::min<size_t>(l.players.size(), BM_LAN_MAX);
++    for (int i = 0; i < st->nplayers; i++) {
++        lan_copy(st->players[i].name, sizeof st->players[i].name, l.players[i].name);
++        st->players[i].host = l.players[i].host;
++        st->players[i].me = l.players[i].me;
++        st->players[i].ping = l.players[i].ping_ms;
++        st->players[i].hold = l.players[i].hold;
++    }
++    st->nhosts = (int)std::min<size_t>(l.hosts.size(), BM_LAN_MAX);
++    for (int i = 0; i < st->nhosts; i++) {
++        lan_copy(st->hosts[i].name, sizeof st->hosts[i].name, l.hosts[i].name);
++        lan_copy(st->hosts[i].addr, sizeof st->hosts[i].addr, l.hosts[i].addr);
++        st->hosts[i].players = l.hosts[i].players;
++        st->hosts[i].max = l.hosts[i].max;
++    }
++    return 1;
++}
++void apply_lan(Emu& emu, int mode, int max_players, const char* addr) {
++    const Emu::LanMode m = mode == BM_LAN_HOST ? Emu::LanMode::Host : mode == BM_LAN_JOIN ? Emu::LanMode::Join
++                         : mode == BM_LAN_AUTO || mode == BM_LAN_AUTO_JOIN ? Emu::LanMode::Auto : Emu::LanMode::Off;
++    emu.lan_request(m, addr ? addr : "", max_players, mode == BM_LAN_AUTO_JOIN);
++}
++
++struct FbFrontend {
++    Emu& emu;
++    const Config& cfg;
++    Fb fb;
++    Input input;
++    FrameQueue queue;
++    GovFeed feed;
++
++    std::atomic<uint32_t> in_keys{0};
++    std::atomic<int> in_touch{-1};  // y << 16 | x, -1 released
++    std::atomic<bool> run{true};
++    std::mutex pm;
++    std::condition_variable pcv;
++    std::atomic<bool> pause_req{false};
++    bool paused = false;  // (pm held)
++    bool menu_on = true;
++
++    int layout = LAY_SIDE;  // (Stream's order; side by side by default)
++    bool swapped = false;
++    std::string menu_how = "startselect";
++    std::string swap_how = "r3";
++    std::string layout_how = "l3";
++    std::string cursor_how = "rstick";
++    std::string cursor_button = "a";
++    long stats_every = 0;
++
++    std::vector<uint32_t> shadow;        // the last composed frame (tight, fb size), for Party/grab
++    std::vector<uint32_t> menu_buf[2];   // the in-game menu's panel buffers (fb size each)
++    bool ceded = false;                  // Party has the screen: do not present
++    bool quit = false, nosave = false;   // the menu asked to quit
++    bool party_channel = false;
++    bool gov_started = false;             // cpugov_start ran (fbdev.cpugov=on)          // Party handed us party.fd: watch it (and our parent) in the loop below
++    int vol_pct = 50;                    // the menu's volume as last set/read here
++    int vol_saved_pct = 50;              // the volume when Party's menu opened (restored if left at 0)
++    int bri_saved_param = -1;            // the backlight level at menu open (raw, restored at close)
++
++    // the virtual cursor (DS pixels on the bottom screen)
++    float cur_x = 128, cur_y = 96;
++    long long cur_until = 0;  // shown until (ms)
++
++    std::deque<bmenu_ev> menu_q;
++    uint32_t menu_prev_keys = 0;
++    long long menu_since[5] = {}, menu_repeat_at[5] = {};  // held-direction repeat (up, down, left, right, menu)
++    long long party_menu_since = 0;
++    bool menu_combo_was = false;  // the chord that opened the menu, as last seen by mh_poll
++
++    explicit FbFrontend(Emu& e, const Config& c) : emu(e), cfg(c) {}
++
++    bool swap_btn() const { return swap_how == "l3" ? input.down(BTN_THUMBL) : swap_how == "r3" ? input.down(BTN_THUMBR) : false; }
++    bool layout_btn() const { return layout_how == "l3" ? input.down(BTN_THUMBL) : layout_how == "r3" ? input.down(BTN_THUMBR) : false; }
++    int cursor_btn_code() const {
++        if (cursor_button == "b") return BTN_EAST;
++        if (cursor_button == "x") return BTN_NORTH;
++        if (cursor_button == "y") return BTN_WEST;
++        return BTN_SOUTH;  // a (default)
++    }
++
++    // --- the emulator thread
++    void emu_loop() {
++        // sched.emu_excl (on, as in kms): this thread on a core of its own, the others off it. On the
++        // 4-core H700 the emulator, Gengis' workers, the 2D thread, the presenter and sound all
++        // contend; in a networked game the waits make the emulator's core time matter more, not less.
++        {
++            const long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
++            long c = cfg.num("sched.emu_cpu", -1);
++            const bool excl = cfg.flag("sched.emu_excl", true) && ncpu >= 4;
++            if (c < 0 && excl) c = ncpu - 1;
++            if (c >= 0) {
++                cpu_set_t set;
++                CPU_ZERO(&set);
++                CPU_SET((int)c, &set);
++                if (sched_setaffinity(0, sizeof set, &set))
++                    Log(LogLevel::Warn, "[fbdev] sched.emu_cpu %ld: %s\n", c, strerror(errno));
++                else if (excl) {
++                    g_emu_core = (int)c;
++                    const long self = (long)gettid();
++                    cpu_set_t rest;
++                    CPU_ZERO(&rest);
++                    for (int k = 0; k < std::min(CPU_SETSIZE, (int)sysconf(_SC_NPROCESSORS_CONF)); k++)
++                        if (k != c) CPU_SET(k, &rest);
++                    if (DIR* d = opendir("/proc/self/task")) {
++                        while (dirent* e = readdir(d)) {
++                            const long tid = atol(e->d_name);
++                            if (tid <= 0 || tid == self) continue;
++                            sched_setaffinity((pid_t)tid, sizeof rest, &rest);
++                        }
++                        closedir(d);
++                    }
++                    Log(LogLevel::Info, "[fbdev] sched.emu_excl: the emulator's thread on cpu%ld, the rest off it\n", c);
++                }
++            }
++        }
++        if (cfg.flag("render.2d_lazy", true)) emu.set_lazy_2d(true);
++        bool direct = true;  // draw each frame straight into its queue slot (as kms into scanout); off for good if a renderer refuses
++        Pacer pace(feed);
++        const auto held = [&] {
++            return (pause_req.load() || (menu_on && emu.room_hold_others() > 0)) && run.load() && !g_quit;
++        };
++        const auto room_pause = [&] {
++            emu.service_net();
++            std::unique_lock<std::mutex> l(pm);
++            paused = true;
++            pcv.notify_all();
++            while (held()) {
++                pcv.wait_for(l, std::chrono::milliseconds(10));
++                if (!held()) break;
++                l.unlock();
++                emu.service_net();
++                l.lock();
++            }
++            paused = false;
++            l.unlock();
++            emu.net_resumed();
++        };
++        emu.set_hold_wait([&] { return held() ? (room_pause(), true) : false; });
++        int touched = -1;
++        while (run.load() && !g_quit && !emu.stopped()) {
++            if (pause_req.load() || (menu_on && emu.room_hold_others() > 0)) { room_pause(); continue; }
++            emu.set_keys(in_keys.load(std::memory_order_relaxed));
++            const int t = in_touch.load(std::memory_order_relaxed);
++            if (t != touched) {
++                if (t < 0) emu.release_touch();
++                else emu.touch(t & 0xFFFF, t >> 16);
++                touched = t;
++            }
++            emu.service_net();
++            const size_t px = (size_t)256 * 192 * emu.scale() * emu.scale();
++            const int i = queue.reserve();
++            bool drew_direct = false;
++            if (i >= 0) {
++                auto& s = queue.slots[i];
++                if (s.top.size() != px) { s.top.resize(px); s.bot.resize(px); }
++                if (direct) {
++                    drew_direct = emu.draw_into(s.top.data(), s.bot.data());
++                    if (!drew_direct) direct = false;
++                }
++            } else if (direct) {
++                emu.draw_into(nullptr, nullptr);  // (no slot free: detach ours before someone reads it)
++                drew_direct = false;
++            }
++            const auto t0 = std::chrono::steady_clock::now();
++            emu.run_frame();
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++            feed.frame_time((float)ms);
++            uint32_t fence = 0;
++            if (emu.frame_fence(fence)) emu.wait_frame(fence);
++            if (i >= 0) {
++                if (!drew_direct) {
++                    auto& s = queue.slots[i];
++                    memcpy(s.top.data(), emu.top(), px * 4);
++                    memcpy(s.bot.data(), emu.bottom(), px * 4);
++                }
++                queue.publish(i);
++            }
++            feed.frames++;
++            pace.wait();
++        }
++        emu.set_hold_wait(nullptr);  // (the lambda captures locals of this function: never call it again)
++    }
++
++    bool pause_game() {
++        std::unique_lock<std::mutex> l(pm);
++        pause_req = true;
++        if (!pcv.wait_for(l, std::chrono::seconds(2), [&] { return paused || !run.load(); }) || !run.load()) {
++            pause_req = false;  // (timed out: never leave the emulator paused with no menu, as kms does)
++            return false;
++        }
++        return true;
++    }
++    void resume_game() {
++        { std::lock_guard<std::mutex> l(pm); pause_req = false; }
++        pcv.notify_all();
++    }
++
++    // --- composition
++    int last_slot = -1;  // the slot the presenter last took (its pictures stay put while the menu pauses the emu)
++    void compose_into32(uint32_t* dst, int pitch, const FrameQueue::Slot& s, bool show_cursor) {
++        const int sw = 256 * emu.scale(), sh = 192 * emu.scale();
++        for (int y = 0; y < fb.h; y++) {
++            uint32_t* row = dst + (size_t)y * pitch;
++            for (int x = 0; x < fb.w; x++) row[x] = 0xFF000000u;
++        }
++        Rect top, bot;
++        bool top_shown = true, bot_shown = true;
++        layout_rects(layout, swapped, fb.w, fb.h, top, bot, top_shown, bot_shown);
++        if (top_shown) scale_into(dst, pitch, top, s.top.data(), sw, sh);
++        if (bot_shown) scale_into(dst, pitch, bot, s.bot.data(), sw, sh);
++        if (show_cursor) {
++            const Rect& r = bot_shown ? bot : top;  // in single-on-top, the cursor still maps by the shown rect
++            const int cx = r.x + (int)(cur_x * r.w / 256);
++            const int cy = r.y + (int)(cur_y * r.h / 192);
++            draw_cursor(dst, pitch, fb.h, cx, cy);
++        }
++    }
++    // Present one slot: straight into the framebuffer's back buffer on a 32bpp panel (no shadow
++    // pass), through the shadow elsewhere (16bpp conversion lives in Fb::present).
++    void present_slot(const FrameQueue::Slot& s, bool show_cursor) {
++        if (fb.bpp == 32) {
++            compose_into32((uint32_t*)fb.back_bits(), fb.line / 4, s, show_cursor);
++            fb.pan_to_back();
++        } else {
++            compose_into32(shadow.data(), fb.w, s, show_cursor);
++            fb.present(shadow.data());
++        }
++    }
++    Rect bottom_rect() const {
++        Rect top, bot;
++        bool top_shown = true, bot_shown = true;
++        layout_rects(layout, swapped, fb.w, fb.h, top, bot, top_shown, bot_shown);
++        return bot_shown ? bot : top;
++    }
++
++
++    // --- volume and brightness, the muOS way (fbdev only): the ALSA mixer control muOS itself
++    // drives (device audio/control: "digital volume" on the H700) and the dispdbg setbl console
++    // (DISPLAY_WRITE in muOS's display.sh, 0..255). Nothing in the rootfs is patched: these are the
++    // same sysfs/debugfs writes muOS makes, as root, only while our menu is open.
++#ifdef BANANADS_ALSA
++    bool mixer_elem(snd_mixer_t*& mx, snd_mixer_elem_t*& el) {
++        mx = nullptr;
++        el = nullptr;
++        if (snd_mixer_open(&mx, 0) < 0) return false;  // (mode 0; the card is attached below)
++        if ((snd_mixer_attach(mx, "hw:0") < 0 && snd_mixer_attach(mx, "default") < 0) ||
++            snd_mixer_selem_register(mx, nullptr, nullptr) < 0 ||
++            snd_mixer_load(mx) < 0) {
++            snd_mixer_close(mx);
++            mx = nullptr;
++            return false;
++        }
++        const std::string wanted = cfg.str("fbdev.mixer", "");
++        const char* names[4] = {wanted.c_str(), "digital volume", "Master", "PCM"};
++        for (const char* want : names) {
++            if (!want || !*want) continue;
++            for (snd_mixer_elem_t* e = snd_mixer_first_elem(mx); e; e = snd_mixer_elem_next(e)) {
++                const char* n = snd_mixer_selem_get_name(e);
++                if (n && !strcmp(n, want)) { el = e; return true; }
++            }
++        }
++        snd_mixer_close(mx);
++        mx = nullptr;
++        return false;
++    }
++    int mixer_read_pct() {
++        snd_mixer_t* mx = nullptr;
++        snd_mixer_elem_t* el = nullptr;
++        if (!mixer_elem(mx, el)) return -1;
++        long lo = 0, hi = 0;
++        snd_mixer_selem_get_playback_volume_range(el, &lo, &hi);
++        long sum = 0;
++        int n = 0;
++        for (int ch = 0; ch < 8; ch++) {
++            const snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
++            if (!snd_mixer_selem_has_playback_channel(el, c)) continue;
++            long v = lo;
++            if (snd_mixer_selem_get_playback_volume(el, c, &v) == 0) { sum += v; n++; }
++        }
++        snd_mixer_close(mx);
++        if (!n || hi <= lo) return -1;
++        return (int)((sum / n - lo) * 100 / (hi - lo));
++    }
++    bool mixer_write_pct(int pct) {
++        snd_mixer_t* mx = nullptr;
++        snd_mixer_elem_t* el = nullptr;
++        if (!mixer_elem(mx, el)) return false;
++        long lo = 0, hi = 0;
++        snd_mixer_selem_get_playback_volume_range(el, &lo, &hi);
++        const long raw = lo + (hi - lo) * std::clamp(pct, 0, 100) / 100;
++        if (snd_mixer_selem_has_playback_switch(el))
++            for (int ch = 0; ch < 8; ch++) {
++                const snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
++                if (snd_mixer_selem_has_playback_channel(el, c)) snd_mixer_selem_set_playback_switch(el, c, 1);
++            }
++        for (int ch = 0; ch < 8; ch++) {
++            const snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
++            if (snd_mixer_selem_has_playback_channel(el, c)) snd_mixer_selem_set_playback_volume(el, c, raw);
++        }
++        snd_mixer_close(mx);
++        return true;
++    }
++#else
++    int mixer_read_pct() { return -1; }
++    bool mixer_write_pct(int) { return false; }
++#endif
++
++    static bool write_text_file(const char* path, const std::string& v) {
++        FILE* f = fopen(path, "w");
++        if (!f) return false;
++        const bool ok = fputs(v.c_str(), f) >= 0;
++        fclose(f);
++        return ok;
++    }
++    static bool read_file_int(const char* path, int& out) {
++        FILE* f = fopen(path, "r");
++        if (!f) return false;
++        char b[128] = {};
++        const size_t n = fread(b, 1, sizeof b - 1, f);
++        fclose(f);
++        if (!n) return false;
++        char* e = nullptr;
++        const long v = strtol(b, &e, 10);
++        if (e == b) return false;
++        out = (int)v;
++        return true;
++    }
++    // the backlight level as a 0..255 value (muOS's setbl scale); false: no way to ask it here
++    bool bright_read_param(int& param) {
++        if (write_text_file("/sys/kernel/debug/dispdbg/name", "disp0") &&
++            write_text_file("/sys/kernel/debug/dispdbg/command", "getbl") &&
++            write_text_file("/sys/kernel/debug/dispdbg/start", "1\n") &&
++            read_file_int("/sys/kernel/debug/dispdbg/info", param))
++            return true;
++        // a sysfs backlight (other boards), scaled from its own maximum
++        if (DIR* d = opendir("/sys/class/backlight")) {
++            while (dirent* e = readdir(d)) {
++                if (e->d_name[0] == '.') continue;
++                char path[256];
++                snprintf(path, sizeof path, "/sys/class/backlight/%s/max_brightness", e->d_name);
++                int mx = 0;
++                if (!read_file_int(path, mx) || mx <= 0) continue;
++                snprintf(path, sizeof path, "/sys/class/backlight/%s/brightness", e->d_name);
++                int cur = 0;
++                if (!read_file_int(path, cur)) continue;
++                closedir(d);
++                param = cur * 255 / mx;
++                return true;
++            }
++            closedir(d);
++        }
++        return false;
++    }
++    bool bright_write_param(int param) {
++        param = std::clamp(param, 0, 255);
++        if (write_text_file("/sys/kernel/debug/dispdbg/name", "disp0") &&
++            write_text_file("/sys/kernel/debug/dispdbg/command", "setbl") &&
++            write_text_file("/sys/kernel/debug/dispdbg/param", std::to_string(param)) &&
++            write_text_file("/sys/kernel/debug/dispdbg/start", "1\n"))
++            return true;
++        if (DIR* d = opendir("/sys/class/backlight")) {
++            while (dirent* e = readdir(d)) {
++                if (e->d_name[0] == '.') continue;
++                char path[256];
++                snprintf(path, sizeof path, "/sys/class/backlight/%s/max_brightness", e->d_name);
++                int mx = 0;
++                if (!read_file_int(path, mx) || mx <= 0) continue;
++                snprintf(path, sizeof path, "/sys/class/backlight/%s/brightness", e->d_name);
++                const bool ok = write_text_file(path, std::to_string(param * mx / 255));
++                closedir(d);
++                return ok;
++            }
++            closedir(d);
++        }
++        return false;
++    }
++
++    // --- bmenu host (our own menu, one panel: the bottom panel's page is presented full-screen)
++    static int mh_canvas(void* c, int panel, uint32_t** px, int* pitch, int* w, int* h) {
++        auto* f = (FbFrontend*)c;
++        if (panel < 0 || panel > 1) return -1;
++        *px = f->menu_buf[panel].data();
++        *pitch = f->fb.w * 4;  // menu.c's canvas pitch is bytes (its show() strides char*)
++        *w = f->fb.w;
++        *h = f->fb.h;
++        return panel;
++    }
++    static void mh_show(void* c, int panel, int k) {
++        auto* f = (FbFrontend*)c;
++        if (k < 0 || k > 1) return;
++        // the bottom panel (tiles, lists) is the page the player navigates: present it; the top panel's
++        // card is drawn first and would only flash. show(0) still presents, so a page that only dirties
++        // the top is never lost for good.
++        f->fb.present(f->menu_buf[k].data());
++        (void)panel;
++    }
++    static int mh_grab_top(void* c, uint32_t* dst, int pitch, int w, int h) {
++        auto* f = (FbFrontend*)c;
++        const int sw = 256 * f->emu.scale(), sh = 192 * f->emu.scale();
++        const uint32_t* src = f->emu.top();
++        if (!src || w <= 0 || h <= 0) return 0;
++        for (int y = 0; y < h; y++) {
++            const uint32_t* srow = src + (size_t)(y * sh / h) * sw;
++            uint32_t* drow = (uint32_t*)((char*)dst + (size_t)y * pitch);  // grab_top's pitch is bytes too
++            for (int x = 0; x < w; x++) drow[x] = srow[x * sw / w];
++        }
++        return 1;
++    }
++    static int mh_poll(void* c, bmenu_ev* out) {
++        auto* f = (FbFrontend*)c;
++        if (f->menu_q.empty()) {
++            f->input.read_all();
++            if (g_quit) f->menu_q.push_back({BM_EV_KEY, BM_START, 1, 0, 0});
++            const uint32_t keys = f->input.ds_keys();
++            const uint32_t changed = keys ^ f->menu_prev_keys;
++            struct { uint32_t bit; int bm, slot; } dirs[] = {
++                {KeyUp, BM_UP, 0}, {KeyDown, BM_DOWN, 1}, {KeyLeft, BM_LEFT, 2}, {KeyRight, BM_RIGHT, 3}};
++            for (auto& d : dirs) {
++                if (!(changed & d.bit)) continue;
++                if (keys & d.bit) {
++                    f->menu_q.push_back({BM_EV_KEY, d.bm, 1, 0, 0});
++                    f->menu_since[d.slot] = now_ms();
++                    f->menu_repeat_at[d.slot] = now_ms() + 400;
++                } else
++                    f->menu_q.push_back({BM_EV_KEY, d.bm, 0, 0, 0});
++            }
++            for (auto& d : dirs) {  // held-direction repeat
++                if ((keys & d.bit) && f->menu_repeat_at[d.slot] && now_ms() >= f->menu_repeat_at[d.slot]) {
++                    f->menu_q.push_back({BM_EV_KEY, d.bm, 1, 0, 0});
++                    f->menu_repeat_at[d.slot] = now_ms() + 90;
++                }
++            }
++            struct { uint32_t bit; int bm; } faces[] = {
++                {KeyA, BM_A}, {KeyB, BM_B}, {KeyY, BM_Y}, {KeyL, BM_L}, {KeyR, BM_R}, {KeyStart, BM_START}, {KeyX, BM_X}};
++            for (auto& fc : faces)
++                if (changed & fc.bit) f->menu_q.push_back({BM_EV_KEY, fc.bm, (keys & fc.bit) ? 1 : 0, 0, 0});
++            // the menu's own close chord (the same one that opened it)
++            const bool combo = f->input.menu_combo(f->menu_how);
++            if (combo && !f->menu_combo_was) f->menu_q.push_back({BM_EV_KEY, BM_MENU, 1, 0, 0});
++            if (!combo && f->menu_combo_was) f->menu_q.push_back({BM_EV_KEY, BM_MENU, 0, 0, 0});
++            f->menu_combo_was = combo;
++            f->menu_prev_keys = keys;
++        }
++        if (f->menu_q.empty()) return 0;
++        *out = f->menu_q.front();
++        f->menu_q.pop_front();
++        return 1;
++    }
++    static int mh_battery(void*, int* charging) {
++        int pct = -1;
++        if (FILE* f = fopen("/sys/class/power_supply/battery/capacity", "r")) {
++            if (fscanf(f, "%d", &pct) != 1) pct = -1;
++            fclose(f);
++        }
++        *charging = 0;
++        if (FILE* f = fopen("/sys/class/power_supply/battery/status", "r")) {
++            char b[32] = {};
++            if (fgets(b, sizeof b, f) && strstr(b, "Charging")) *charging = 1;
++            fclose(f);
++        }
++        return pct;
++    }
++    static int mh_save(void* c, int slot) { cpugov_boost(3000); return ((FbFrontend*)c)->emu.save_state(slot) ? 0 : -1; }
++    static int mh_load(void* c, int slot) { cpugov_boost(3000); return ((FbFrontend*)c)->emu.load_state(slot) ? 0 : -1; }
++    static void mh_state_file(void* c, int slot, char* out, int n) {
++        snprintf(out, n, "%s", ((FbFrontend*)c)->emu.state_path(slot).c_str());
++    }
++    static void mh_quit(void* c) { ((FbFrontend*)c)->quit = true; }
++    static void mh_quit_nosave(void* c) { auto* f = (FbFrontend*)c; f->quit = true; f->nosave = true; }
++    static int mh_mp_lock(void* c) { return ((FbFrontend*)c)->emu.mp_active() ? 1 : 0; }
++    static int mh_room_hold(void* c, char* names, int n) {
++        auto* f = (FbFrontend*)c;
++        const int k = f->emu.room_hold_others();
++        if (k > 0 && names && n > 0) snprintf(names, (size_t)n, "%s", f->emu.room_hold_names().c_str());
++        return k;
++    }
++    static int mh_hotkey(void*, int i, const char** keys, const char** what) {
++        static const char* const items[][2] = {
++            {"Start+Select", "In-game menu"}, {"R3", "Swap screens"}, {"L3", "Cycle screen layout"},
++            {"Right stick + A", "Touch (virtual cursor)"}, {"Start+Select held 3 s (in Party's menu)", "Quit game (via Party)"}};
++        if (i < 0 || i >= 5) return 0;
++        *keys = items[i][0];
++        *what = items[i][1];
++        return 1;
++    }
++    static int mh_lan_get(void* c, bmenu_lan* st) { return fill_lan(((FbFrontend*)c)->emu, st); }
++    static void mh_lan_set(void* c, int mode, int max_players, const char* addr) {
++        apply_lan(((FbFrontend*)c)->emu, mode, max_players, addr);
++    }
++    static void mh_sound_load(void*, int, const int16_t*, int, int, int) {}
++    static void mh_sound_play(void*, int) {}
++    static void mh_boost(void*, int ms) { cpugov_boost(ms); }
++    static void mh_log(void*, const char* line) { Log(LogLevel::Info, "%s", line); }
++    static void mh_blow(void* c, int ms) { ((FbFrontend*)c)->emu.mic().blow(ms); }
++    static int mh_mic_meter(void*, float* level, float* floor_, float* bar) {
++        *level = 0; *floor_ = 0; *bar = 0;
++        return -1;
++    }
++
++    // --- Party host: ceding the screen means not presenting (Party draws while we are blocked here)
++    struct Party : PartyHost {
++        FbFrontend* f;
++        explicit Party(FbFrontend* ff) : f(ff) {}
++        bool drop_master() override { f->ceded = true; return true; }
++        bool take_master(int) override { f->ceded = false; return true; }
++        void panel_size(int* w, int* h) override { *w = f->fb.w; *h = f->fb.h; }
++        bool grab(int, uint32_t* dst, int w, int h) override {
++            if (f->last_slot >= 0)  // (compose the paused frame into the shadow now; the emu thread is paused)
++                f->compose_into32(f->shadow.data(), f->fb.w, f->queue.slots[f->last_slot], false);
++            const int cw = std::min(w, f->fb.w), ch = std::min(h, f->fb.h);
++            for (int y = 0; y < ch; y++)
++                memcpy(dst + (size_t)y * w, f->shadow.data() + (size_t)y * f->fb.w, (size_t)cw * 4);
++            return true;
++        }
++        void repaint() override {
++            if (f->last_slot >= 0) f->present_slot(f->queue.slots[f->last_slot], false);
++            else f->fb.present(f->shadow.data());
++        }
++        void hold_set(bool on) override { f->emu.room_hold_set(on); }
++        int hold_others(std::string& names) override {
++            const int k = f->emu.room_hold_others();
++            names = k > 0 ? f->emu.room_hold_names() : "";
++            return k;
++        }
++        bool lan(bmenu_lan& st) override { return fill_lan(f->emu, &st) != 0; }
++        void lan_set(int mode, int max_players, const std::string& addr) override {
++            apply_lan(f->emu, mode, max_players, addr.c_str());
++        }
++        int mp_lock() override { return f->emu.mp_active() ? 1 : 0; }
++        int layout() override { return f->layout; }
++        void opts_open(int* vol, int* bri, int* fps) override {
++            bmenu_ext_open(vol, bri, fps);  // (the fps counter's state; the scripts behind vol/bri are BananaOS's)
++            const int v = f->mixer_read_pct();
++            if (v >= 0) { f->vol_pct = v; *vol = v; }
++            int param = 0;
++            f->bri_saved_param = -1;
++            if (f->bright_read_param(param)) {
++                f->bri_saved_param = param;
++                *bri = std::clamp(param * 100 / 255, 5, 100);
++            }
++        }
++        void opt_set(const std::string& key, int v) override {
++            if (key == "screen.layout") {
++                if (v >= 0 && v < LAY_COUNT) {
++                    f->layout = v;
++                    Log(LogLevel::Info, "[fbdev] layout %s (from Party's menu)\n", kLayoutNames[v]);
++                }
++                return;
++            }
++            if (key == "volume") {
++                f->vol_pct = std::clamp(v, 0, 100);
++                Log(LogLevel::Info, "[fbdev] volume %d%% -> mixer %s\n", f->vol_pct,
++                    f->mixer_write_pct(f->vol_pct) ? "ok" : "FAILED");
++                bmenu_ext_set("volume", f->vol_pct);  // (keep menu.c's level in step)
++                return;
++            }
++            if (key == "brightness") {
++                const int param = std::clamp(v, 5, 100) * 255 / 100;
++                Log(LogLevel::Info, "[fbdev] brightness %d%% -> dispdbg %d %s\n", v, param,
++                    f->bright_write_param(param) ? "ok" : "FAILED");
++                return;
++            }
++            bmenu_ext_set(key.c_str(), v);
++        }
++        int opts_tick(int* vol, int* bri) override {
++            const int r = bmenu_ext_tick(vol, bri);
++            const int v = f->mixer_read_pct();
++            if (v >= 0) { f->vol_pct = v; *vol = v; }
++            f->vol_saved_pct = f->vol_pct;
++            int param = 0;
++            if (f->bright_read_param(param)) *bri = std::clamp(param * 100 / 255, 5, 100);
++            return r;
++        }
++        void opts_close() override {
++            // the brightness comes back as it was when the menu opened (muOS reapplies its own
++            // setting from its config on resume). The volume stays where the player left it, unless
++            // it was left at 0: then the level from before the menu comes back (0% persisted in the
++            // mixer would mute every later app).
++            if (f->vol_pct == 0 && f->vol_saved_pct > 0) {
++                f->vol_pct = f->vol_saved_pct;
++                f->mixer_write_pct(f->vol_pct);
++                bmenu_ext_set("volume", f->vol_pct);
++            }
++            if (f->bri_saved_param >= 0) f->bright_write_param(f->bri_saved_param);
++            f->bri_saved_param = -1;
++            bmenu_ext_close();
++        }
++        void sound(int id) override { bmenu_ext_sound(id); }
++        void quit() override { f->quit = true; }
++        int menu_held_ms() override {
++            f->input.read_all();
++            if (f->input.menu_combo(f->menu_how)) {
++                if (!f->party_menu_since) f->party_menu_since = now_ms();
++                return (int)(now_ms() - f->party_menu_since);
++            }
++            f->party_menu_since = 0;
++            return 0;
++        }
++        bool stopping() override { return g_quit.load(); }
++        void log(const char* line) override { Log(LogLevel::Info, "%s", line); }
++    };
++
++    // the menu (ours, or another player's holding the room): Party's menu when Party runs us,
++    // our own (bmenu) otherwise or when Party does not answer.
++    void open_menu(int start) {
++        if (start >= 0) emu.room_hold_set(true);
++        if (!pause_game()) {
++            emu.room_hold_set(false);
++            Log(LogLevel::Warn, "[fbdev] menu: the game didn't pause within 2 s\n");
++            return;
++        }
++        quit = false;
++        nosave = false;
++        menu_combo_was = input.menu_combo(menu_how);  // the press that opened it is not its close
++        Party ph(this);
++        bool party_tried = false;
++        bool party_quit = false;
++        for (bool menu = start >= 0;;) {
++            if (!party_tried && start <= 0 && party_up()) {
++                party_tried = true;
++                if (menu) emu.room_hold_set(true);
++                const PartyMenu r = party_menu(ph, menu);
++                if (r == PartyMenu::Quit) { party_quit = true; break; }
++                if (r == PartyMenu::Done) {
++                    if (quit || g_quit || emu.room_hold_others() <= 0) break;
++                    party_tried = false;
++                    menu = false;
++                    continue;
++                }
++                if (r == PartyMenu::Unavailable) Log(LogLevel::Info, "[fbdev] menu: our own (Party not there)\n");
++                if (menu) start = 0;
++            }
++            if (menu) {
++                emu.room_hold_set(true);
++                menu_q.clear();
++                // prime the key state: the chord that opened the menu is still held, and its buttons
++                // must not reappear in mh_poll as fresh presses (Start would close the menu at once)
++                input.read_all();
++                menu_prev_keys = input.ds_keys();
++                for (int i = 0; i < 5; i++) menu_repeat_at[i] = menu_since[i] = 0;
++                const int ok = bmenu_run(start);
++                emu.room_hold_set(false);
++                if (!ok) Log(LogLevel::Warn, "[fbdev] menu: it couldn't open (no font? fbdev.menu_font is unset)\n");
++                if (quit || g_quit) break;
++            }
++            if (emu.room_hold_others() <= 0) break;
++            const int r = bmenu_wait();
++            if (r == 1) { menu = true; start = 0; continue; }
++            if (r < 0)
++                while (emu.room_hold_others() > 0 && run.load() && !g_quit)
++                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
++            break;
++        }
++        if (!party_quit) {  // repaint the game's last frame before running again
++            const int i = queue.take(0);
++            if (i >= 0) { last_slot = i; present_slot(queue.slots[i], false); queue.done(i); }
++            else if (last_slot >= 0) present_slot(queue.slots[last_slot], false);
++            else fb.present(shadow.data());
++        }
++        in_keys = 0;
++        in_touch = -1;
++        menu_prev_keys = 0;
++        if (quit) {
++            if (nosave) g_save = false;
++            g_quit = true;
++        }
++        resume_game();
++    }
++
++    int run_frontend() {
++        setenv("XDG_RUNTIME_DIR", "/run", 0);
++        setenv("PIPEWIRE_RUNTIME_DIR", "/run", 0);
++        menu_how = cfg.str("fbdev.menu", "startselect");
++        swap_how = cfg.str("fbdev.swap", "r3");
++        layout_how = cfg.str("fbdev.layout_button", "l3");
++        cursor_how = cfg.str("fbdev.cursor", "rstick");
++        cursor_button = cfg.str("fbdev.cursor_button", "a");
++        layout = layout_parse(cfg.str("fbdev.layout", "side"));
++        menu_on = cfg.flag("fbdev.menu_on", true);
++        stats_every = cfg.num("fbdev.stats", 0);
++        // an explicit layout from the command line/config wins over the remembered swap
++        if (!fb.open(cfg.str("fbdev.device", "/dev/fb0"))) return 1;
++        shadow.assign((size_t)fb.w * fb.h, 0xFF000000u);
++        menu_buf[0].assign((size_t)fb.w * fb.h, 0xFF000000u);
++        menu_buf[1].assign((size_t)fb.w * fb.h, 0xFF000000u);
++        if (!input.discover()) Log(LogLevel::Warn, "[fbdev] no input devices found\n");
++
++        struct sigaction sa {};
++        sa.sa_handler = on_signal;
++        sigemptyset(&sa.sa_mask);
++        for (int s : {SIGTERM, SIGINT, SIGHUP}) sigaction(s, &sa, nullptr);
++        sa.sa_handler = on_save_quit;
++        sigaction(SIGUSR1, &sa, nullptr);
++        signal(SIGPIPE, SIG_IGN);
++
++        feed.scale = emu.scale();
++        // cpugov off by default here: Party already pins the performance governor for the game and
++        // cpugov would then step scaling_max_freq down under it (measured: it fights network waits);
++        // fbdev.cpugov=on brings the BananaOS behaviour back for standalone runs.
++        gov_started = cfg.flag("fbdev.cpugov", false);
++        if (gov_started) cpugov_start(cfg, &feed);
++        else Log(LogLevel::Info, "[fbdev] cpugov off (the launcher owns the governor; fbdev.cpugov=on to enable)\n");
++#ifdef BANANADS_ALSA
++        Alsa* snd = alsa_start(emu, cfg);
++#endif
++        // the in-game menu (ours when Party is not there) and Party's channel
++        {
++            bmenu_host h {};
++            h.ctx = this;
++            h.rom = emu.rom_path().c_str();
++            h.resume_on = cfg.flag("resume.on_quit", true);
++            h.no_spot = cfg.str("wifi.lobbyctl_dir", "").empty() ? 0 : 1;
++            h.canvas = mh_canvas;
++            h.show = mh_show;
++            h.grab_top = mh_grab_top;
++            h.poll = mh_poll;
++            h.battery = mh_battery;
++            h.save = mh_save;
++            h.load = mh_load;
++            h.state_file = mh_state_file;
++            h.quit = mh_quit;
++            h.quit_nosave = mh_quit_nosave;
++            h.hotkey = mh_hotkey;
++            h.restart = [](void* c) { ((FbFrontend*)c)->emu.restart(); };
++            h.mp_lock = mh_mp_lock;
++            h.room_hold = mh_room_hold;
++            h.blow = mh_blow;
++            h.mic_meter = mh_mic_meter;
++            h.sound_load = mh_sound_load;
++            h.sound_play = mh_sound_play;
++            h.boost = mh_boost;
++            h.log = mh_log;
++            h.lan_get = mh_lan_get;
++            h.lan_set = mh_lan_set;
++            bmenu_init(&h);
++            std::string pfd = cfg.str("party.fd", "");
++            if (pfd.empty() && getenv("PIXELADO_PARTY_FD")) pfd = getenv("PIXELADO_PARTY_FD");
++            if (!pfd.empty()) {
++                const bool ok = party_open(atoi(pfd.c_str()), bmenu_game(), h.resume_on, cfg.str("room.gid", ""));
++                party_channel = ok;
++                Log(LogLevel::Info, "[fbdev] %s (fd %s)\n",
++                    ok ? "Pixelado Party's channel: the menu is Party's" : "no channel to Pixelado Party: our own menu",
++                    pfd.c_str());
++            }
++            bmenu_session_start();
++        }
++        Log(LogLevel::Info, "[fbdev] %dx%d panel, layout %s, menu %s, swap %s, cursor %s+%s\n", fb.w, fb.h,
++            cfg.str("fbdev.layout", "side").c_str(), menu_how.c_str(), swap_how.c_str(), cursor_how.c_str(),
++            cursor_button.c_str());
++
++        std::thread emu_thread([this] { emu_loop(); });
++
++        std::vector<pollfd> pfd;
++        for (auto& d : input.devs) pfd.push_back({d.fd, POLLIN, 0});
++        bool prev_swap = false, prev_layout = false, prev_combo = false;
++        long shown = 0, shown_mark = 0;
++        long long since = now_us();
++        long long last_loop = now_ms();
++        long long party_check_at = 0;
++        while (run.load() && !g_quit && !emu.stopped()) {
++            const int ready = poll(pfd.data(), pfd.size(), 4);
++            if (party_channel && now_ms() - party_check_at >= 250) {
++                party_check_at = now_ms();
++                if (getppid() == 1 || !party_up()) {
++                    // Party died (or closed the channel): on fbdev nothing takes the panel back for
++                    // us, so leave cleanly through the normal quit path (panel restored, saves done).
++                    Log(LogLevel::Info, "[fbdev] Pixelado Party is gone: quitting\n");
++                    g_quit = true;
++                    break;
++                }
++            }
++            (void)ready;
++            input.read_all();
++            const long long now = now_ms();
++            const double dt = std::min(100.0, std::max(0.0, (double)(now - last_loop) / 1000.0));
++            last_loop = now;
++
++            // hotkeys (edges; the menu chord opens on the press and its buttons never reach the game)
++            const bool combo = menu_on && input.menu_combo(menu_how);
++            if (combo && !prev_combo) {
++                open_menu(0);
++                prev_combo = input.menu_combo(menu_how);
++                prev_swap = swap_btn();
++                prev_layout = layout_btn();
++                continue;
++            }
++            prev_combo = combo;
++            if (!combo) {
++                in_keys = input.ds_keys();
++                if (swap_btn() && !prev_swap) {
++                    swapped = !swapped;
++                    Log(LogLevel::Info, "[fbdev] screens swapped (%s first)\n", swapped ? "bottom" : "top");
++                }
++                if (layout_btn() && !prev_layout) {
++                    layout = (layout + 1) % LAY_COUNT;
++                    Log(LogLevel::Info, "[fbdev] layout %s\n", kLayoutNames[layout]);
++                }
++            } else
++                in_keys = 0;
++            prev_swap = swap_btn();
++            prev_layout = layout_btn();
++
++            // the virtual cursor: the chosen stick moves it over the bottom screen; its button presses
++            if (cursor_how != "off") {
++                const float sx = cursor_how == "lstick" ? input.lstick_x : input.rstick_x;
++                const float sy = cursor_how == "lstick" ? input.lstick_y : input.rstick_y;
++                if (sx != 0.0f || sy != 0.0f) {
++                    cur_x = std::clamp(cur_x + sx * 290.0f * (float)dt, 0.0f, 255.0f);
++                    cur_y = std::clamp(cur_y + sy * 215.0f * (float)dt, 0.0f, 191.0f);
++                    cur_until = now + 3000;
++                }
++            }
++            if (input.touch_down) {
++                const Rect r = bottom_rect();
++                const int px = input.touch_px * fb.w / 100000;
++                const int py = input.touch_py * fb.h / 100000;
++                const int dx = std::clamp((px - r.x) * 256 / std::max(1, r.w), 0, 255);
++                const int dy = std::clamp((py - r.y) * 192 / std::max(1, r.h), 0, 191);
++                in_touch = (dy << 16) | dx;
++            } else if (now < cur_until && input.down(cursor_btn_code()) && cursor_how != "off") {
++                in_touch = ((int)cur_y << 16) | (int)cur_x;
++            } else
++                in_touch = -1;
++
++            if (menu_on && emu.room_hold_others() > 0) { open_menu(-1); continue; }
++
++            const int i = queue.take(0);
++            if (i >= 0) {
++                last_slot = i;
++                if (!ceded) present_slot(queue.slots[i], now < cur_until && cursor_how != "off");
++                queue.done(i);
++                shown++;
++                feed.repeats = 0;
++            }
++            if (stats_every > 0 && shown - shown_mark >= stats_every) {
++                const long long t = now_us();
++                const double sec = (t - since) / 1e6;
++                Log(LogLevel::Info, "[fbdev] %ld frames shown in %.2f s (%.2f/s), %ld dropped\n",
++                    shown - shown_mark, sec, sec > 0 ? (shown - shown_mark) / sec : 0, queue.dropped);
++                shown_mark = shown;
++                since = t;
++            }
++        }
++        const bool signalled = g_quit.load();
++        run = false;
++        pcv.notify_all();
++        queue.cv.notify_all();
++        if (emu_thread.joinable()) emu_thread.join();
++        Log(LogLevel::Info, "[fbdev] %s: %ld frames shown\n", signalled ? "asked to quit" : "quit", shown);
++
++        const bool lobby_spot = !cfg.str("wifi.lobbyctl_dir", "").empty();
++        if (g_save || (cfg.flag("resume.on_quit", true) && !nosave && !lobby_spot))
++            emu.save_state(0);  // (the menu's Quit saves too, as in kms; Quit without saving does not)
++        if (gov_started) cpugov_stop();
++#ifdef BANANADS_ALSA
++        if (!cfg.str("wifi.lobbyctl_dir", "").empty()) alsa_release(snd);
++        else alsa_stop(snd);
++#endif
++        for (auto& d : input.devs) ::close(d.fd);
++        party_close();
++        fb.close();
++        return 0;
++    }
++
++};
++
++}  // namespace
++
++int run_fbdev(Emu& emu, const Config& cfg) {
++    FbFrontend f(emu, cfg);
++    return f.run_frontend();
++}
++
++}  // namespace bananads
+diff --git a/bananads/src/main.cpp b/bananads/src/main.cpp
+index 4facd83..2b19c5b 100644
+--- a/bananads/src/main.cpp
++++ b/bananads/src/main.cpp
+@@ -138,6 +138,9 @@ int main(int argc, char** argv) {
+ #ifdef BANANADS_KMS
+         def = "kms";
+ #endif
++#ifdef BANANADS_FBDEV
++        if (def == "headless") def = "fbdev";
++#endif
+ #ifdef BANANADS_SDL
+         if (display || def == "headless") def = "sdl";
+ #endif
+@@ -192,6 +195,11 @@ int main(int argc, char** argv) {
+         } else if (fe == "headless") {
+             code = run_headless(emu, cfg);
+         }
++#ifdef BANANADS_FBDEV
++        else if (fe == "fbdev") {
++            code = run_fbdev(emu, cfg);
++        }
++#endif
+ #ifdef BANANADS_SDL
+         else if (fe == "sdl") {
+             code = run_sdl(emu, cfg);
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index a121d52..32920ea 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -40,6 +40,9 @@
+ #include "lang.h"
+ #include "menu.h"
+ #include "ra.h"
++#ifdef BANANADS_ALSA
++#include <alsa/asoundlib.h>
++#endif
+ 
+ static bmenu_host H;
+ static void mlog(const char *fmt, ...) {
+@@ -459,14 +462,111 @@ static void when_text(time_t t, char *out, size_t n) {
+  * boot (before, the first backlight's raw value went there, which bananad read as thousandths). */
+ static const char *BLN[2] = { "backlight1", "backlight0" };   /* top, bottom */
+ static int bl_read(const char *path) { FILE *f = fopen(path, "r"); int v = -1; if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); } return v; }
++
++/* muOS fallbacks (the fbdev frontend): no /usr/libexec/banana/volume and no backlight sysfs there, so
++ * the level comes from the ALSA mixer control muOS drives and the brightness from its dispdbg setbl
++ * console (0..255). Used only when the BananaOS script/sysfs are absent; BananaOS is unchanged. */
++static int volume_script_ok(void) { return access("/usr/libexec/banana/volume", X_OK) == 0; }
++#ifdef BANANADS_ALSA
++static snd_mixer_elem_t *mx_find(snd_mixer_t *mx) {
++    static const char *const names[] = { "digital volume", "Master", "PCM" };
++    for (snd_mixer_elem_t *e = snd_mixer_first_elem(mx); e; e = snd_mixer_elem_next(e)) {
++        const char *n = snd_mixer_selem_get_name(e);
++        if (!n) continue;
++        for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
++            if (!strcmp(n, names[i])) return e;
++    }
++    return 0;
++}
++static int mx_volume_pct(void) {
++    snd_mixer_t *mx = 0;
++    if (snd_mixer_open(&mx, 0) < 0) return -1;
++    snd_mixer_elem_t *el = 0;
++    int out = -1;
++    if (snd_mixer_attach(mx, "hw:0") == 0 || snd_mixer_attach(mx, "default") == 0) {
++        if (snd_mixer_selem_register(mx, 0, 0) == 0 && snd_mixer_load(mx) == 0 && (el = mx_find(mx)) != 0) {
++            long lo = 0, hi = 0;
++            snd_mixer_selem_get_playback_volume_range(el, &lo, &hi);
++            long sum = 0; int n = 0;
++            for (int ch = 0; ch < 8; ch++) {
++                snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
++                if (!snd_mixer_selem_has_playback_channel(el, c)) continue;
++                long v = lo;
++                if (snd_mixer_selem_get_playback_volume(el, c, &v) == 0) { sum += v; n++; }
++            }
++            if (n && hi > lo) out = (int)((sum / n - lo) * 100 / (hi - lo));
++        }
++    }
++    snd_mixer_close(mx);
++    return out;
++}
++static void mx_volume_set(int pct) {
++    snd_mixer_t *mx = 0;
++    if (snd_mixer_open(&mx, 0) < 0) return;
++    snd_mixer_elem_t *el = 0;
++    if ((snd_mixer_attach(mx, "hw:0") == 0 || snd_mixer_attach(mx, "default") == 0) &&
++        snd_mixer_selem_register(mx, 0, 0) == 0 && snd_mixer_load(mx) == 0 && (el = mx_find(mx)) != 0) {
++        long lo = 0, hi = 0;
++        snd_mixer_selem_get_playback_volume_range(el, &lo, &hi);
++        const long raw = lo + (hi - lo) * (pct < 0 ? 0 : pct > 100 ? 100 : pct) / 100;
++        if (snd_mixer_selem_has_playback_switch(el))
++            for (int ch = 0; ch < 8; ch++) {
++                snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
++                if (snd_mixer_selem_has_playback_channel(el, c)) snd_mixer_selem_set_playback_switch(el, c, 1);
++            }
++        for (int ch = 0; ch < 8; ch++) {
++            snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
++            if (snd_mixer_selem_has_playback_channel(el, c)) snd_mixer_selem_set_playback_volume(el, c, raw);
++        }
++    }
++    snd_mixer_close(mx);
++}
++#else
++static int mx_volume_pct(void) { return -1; }
++static void mx_volume_set(int pct) { (void)pct; }
++#endif
++static int dispdbg_write(const char *path, const char *v) {
++    FILE *f = fopen(path, "w");
++    if (!f) return 0;
++    int ok = fputs(v, f) >= 0;
++    if (fclose(f)) ok = 0;
++    return ok;
++}
++static pthread_mutex_t dispdbg_mu = PTHREAD_MUTEX_INITIALIZER;
++static int dispdbg_getbl(void) {
++    pthread_mutex_lock(&dispdbg_mu);
++    int out = -1;
++    if (dispdbg_write("/sys/kernel/debug/dispdbg/name", "disp0") &&
++        dispdbg_write("/sys/kernel/debug/dispdbg/command", "getbl") &&
++        dispdbg_write("/sys/kernel/debug/dispdbg/start", "1\n")) {
++        FILE *f = fopen("/sys/kernel/debug/dispdbg/info", "r");
++        if (f) { if (fscanf(f, "%d", &out) != 1) out = -1; fclose(f); }
++    }
++    pthread_mutex_unlock(&dispdbg_mu);
++    return out;
++}
++static int dispdbg_setbl(int param) {
++    char b[32];
++    snprintf(b, sizeof b, "%d", param);
++    pthread_mutex_lock(&dispdbg_mu);
++    int ok = dispdbg_write("/sys/kernel/debug/dispdbg/name", "disp0") &&
++             dispdbg_write("/sys/kernel/debug/dispdbg/command", "setbl") &&
++             dispdbg_write("/sys/kernel/debug/dispdbg/param", b) &&
++             dispdbg_write("/sys/kernel/debug/dispdbg/start", "1\n");
++    pthread_mutex_unlock(&dispdbg_mu);
++    return ok;
++}
++
+ static int bl_pm(int i) {            /* a panel's level now, thousandths of its maximum (-1: none) */
+     char p[96]; snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BLN[i]); int mx = bl_read(p);
+     snprintf(p, sizeof p, "/sys/class/backlight/%s/brightness", BLN[i]); int v = bl_read(p);
+-    return mx > 0 && v >= 0 ? v * 1000 / mx : -1;
++    if (mx > 0 && v >= 0) return v * 1000 / mx;
++    int d = dispdbg_getbl();  // (muOS: one panel, the dispdbg level is both panels' here)
++    return d >= 0 ? d * 1000 / 255 : -1;
+ }
+ static void bl_set_pm(int i, int pm) {
+     char p[96]; snprintf(p, sizeof p, "/sys/class/backlight/%s/max_brightness", BLN[i]); int mx = bl_read(p);
+-    if (mx <= 0) return;
++    if (mx <= 0) { dispdbg_setbl(pm * 255 / 1000); return; }  // (muOS dispdbg)
+     int v = mx * pm / 1000; if (v < 1) v = 1;
+     snprintf(p, sizeof p, "/sys/class/backlight/%s/brightness", BLN[i]);
+     FILE *f = fopen(p, "w");
+@@ -474,7 +574,8 @@ static void bl_set_pm(int i, int pm) {
+     if (f && fclose(f)) ok = 0;
+     if (!ok) { static int said; if (!said++) mlog("[menu] brightness: can't write %s\n", p); }
+ }
+-static int volume_get(void) {         /* -1: the script gave no level (the refresh then keeps what is shown) */
++static int volume_get(void) {         /* -1: no level available (the refresh then keeps what is shown) */
++    if (!volume_script_ok()) return mx_volume_pct();
+     FILE *p = popen("/usr/libexec/banana/volume get 2>/dev/null", "r"); if (!p) return -1;
+     int v = -1; if (fscanf(p, "%d", &v) != 1) v = -1;
+     pclose(p);
+@@ -501,8 +602,10 @@ static void *worker(void *a) {       /* the volume script and the saved brightne
+         pthread_mutex_unlock(&wm);
+         char cmd[96];
+         if (v >= 0) {
+-            snprintf(cmd, sizeof cmd, "/usr/libexec/banana/volume set %d >/dev/null 2>&1", v); if (system(cmd)) {}
+-            if (system("killall -HUP bananad >/dev/null 2>&1")) {}   /* it stores the level across reboots */
++            if (volume_script_ok()) {
++                snprintf(cmd, sizeof cmd, "/usr/libexec/banana/volume set %d >/dev/null 2>&1", v); if (system(cmd)) {}
++                if (system("killall -HUP bananad >/dev/null 2>&1")) {}   /* it stores the level across reboots */
++            } else mx_volume_set(v);
+         }
+         if (b >= 0) {
+             int t = bl_pm(0), u = bl_pm(1);
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index febc9bc..6913bec 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -270,7 +270,7 @@ std::string lan_lines(PartyHost& h) {
+     return s;
+ }
+ 
+-void send_opts(int vol, int bri, int fps) {
++void send_opts(int vol, int bri, int fps, int layout) {
+     char b[128];
+     snprintf(b, sizeof b, "OPT key=volume type=int value=%d min=0 max=100", vol);
+     send_raw(b);
+@@ -280,6 +280,10 @@ void send_opts(int vol, int bri, int fps) {
+         snprintf(b, sizeof b, "OPT key=fps type=bool value=%d", fps ? 1 : 0);
+         send_raw(b);
+     }
++    if (layout >= 0) {
++        snprintf(b, sizeof b, "OPT key=screen.layout type=int value=%d min=0 max=7", layout);
++        send_raw(b);
++    }
+     send_raw("OPTS_END");
+ }
+ 
+@@ -342,7 +346,7 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+     std::string lan = lan_lines(h);
+     if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+     // what Party needs to draw first, then the screen
+-    send_opts(vol, bri, fps);
++    send_opts(vol, bri, fps, h.layout());
+     send_raw(lan);
+     send_raw("HOLD n=" + std::to_string(hold_n) + " names=" + esc(names));
+     char b[96];
+@@ -467,11 +471,18 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+             if (h.opts_tick(&v, &br) && (v != vol || br != bri)) {
+                 vol = v;
+                 bri = br;
+-                send_opts(vol, bri, fps);
++                send_opts(vol, bri, fps, h.layout());
+             }
+         }
+     }
+     // the screen back
++    if (out == PartyMenu::Fallback) {
++        // We keep the panels: say so explicitly (SCREEN state=failed) and give Party a moment to
++        // stop presenting, or both processes draw at once (the fbdev case has no master to arbitrate).
++        send_raw("SCREEN state=failed reason=revoked");
++        std::vector<Line> stale;
++        read_lines(120, stale);
++    }
+     h.opts_close();
+     // (our own menu next keeps our hold of the room: it is ours again at once; the wait screen next lets it go)
+     if (held && (out != PartyMenu::Fallback || !ours)) {
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 95bfb31..11b08ec 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -42,6 +42,10 @@ struct PartyHost {
+     virtual void opt_set(const std::string& key, int v) = 0;
+     virtual int opts_tick(int* vol, int* bri) = 0;
+     virtual void opts_close() = 0;
++    // the screen layout's index in the frontend's own list (Stream's Pantallas order), or -1 when the
++    // frontend has no layouts to offer: reported to Party at open (OPT key=screen.layout) so its menu
++    // can show the row; changes come back as CMD op=set key=screen.layout (opt_set above)
++    virtual int layout() { return -1; }
+     virtual void sound(int id) = 0;   // 0 move, 1 select, 2 back (the menu's WAVs, on the engine's sound device)
+     virtual void quit() = 0;          // the player quit from Party's menu (after it the frontend quits, as menu's quit)
+     // while Party has the screen: the engine's own input read and thrown away; how long a menu button (F, HOME, F2,
+diff --git a/bananads/src/wifi.cpp b/bananads/src/wifi.cpp
+index bf4ca94..788347d 100644
+--- a/bananads/src/wifi.cpp
++++ b/bananads/src/wifi.cpp
+@@ -17,6 +17,7 @@
+ #include <cstring>
+ #include <cstdio>
+ #include <ctime>
++#include <cstdlib>
+ #include <fstream>
+ 
+ #include "Platform.h"
+@@ -48,10 +49,59 @@ std::array<uint8_t, 6> wifi_mac_from_id(const std::string& id) {
+ }
+ 
+ std::array<uint8_t, 6> wifi_mac() {
+-    std::ifstream f("/etc/machine-id");
+-    std::string id;
+-    std::getline(f, id);
+-    return wifi_mac_from_id(id);
++    // One stable source, in order:
++    //  1. /etc/machine-id (BananaOS: unchanged behaviour, existing identities keep working).
++    //  2. The id persisted in our own data folder (ds-mac-id), once created it always wins, so the
++    //     MAC can never drift between boots (a wlan that is absent or renamed at first boot used to
++    //     move the identity to the random fallback and back).
++    //  3. This handheld's wireless MAC (muOS has no machine-id), persisted into ds-mac-id at once.
++    //  4. A random id persisted the same way. Only if the folder is unwritable do we fall back to a
++    //     per-boot derivation, with a warning: never write into the working directory.
++    const char* data_env = getenv("BANANADS_DATA");
++    const bool have_data_dir = data_env && *data_env && strcmp(data_env, ".") != 0;
++    const std::string id_path = have_data_dir ? std::string(data_env) + "/ds-mac-id" : "";
++    auto persisted_id = [&]() -> std::string {
++        if (id_path.empty()) return "";
++        std::ifstream f(id_path);
++        std::string id;
++        std::getline(f, id);
++        return id;
++    };
++    {
++        std::ifstream f("/etc/machine-id");
++        std::string id;
++        std::getline(f, id);
++        if (!id.empty()) return wifi_mac_from_id(id);
++    }
++    if (std::string id = persisted_id(); !id.empty()) return wifi_mac_from_id(id);
++    std::string seed;
++    for (const char* dev : {"wlan0", "wlan1"}) {
++        const std::string path = std::string("/sys/class/net/") + dev + "/address";
++        std::ifstream a(path);
++        std::string mac;
++        std::getline(a, mac);
++        if (mac.size() == 17 && mac != "00:00:00:00:00:00") { seed = mac; break; }
++    }
++    if (seed.empty()) {
++        // a random seed, persisted below like any other: stable from now on
++        unsigned char rnd[16] = {};
++        if (FILE* r = fopen("/dev/urandom", "rb")) {
++            if (fread(rnd, 1, sizeof rnd, r) != sizeof rnd) memset(rnd, 0, sizeof rnd);
++            fclose(r);
++        }
++        char hex[40] = {};
++        for (int i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", rnd[i]);
++        seed = hex;
++    }
++    if (!id_path.empty()) {
++        if (write_file_durable(id_path, seed.data(), seed.size()) && persisted_id() == seed)
++            return wifi_mac_from_id(seed);
++        Log(LogLevel::Warn, "[wifi] could not persist the DS MAC id in %s: this boot's MAC may differ\n",
++            id_path.c_str());
++    } else {
++        Log(LogLevel::Warn, "[wifi] BANANADS_DATA is unset: the DS MAC id is not persisted (may differ next boot)\n");
++    }
++    return wifi_mac_from_id(seed);
+ }
+ 
+ std::string format_mac(const std::array<uint8_t, 6>& m) {

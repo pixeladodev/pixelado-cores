@@ -1,0 +1,264 @@
+TDLS is only requested from a peer that announced it (Cmd_Caps, bit 0, sent with the join; old builds announce nothing and are never asked), and a setup whose peer then goes silent for over 6 s is torn down once and never retried this session, back through the AP. The host also sends its MP receive timeout and grace with the join (Cmd_SessionParams) and the client adopts them, so one session has one set of deadlines whatever BANANADS_LAN_TIMEOUT_MS each console was started with.
+diff --git a/src/net/LAN.cpp b/src/net/LAN.cpp
+index 9990c5f..8d2d0b6 100644
+--- a/src/net/LAN.cpp
++++ b/src/net/LAN.cpp
+@@ -135,7 +135,9 @@ static int EnvInt(const char* name, int def, int lo, int hi)
+     Platform::Log(Platform::LogLevel::Warn, "LAN: %s=%s ignored (%d-%d)\n", name, e, lo, hi);
+     return def;
+ }
+-static int GraceMS() { static int v = -1; if (v < 0) v = EnvInt("BANANADS_LAN_GRACE_MS", 300, 0, 2000); return v; }
++static int AdoptedGraceMS = -1;  // the host's grace, adopted at join (Cmd_SessionParams): -1 = our own env/default
++static void AdoptGraceMS(int ms) { if (ms >= 0 && ms <= 2000) AdoptedGraceMS = ms; }
++static int GraceMS() { if (AdoptedGraceMS >= 0) return AdoptedGraceMS; static int v = -1; if (v < 0) v = EnvInt("BANANADS_LAN_GRACE_MS", 300, 0, 2000); return v; }
+ static int ResendMS() { static int v = -1; if (v < 0) v = EnvInt("BANANADS_LAN_RESEND_MS", 20, 5, 200); return v; }
+ static int DropPermille() { static int v = -1; if (v < 0) v = EnvInt("BANANADS_LAN_DROP", 0, 0, 500); return v; }
+ static bool Drop()
+@@ -314,6 +316,8 @@ enum
+     // Pixelado: the room's pause (LAN::SetHold)
+     Cmd_Hold = 0x50,        // 50 -- client->host -- [on]: our menu opened (1) or closed (0)
+     Cmd_HoldState = 0x51,   // 51 -- host->client -- [mask lo, mask hi]: the players holding the room
++    Cmd_Caps = 0x52,        // 52 -- client->host -- [caps]: bit 0 = this build will do TDLS (BANANADS_LAN_TDLS=1)
++    Cmd_SessionParams = 0x53, // 53 -- host->client -- [MPRecvTimeout ms, grace u16le]: the session's deadlines, adopted by the client
+ };
+ 
+ const int kDiscoveryPort = 7063;
+@@ -510,7 +514,27 @@ void LAN::EndDiscovery()
+ // access point, which in our measurements cut the round trip by about 1.5 ms and brought home Wi-Fi to Direct Link's
+ // frame rate, but on the RTL8821CS it also brought bursts of late packets that ended Mario Kart DS sessions (5 of
+ // 8 games), so it stays opt-in. Only in station mode (Direct Link is IBSS and goes direct already); any failure leaves things as they are.
+-static char BananaTdlsPeers[16][18] = {};
++struct BananaTdlsPeer
++{
++    char Mac[18] = {};
++    u32 IP = 0;
++    u64 SetupMS = 0;
++    u64 LastRxMS = 0;
++    bool Banned = false;  // went silent after the setup: torn down, never retried this session
++};
++static BananaTdlsPeer BananaTdlsPeers[16] = {};
++static u8 BananaPeerCaps[16] = {};       // per player id, from Cmd_Caps (0 = unknown or none: no TDLS)
++static u32 BananaTdlsRefused[16] = {};   // ips whose TDLS_SETUP was refused (not retried this session)
++static BananaTdlsPeer* BananaTdlsByIP(u32 ip)
++{
++    for (auto& slot : BananaTdlsPeers)
++        if (slot.IP == ip && (slot.Mac[0] || slot.Banned)) return &slot;
++    return nullptr;
++}
++static void BananaTdlsNoteRx(u32 ip)
++{
++    if (BananaTdlsPeer* s = BananaTdlsByIP(ip)) s->LastRxMS = Platform::GetMSCount();
++}
+ 
+ // One command to wpa_supplicant's control socket; returns the reply length, or -1.
+ static int BananaWpaCmd(const char* cmd, char* reply, size_t replylen)
+@@ -595,31 +619,91 @@ static void BananaTdlsSetup(u32 peeraddr)
+     bool ok = n > 0 && !strncmp(buf, "OK", 2);
+     if (ok)
+     {
+-        for (auto& slot : BananaTdlsPeers)
++        BananaTdlsPeer* slot = BananaTdlsByIP(peeraddr);
++        if (!slot)
++        {
++            for (auto& s : BananaTdlsPeers)
++                if (!s.Mac[0] && !s.Banned) { slot = &s; break; }
++        }
++        if (slot)
+         {
+-            if (!strcmp(slot, mac)) break;
+-            if (!slot[0]) { snprintf(slot, sizeof(slot), "%s", mac); break; }
++            snprintf(slot->Mac, sizeof(slot->Mac), "%s", mac);
++            slot->IP = peeraddr;
++            slot->SetupMS = slot->LastRxMS = Platform::GetMSCount();
++            slot->Banned = false;
+         }
+     }
++    else
++    {
++        for (auto& r : BananaTdlsRefused)
++            if (!r) { r = peeraddr; break; }
++    }
+     Platform::Log(Platform::LogLevel::Info, "LAN: TDLS with %s (%s): %s\n", ip, mac, ok ? "requested" : "refused");
+ }
+ 
++static void BananaTdlsTeardownOne(BananaTdlsPeer& slot)
++{
++    char cmd[64], buf[256];
++    snprintf(cmd, sizeof(cmd), "TDLS_TEARDOWN %s", slot.Mac);
++    int n = BananaWpaCmd(cmd, buf, sizeof(buf));
++    Platform::Log(Platform::LogLevel::Info, "LAN: TDLS with %s ended: %s\n", slot.Mac,
++        n > 0 && !strncmp(buf, "OK", 2) ? "ok" : "failed");
++    slot.Mac[0] = '\0';
++}
++
+ static void BananaTdlsTeardown()
+ {
+     for (auto& slot : BananaTdlsPeers)
+     {
+-        if (!slot[0]) continue;
+-        char cmd[64], buf[256];
+-        snprintf(cmd, sizeof(cmd), "TDLS_TEARDOWN %s", slot);
+-        int n = BananaWpaCmd(cmd, buf, sizeof(buf));
+-        Platform::Log(Platform::LogLevel::Info, "LAN: TDLS with %s ended: %s\n", slot,
+-            n > 0 && !strncmp(buf, "OK", 2) ? "ok" : "failed");
+-        slot[0] = '\0';
++        if (slot.Mac[0]) BananaTdlsTeardownOne(slot);
++        slot = BananaTdlsPeer{};
++    }
++    memset(BananaPeerCaps, 0, sizeof(BananaPeerCaps));
++    memset(BananaTdlsRefused, 0, sizeof(BananaTdlsRefused));
++}
++
++// The host's TDLS housekeeping, from LAN::Process: set a link up only with a peer that announced
++// TDLS (Cmd_Caps bit 0), and tear it down (once, for the session) when that peer goes silent after
++// the setup: a console whose stack does not do TDLS (muOS) would otherwise black-hole the session.
++static void BananaTdlsHostTick(LAN::Player* players, const u8* misscount)
++{
++    const u64 now = Platform::GetMSCount();
++    for (int id = 0; id < 16; id++)
++    {
++        if (players[id].Status != LAN::Player_Client) continue;
++        const u32 ip = players[id].Address;
++        BananaTdlsPeer* slot = BananaTdlsByIP(ip);
++        if (slot && slot->Banned) continue;
++        if (slot && slot->Mac[0])
++        {
++            // Liveness from melonDS' own bookkeeping, not packet timestamps: a peer that replies
++            // keeps its miss count at 0 (MPNoteActivity); a peer the TDLS link black-holes climbs
++            // to kMPMaxMisses (20 unanswered commands) and is then torn down once, for the session.
++            // (Tracking raw packet arrivals here missed the MP reply path and tore live links down.)
++            if (misscount[id] >= 20)
++            {
++                Platform::Log(Platform::LogLevel::Info,
++                    "LAN: TDLS peer %s stopped replying (misses %d): tearing the link down (back through the AP)\n",
++                    slot->Mac, (int)misscount[id]);
++                BananaTdlsTeardownOne(*slot);
++                slot->Banned = true;  // (IP/MAC stay noted: never retry it this session)
++            }
++            continue;
++        }
++        if (!(BananaPeerCaps[id] & 1)) continue;  // (unknown or none: an older or muOS build, never asked)
++        bool refused = false;
++        for (u32 r : BananaTdlsRefused)
++            if (r == ip) refused = true;
++        if (!refused) BananaTdlsSetup(ip);
+     }
+ }
+ #else
+ static void BananaTdlsSetup(u32) {}
+ static void BananaTdlsTeardown() {}
++static u8 BananaPeerCaps[16] = {};
++static u32 BananaTdlsRefused[16] = {};
++static void BananaTdlsNoteRx(u32) {}
++static void BananaTdlsHostTick(LAN::Player*, const u8*) {}
+ #endif
+ 
+ // BananaDS: the session's UDP packets are marked with DSCP 46 (EF) by default; BANANADS_LAN_DSCP (0-63, in
+@@ -681,6 +765,8 @@ bool LAN::StartHost(const char* playername, int numplayers)
+     HoldMask = MyHold ? 1 : 0;   // (our menu open as the session starts: we hold it from the start)
+     Active = true;
+     IsHost = true;
++    memset(BananaPeerCaps, 0, sizeof(BananaPeerCaps));
++    memset(BananaTdlsRefused, 0, sizeof(BananaTdlsRefused));
+ 
+     StartDiscovery();
+     return true;
+@@ -766,6 +852,13 @@ bool LAN::StartClient(const char* playername, const char* host)
+                 ENetPacket* pkt = enet_packet_create(cmd, 9+sizeof(Player), ENET_PACKET_FLAG_RELIABLE);
+                 enet_peer_send(event.peer, Chan_Cmd, pkt);
+ 
++                {   // announce TDLS willingness (only when this build opted in, as run-engine does on BananaOS)
++                    const char* e = getenv("BANANADS_LAN_TDLS");
++                    u8 caps[2] = {Cmd_Caps, (u8)(e && !strcmp(e, "1") ? 1 : 0)};
++                    ENetPacket* cpkt = enet_packet_create(caps, sizeof(caps), ENET_PACKET_FLAG_RELIABLE);
++                    enet_peer_send(event.peer, Chan_Cmd, cpkt);
++                }
++
+                 conn = 2;
+                 break;
+             }
+@@ -1039,7 +1132,6 @@ void LAN::ProcessHostEvent(ENetEvent& event)
+                 break;
+             }
+ 
+-            BananaTdlsSetup(event.peer->address.host);
+ 
+             // client connected; assign player number
+ 
+@@ -1067,6 +1159,13 @@ void LAN::ProcessHostEvent(ENetEvent& event)
+                 ENetPacket* pkt = enet_packet_create(cmd, 11, ENET_PACKET_FLAG_RELIABLE);
+                 enet_peer_send(event.peer, Chan_Cmd, pkt);
+ 
++                {   // the session's deadlines: the client adopts them (one set per session, the host's)
++                    const int grace = mprec::GraceMS();
++                    u8 sp[4] = {Cmd_SessionParams, (u8)MPRecvTimeout, (u8)(grace & 0xFF), (u8)((grace >> 8) & 0xFF)};
++                    ENetPacket* spkt = enet_packet_create(sp, sizeof(sp), ENET_PACKET_FLAG_RELIABLE);
++                    enet_peer_send(event.peer, Chan_Cmd, spkt);
++                }
++
+                 Platform::Mutex_Lock(PlayersMutex);
+ 
+                 Players[id].ID = id;
+@@ -1116,10 +1215,19 @@ void LAN::ProcessHostEvent(ENetEvent& event)
+     case ENET_EVENT_TYPE_RECEIVE:
+         {
+             if (event.packet->dataLength < 1) break;
++            BananaTdlsNoteRx(event.peer->address.host);
+ 
+             u8* data = (u8*)event.packet->data;
+             switch (data[0])
+             {
++            case Cmd_Caps: // client announcing what it can do (bit 0: TDLS)
++                {
++                    if (event.packet->dataLength != 2) break;
++                    Player* player = (Player*)event.peer->data;
++                    if (player) BananaPeerCaps[player->ID] = data[1];
++                }
++                break;
++
+             case Cmd_PlayerInfo: // client sending player info
+                 {
+                     if (event.packet->dataLength != (9+sizeof(Player))) break;
+@@ -1373,6 +1481,20 @@ void LAN::ProcessClientEvent(ENetEvent& event)
+                     MPSetActive(player->ID, false, "its wifi powered off");
+                 }
+                 break;
++            case Cmd_SessionParams: // the host: this session's deadlines, adopted as ours
++                {
++                    if (event.packet->dataLength != 4 || event.peer != RemotePeers[0]) break;
++                    const int timeout = data[1];
++                    const int grace = data[2] | (data[3] << 8);
++                    if (timeout >= 1 && timeout <= 100 && timeout != MPRecvTimeout)
++                    {
++                        Platform::Log(Platform::LogLevel::Info, "LAN: MP receive timeout %d ms -> %d ms (the host's)\n",
++                                      MPRecvTimeout, timeout);
++                        MPRecvTimeout = timeout;
++                    }
++                    mprec::AdoptGraceMS(grace);
++                }
++                break;
+             case Cmd_HoldState: // the host: who holds the room
+                 {
+                     if (event.packet->dataLength != 3 || event.peer != RemotePeers[0]) break;
+@@ -1461,6 +1583,7 @@ void LAN::ProcessLAN(int type)
+             else if (header->SenderID == MyPlayer.ID)
+                 good = false;
+ 
++            if (good) BananaTdlsNoteRx(event.peer->address.host);  // (MP traffic counts as TDLS liveness too)
+             if (good) event.packet->userData = event.peer;
+             if (good && TakeDuplicateCmd(event.packet))
+             {
+@@ -1509,6 +1632,13 @@ void LAN::Process()
+     ProcessLAN(0);
+     RepeatTick();
+ 
++    if (IsHost)
++    {
++        static u64 lastTdlsTick = 0;
++        const u64 now = Platform::GetMSCount();
++        if (now - lastTdlsTick >= 250) { lastTdlsTick = now; BananaTdlsHostTick(Players, MPMissCount); }
++    }
++
+     if (ConnectedBitmask != landiag::LastBitmask)
+     {
+         Platform::Log(Platform::LogLevel::Debug, "[diag] LAN ConnectedBitmask %04X -> %04X (me=%d, host=%d, last MP host=%d)\n",
