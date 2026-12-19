@@ -1,0 +1,56 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] LAN: a room member that left is no longer waited for, by name
+
+The room's PEER_LEFT names a member that left (its app closed or failed). The
+engine now takes it out of the local MP at once (LAN::PeerLeft, matched by
+name among the other players, only when exactly one matches): the host stops
+waiting for its replies, and they fail from then on in the ACK and the
+W_CMDStat counters, as a DS out of range does. Before, the host waited the 20
+missed commands (6 s of 300 ms timeouts) first. Nothing changes without a
+PEER_LEFT.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/net/LAN.cpp b/src/net/LAN.cpp
+index 8d2d0b6..b900661 100644
+--- a/src/net/LAN.cpp
++++ b/src/net/LAN.cpp
+@@ -2338,6 +2338,23 @@ void LAN::SendWifiStateTo(ENetPeer* peer, int id, const char* why)
+     Platform::Log(Platform::LogLevel::Debug, "[diag] LAN our wifi is on: told player %d, who just joined (%s)\n", id, why);
+ }
+ 
++bool LAN::PeerLeft(const char* name)
++{
++    // the player's name is kept in 31 bytes (LAN::Player::Name, as the join copied it)
++    if (!name || !name[0]) return false;
++    int found = -1, n = 0;
++    for (const Player& p : GetPlayerList())
++    {
++        if (p.IsLocalPlayer || p.ID == MyPlayer.ID || p.Status == Player_Disconnected || p.Status == Player_None) continue;
++        if (strncmp(p.Name, name, 31) != 0) continue;
++        found = p.ID;
++        n++;
++    }
++    if (n != 1 || found < 0 || found >= 16) return false;
++    MPSetActive(found, false, "left the room");
++    return true;
++}
++
+ void LAN::MPSetActive(int id, bool on, const char* why)
+ {
+     if (id < 0 || id >= 16) return;
+diff --git a/src/net/LAN.h b/src/net/LAN.h
+index 2830f86..ec1d594 100644
+--- a/src/net/LAN.h
++++ b/src/net/LAN.h
+@@ -96,6 +96,10 @@ public:
+ 
+     std::map<u32, DiscoveryData> GetDiscoveryList();
+     std::vector<Player> GetPlayerList();
++    // Pixelado: a room member left (the room's PEER_LEFT, by its name): no longer waited for in local MP, as one
++    // that went out of range (its replies fail, the game sees it in its reply errors). Only a name that matches
++    // exactly one other player; true if it did. Emulator thread (the MP waits read the active mask).
++    bool PeerLeft(const char* name);
+     int GetNumPlayers() { return NumPlayers; }
+     int GetMaxPlayers() { return MaxPlayers; }
+     // BananaDS: a client's round trip to its host (ENet's, in ms; 0 on the host or with no host). The player list a
