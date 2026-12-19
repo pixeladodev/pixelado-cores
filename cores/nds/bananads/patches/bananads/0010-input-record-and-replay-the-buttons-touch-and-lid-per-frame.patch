@@ -1,0 +1,419 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] input: record and replay the buttons, touch and lid per frame
+
+input.record = <file> writes, for every emulated frame from the game's start, the buttons,
+the touch and the lid that reach the emulator, as text and only the changes. input.replay =
+<file> sets them back frame by frame over the frontend's pad; after its end the pad is back,
+or with input.replay_hold = on the last state stays. Both are off by default and then the
+only change on the frame path is one null test in Emu::run_frame. Run-ahead is off while
+either runs. Development only: it lets an agent repeat a menu path without a pad.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 5aadeb2..b0af451 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -236,6 +236,7 @@ add_executable(bananads
+     src/main.cpp
+     src/config.cpp
+     src/emu.cpp
++    src/input_log.cpp
+     src/prof.cpp
+     src/platform.cpp
+     src/mic.cpp
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index bf8c35c..8604e1a 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -206,6 +206,9 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `headless.window` | `0` | from `headless.measure_from` on, log the fps of every this many frames, then the slowest window and the slowest frame: how steady the speed is, not only its average |
+ | `headless.input` | none | scripted presses: `<frame>:<keys>[:<frames held>]`, comma-separated, keys joined by `+` (`a b select start right left up down r l x y`), held 6 frames by default: `600:start,900:a:10` |
+ | `log.file` | none | a copy of the log (stderr always gets it) |
++| `input.record` | none | **Development.** A file that gets, for every emulated frame from the game's start, the buttons, the touch and the lid that reach the emulator, as text: only the changes (`<frame> <keys> <touch> <lid>`, `keys` as `headless.input`'s names joined by `+` or `-`, `touch` `-` or `x,y`, `lid` 0/1), and an `end <frame>` line when the recording stops (`input_log.cpp`). Off by default; in every frontend (the hook is in `Emu::run_frame`, under all of them). Not with `input.replay`; a restart closes it; loading a state while it records makes it useless. Use `rtc.fixed` too, or the game's clock differs from run to run |
++| `input.replay` | none | **Development.** Plays such a file back: each frame it covers sets the buttons, the touch and the lid (over the frontend's pad); after its end (`end`, or one frame past the last change when there is none) the pad is back. A restart rewinds it. Run-ahead is off while it runs. Errors (a line, the order) are logged and the game runs with the pad |
++| `input.replay_hold` | `off` | with `input.replay`: after the replay's end the last state stays (a button held, e.g. A through a race) instead of the pad coming back |
+ | `log.level` | `1` | 0 debug, 1 info, 2 warnings, 3 errors |
+ | `log.time` | `off` | `on`: each log line starts with the seconds since boot (`CLOCK_BOOTTIME`, as `/proc/uptime`), to time a start against the launcher and the panels |
+ | `prof.hz` | `0` | a sampling profiler of the emulator's thread (`src/prof.cpp`), for a handheld without `perf`: `N` samples a second of that thread's CPU time (a `CLOCK_THREAD_CPUTIME_ID` timer signalling that thread alone; the kernel checks it at its tick, so it gets at most `CONFIG_HZ`, and the report says what it got). At the end a report: the share in JIT-generated code, by module, the top functions, the same by C++ class, and with `MELONDS_JIT_PERFMAP=1` the hottest JIT blocks (`mj9_`/`mj7_<guest address>`) and stubs. The emulation doesn't see it: the same frames, RAM and sound. `0`: off |
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 65d66b0..7964b57 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -143,6 +143,7 @@ Emu::~Emu() { shutdown(); }
+ void Emu::shutdown() {
+     if (shut_) return;
+     shut_ = true;
++    input_finish();  // (input.record: its end line)
+     if (prof_) prof_->finish();  // (its report: the emulator's thread is done by now)
+     flush_save(true);
+     fw_flush(true);
+@@ -1872,6 +1873,7 @@ void Emu::log_user_ram(const char* when) {
+ }
+ 
+ void Emu::restart() {
++    input_restart();  // (input.replay rewinds; input.record is closed)
+     std::lock_guard<std::mutex> g(net_mu_);
+     nds_->Reset();
+     arm9_clock();
+@@ -1954,6 +1956,7 @@ bool Emu::load_rom(const std::string& path) {
+     if (nds_) fw_flush(true);    // (the DS menu going: Banana Party's room loads its stub in this same process)
+     fw_copy_path_.clear();
+     fw_dirty_us_ = 0;
++    input_begin();  // input.record / input.replay (off: nothing)
+     // (@firmware: the room asking for the DS menu with "play @firmware"; boot=firmware: a launcher asking for it)
+     firmware_boot_ = path == "@firmware" || cfg_.str("boot", "game") == "firmware";
+     std::unique_ptr<NDSCart::CartCommon> cart;
+@@ -2874,6 +2877,7 @@ void Emu::run_frame() {
+     // diag-respuesta (BANANADS_LAN_TIMEOUT_MS set): the frame's RunFrame time, LAN waits inside it included
+     const auto rf0 = local_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+ #endif
++    if (input_) input_frame();  // input.record / input.replay (off: nothing)
+     nds_->RunFrame();
+     if (frames_run_ == 240 && !firmware_boot_) log_user_ram("4 s in");  // (did the game or anything else change it?)
+ #ifdef BANANADS_LAN
+@@ -2988,7 +2992,7 @@ void Emu::note_capture() {
+     }
+ }
+ 
+-bool Emu::runahead_ok() const { return !ra_broken_ && !ra_soft_threaded_ && nds_ && !local_ && nds_->ConsoleType == 0; }
++bool Emu::runahead_ok() const { return !ra_broken_ && !ra_soft_threaded_ && nds_ && !local_ && nds_->ConsoleType == 0 && !input_; }
+ 
+ bool Emu::run_ahead(int n, const std::function<void()>& before_last, const std::function<void()>& after_last) {
+     if (n < 1 || !runahead_ok()) return false;
+@@ -3061,9 +3065,14 @@ void Emu::set_cheats(std::vector<melonDS::ARCode> codes) { nds_->AREngine.Cheats
+ void Emu::set_keys(uint32_t pressed) { nds_->SetKeyMask(~pressed & 0xFFF); }
+ void Emu::set_lid(bool closed) { lid_closed_ = closed; nds_->SetLidClosed(closed); }
+ void Emu::touch(int x, int y) {
+-    nds_->TouchScreen((u16)std::clamp(x, 0, 255), (u16)std::clamp(y, 0, 191));
++    const int cx = std::clamp(x, 0, 255), cy = std::clamp(y, 0, 191);
++    touch_live_ = cx | cy << 16;  // (input.record: the touch as the frontend last set it)
++    nds_->TouchScreen((u16)cx, (u16)cy);
++}
++void Emu::release_touch() {
++    touch_live_ = -1;
++    nds_->ReleaseScreen();
+ }
+-void Emu::release_touch() { nds_->ReleaseScreen(); }
+ 
+ const uint8_t* Emu::main_ram() const { return nds_->MainRAM; }
+ const uint8_t* Emu::dtcm() const { return nds_->ARM9.DTCM; }
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 6107e82..a81ecd9 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -2,6 +2,7 @@
+ // folder, the microphone, Wi-Fi, savestates with a picture for the in-game menu).
+ #pragma once
+ #include <atomic>
++#include <cstdio>
+ #include <condition_variable>
+ #include <functional>
+ #include <mutex>
+@@ -46,6 +47,23 @@ void sched_off_emu_core();
+ 
+ class DirectLink;  // wifi.h
+ 
++// input.record / input.replay (input_log.cpp): the buttons, the touch and the lid per emulated frame from the game's
++// start. Off (input_ null) unless the config names a file.
++struct InputLog {
++    struct Step { long frame; uint32_t keys; int touch; bool lid; };  // touch: -1 released, else x | y << 16
++    bool record = false, hold = false;
++    FILE* out = nullptr;             // record: the file, closed at its end
++    std::vector<Step> steps;         // replay: the changes, in frame order
++    long end = 0;                    // replay: the frame it ends at
++    size_t next = 0;                 // replay: the next change to take
++    bool have = false, done = false; // have: a state is in force; done: the replay has ended
++    int touch_last = -1;             // replay: the touch it last set in the pad's TSC (-1: released, as at the start)
++    bool lid_last = false;           // replay: the lid it last set (open, as at the start)
++    Step cur{0, 0, -1, false};       // the state in force (replay) or last written (record)
++    long frame = 0;                  // the frames run since the game's start
++    ~InputLog() { if (out) fclose(out); }
++};
++
+ class Emu {
+ public:
+     explicit Emu(const Config& cfg);
+@@ -67,6 +85,10 @@ public:
+     void set_lid(bool closed);                 // closing the lid puts the game to sleep
+     void touch(int x, int y);                  // bottom-screen pixels, 0..255 x 0..191
+     void release_touch();
++    void input_frame();                        // input.record / input.replay: before each frame, only when on
++    void input_begin();                        // load_rom: the config's input.record or input.replay
++    void input_restart();                      // restart: a replay rewinds, a recording is closed
++    void input_finish();                       // shutdown: a recording's end line, the file closed
+ 
+     // 256x192 XRGB8888 each (times scale() both ways), valid until the next run_frame().
+     const uint32_t* top() const;
+@@ -281,6 +303,9 @@ private:
+     std::atomic<double> skew_req_{1.0};
+     std::atomic<long> swaps3d_{0};
+     bool lid_closed_ = false;  // the lid as set_lid last had it (emulator thread)
++    int touch_live_ = -1;      // the touch as touch()/release_touch() last had it (-1: released; x | y << 16)
++    std::unique_ptr<InputLog> input_;
++    bool read_input_replay(const std::string& path, InputLog& in);
+     uint32_t bank3d_ = 0;
+     double skew_cur_ = 1.0;
+     std::vector<int16_t> tap_;  // audio.tap: the mixer's 32768 Hz output (melonDS patch 0180), written at the quit
+diff --git a/bananads/src/input_log.cpp b/bananads/src/input_log.cpp
+new file mode 100644
+index 0000000..1d51b93
+--- /dev/null
++++ b/bananads/src/input_log.cpp
+@@ -0,0 +1,256 @@
++// input.record / input.replay: the buttons, the touch and the lid of every emulated frame from the game's start, as
++// text, and the same changes played back frame by frame. Off unless the config names a file: then run_frame calls
++// input_frame() before each frame, and nothing else changes. Development only (dev/DEVCTL.md in pixelado-party).
++//
++// The file: one change per line, '#' comments and blank lines ignored, frames never going back:
++//   <frame> <keys> <touch> <lid>   from <frame> on (frames since the game's start, the first is 0)
++//     keys:  a b select start right left up down r l x y joined by '+' ('-' for none; 0x<mask> also)
++//     touch: '-' released, or x,y (0..255, 0..191) on the bottom screen
++//     lid:   0 open, 1 shut
++//   end <frame>                    the replay ends here (a recording writes it when it stops). Without it the file
++//                                  ends one frame after its last change.
++// A replay sets the buttons of each frame it covers (over the frontend's pad); after its end the pad is back, or
++// with input.replay_hold=on the last state stays. Run-ahead is off while either runs (Emu::runahead_ok).
++#include "emu.h"
++#include "NDS.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace bananads {
++
++using melonDS::Platform::Log;
++using melonDS::Platform::LogLevel;
++using melonDS::u16;
++
++namespace {
++
++const char* const kKeyNames[12] = {"a", "b", "select", "start", "right", "left", "up", "down", "r", "l", "x", "y"};
++
++std::string keys_text(uint32_t keys) {
++    std::string s;
++    for (int b = 0; b < 12; b++)
++        if (keys & (1u << b)) {
++            if (!s.empty()) s += '+';
++            s += kKeyNames[b];
++        }
++    return s.empty() ? "-" : s;
++}
++
++bool parse_keys(const std::string& s, uint32_t& keys) {
++    if (s == "-") { keys = 0; return true; }
++    if (s.compare(0, 2, "0x") == 0) {
++        char* e = nullptr;
++        const unsigned long v = strtoul(s.c_str(), &e, 16);
++        if (*e || v > 0xFFF) return false;
++        keys = (uint32_t)v;
++        return true;
++    }
++    keys = 0;
++    size_t i = 0;
++    for (;;) {
++        const size_t p = s.find('+', i);
++        const std::string name = s.substr(i, p == std::string::npos ? std::string::npos : p - i);
++        int bit = -1;
++        for (int b = 0; b < 12; b++)
++            if (name == kKeyNames[b]) bit = b;
++        if (bit < 0) return false;
++        keys |= 1u << bit;
++        if (p == std::string::npos) return true;
++        i = p + 1;
++    }
++}
++
++std::string touch_text(int t) {
++    if (t < 0) return "-";
++    char buf[24];
++    snprintf(buf, sizeof buf, "%d,%d", t & 0xFFFF, t >> 16);
++    return buf;
++}
++
++bool parse_touch(const std::string& s, int& t) {
++    if (s == "-") { t = -1; return true; }
++    int x = 0, y = 0, n = 0;
++    if (sscanf(s.c_str(), "%d,%d%n", &x, &y, &n) != 2 || n != (int)s.size()) return false;
++    if (x < 0 || x > 255 || y < 0 || y > 191) return false;
++    t = x | y << 16;
++    return true;
++}
++
++}  // namespace
++
++// The file into in.steps; false (and why, in the log) if it can't be used.
++bool Emu::read_input_replay(const std::string& path, InputLog& in) {
++    FILE* f = fopen(path.c_str(), "r");
++    if (!f) {
++        Log(LogLevel::Error, "[input] input.replay: can't read %s\n", path.c_str());
++        return false;
++    }
++    char raw[512];
++    int lineno = 0;
++    bool has_end = false;
++    while (fgets(raw, sizeof raw, f)) {
++        lineno++;
++        std::string s(raw);
++        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
++        size_t lead = s.find_first_not_of(' ');
++        if (lead == std::string::npos || s[lead] == '#') continue;
++        s = s.substr(lead);
++        const char* why = nullptr;
++        if (s.compare(0, 4, "end ") == 0) {
++            in.end = atol(s.c_str() + 4);
++            has_end = true;
++            continue;
++        }
++        long fr = -1;
++        int used = 0;
++        char kbuf[64], tbuf[32];
++        int lid = -1;
++        InputLog::Step st{0, 0, -1, false};
++        if (sscanf(s.c_str(), "%ld %63s %31s %d%n", &fr, kbuf, tbuf, &lid, &used) != 4 || used != (int)s.size())
++            why = "want <frame> <keys> <touch> <lid>";
++        else if (fr < 0 || (!in.steps.empty() && fr < in.steps.back().frame))
++            why = "frames must not go back";
++        else if (lid != 0 && lid != 1)
++            why = "lid is 0 or 1";
++        else if (!parse_keys(kbuf, st.keys))
++            why = "keys: names joined by '+', '-' or 0x<mask>";
++        else if (!parse_touch(tbuf, st.touch))
++            why = "touch: '-' or x,y";
++        if (why) {
++            Log(LogLevel::Error, "[input] %s line %d: %s\n", path.c_str(), lineno, why);
++            fclose(f);
++            return false;
++        }
++        st.frame = fr;
++        st.lid = lid == 1;
++        in.steps.push_back(st);
++    }
++    fclose(f);
++    if (in.steps.empty()) {
++        Log(LogLevel::Error, "[input] %s: no changes in it\n", path.c_str());
++        return false;
++    }
++    if (!has_end) in.end = in.steps.back().frame + 1;
++    if (in.end <= in.steps.back().frame) {
++        Log(LogLevel::Error, "[input] %s: end %ld is not after its last change (%ld)\n", path.c_str(), in.end,
++            in.steps.back().frame);
++        return false;
++    }
++    return true;
++}
++
++// At load_rom: the config's input.record or input.replay, if any.
++void Emu::input_begin() {
++    input_finish();  // (a previous game's recording: its end line first)
++    const std::string rec = cfg_.str("input.record", ""), rep = cfg_.str("input.replay", "");
++    if (rec.empty() && rep.empty()) return;
++    if (!rec.empty() && !rep.empty()) {
++        Log(LogLevel::Error, "[input] input.record and input.replay: pick one; neither is on\n");
++        return;
++    }
++    auto in = std::make_unique<InputLog>();
++    if (!rec.empty()) {
++        in->record = true;
++        in->out = fopen(rec.c_str(), "w");
++        if (!in->out) {
++            Log(LogLevel::Error, "[input] input.record: can't write %s\n", rec.c_str());
++            return;
++        }
++        fprintf(in->out, "# BananaDS input record: <frame> <keys> <touch> <lid>, frames since the game's start\n");
++        fflush(in->out);
++        Log(LogLevel::Info, "[input] recording the buttons, touch and lid to %s\n", rec.c_str());
++    } else {
++        if (!read_input_replay(rep, *in)) return;
++        in->hold = cfg_.flag("input.replay_hold", false);
++        Log(LogLevel::Info, "[input] replaying %s: %zu changes, ends at frame %ld (%s)\n", rep.c_str(), in->steps.size(),
++            in->end, in->hold ? "then the last state is held" : "then the pad");
++    }
++    input_ = std::move(in);
++}
++
++// The restart (the game starts again from frame 0): a replay rewinds; a recording can't go on, so it is closed.
++void Emu::input_restart() {
++    if (!input_) return;
++    if (input_->record) {
++        Log(LogLevel::Warn, "[input] restarted while recording: the recording stops here\n");
++        input_finish();
++        return;
++    }
++    input_->frame = 0;
++    input_->next = 0;
++    input_->have = false;
++    input_->done = false;
++    input_->touch_last = -1;
++    input_->lid_last = false;
++    Log(LogLevel::Info, "[input] restarted: the replay starts again\n");
++}
++
++// Shutdown, or the recording's end: its end line, and the file closed.
++void Emu::input_finish() {
++    if (!input_) return;
++    if (input_->record && input_->out) {
++        fprintf(input_->out, "end %ld\n", input_->frame);
++        fclose(input_->out);
++        Log(LogLevel::Info, "[input] recording done: %ld frames\n", input_->frame);
++    }
++    input_.reset();
++}
++
++// Before each emulated frame (run_frame), only when input_ is set.
++void Emu::input_frame() {
++    InputLog& in = *input_;
++    const long f = in.frame++;
++    if (in.record) {
++        // what the frontend set (set_keys: KeyInput holds the mask, the pressed bits are its complement)
++        const uint32_t lo = nds_->KeyInput & 0x3FF, hi = (nds_->KeyInput >> 16) & 3;
++        InputLog::Step now{f, ~(lo | hi << 10) & 0xFFF, touch_live_, lid_closed_};
++        if (!in.have || now.keys != in.cur.keys || now.touch != in.cur.touch || now.lid != in.cur.lid) {
++            fprintf(in.out, "%ld %s %s %d\n", f, keys_text(now.keys).c_str(), touch_text(now.touch).c_str(),
++                    now.lid ? 1 : 0);
++            fflush(in.out);
++            in.cur = now;
++            in.have = true;
++        }
++        return;
++    }
++    while (in.next < in.steps.size() && in.steps[in.next].frame <= f) {
++        in.cur = in.steps[in.next++];
++        in.have = true;
++    }
++    if (f >= in.end && !in.done) {
++        in.done = true;
++        Log(LogLevel::Info, "[input] replay done at frame %ld: %s\n", f, in.hold ? "the last state held" : "the pad again");
++    }
++    if (f >= in.end && !in.hold) {
++        // the pad again: the touch and the lid as the frontend last set them, if the replay changed them (the frontend
++        // sends them only on a change, and SetLidClosed(open) raises the lid's interrupt: nothing is set twice)
++        if (f == in.end) {
++            if (in.touch_last != touch_live_) {
++                if (touch_live_ < 0) nds_->ReleaseScreen();
++                else nds_->TouchScreen((u16)(touch_live_ & 0xFFFF), (u16)(touch_live_ >> 16));
++                in.touch_last = touch_live_;
++            }
++            if (in.lid_last != lid_closed_) {
++                nds_->SetLidClosed(lid_closed_);
++                in.lid_last = lid_closed_;
++            }
++        }
++        return;
++    }
++    if (!in.have) return;
++    // the touch and the lid as the frontend sets them: on a change only, from released and open
++    if (in.cur.touch != in.touch_last) {
++        if (in.cur.touch < 0) nds_->ReleaseScreen();
++        else nds_->TouchScreen((u16)(in.cur.touch & 0xFFFF), (u16)(in.cur.touch >> 16));
++        in.touch_last = in.cur.touch;
++    }
++    if (in.cur.lid != in.lid_last) {
++        nds_->SetLidClosed(in.cur.lid);
++        in.lid_last = in.cur.lid;
++    }
++    nds_->SetKeyMask(~in.cur.keys & 0xFFF);  // (every frame: the frontend sets its pad before each one)
++}
++
++}  // namespace bananads
