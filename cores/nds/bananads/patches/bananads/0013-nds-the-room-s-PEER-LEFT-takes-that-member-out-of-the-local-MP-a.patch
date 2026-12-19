@@ -1,0 +1,133 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the room's PEER_LEFT takes that member out of the local MP at once
+
+roomctl reads the room's PEER_LEFT (seat, name) and hands the name to the
+emulator, which applies it in service_net on its own thread: LAN::PeerLeft
+takes that player out of the MP wait. The frame path is unchanged without a
+PEER_LEFT (an atomic flag, no lock taken while it is clear).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 3180165..0416be0 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -278,6 +278,35 @@ Emu::LanStatus Emu::lan_status() const {
+     return lan_st_;
+ }
+ 
++void Emu::lan_peer_left(const std::string& name) {
++    std::lock_guard<std::mutex> l(lan_mu_);
++    peer_left_.push_back(name);
++    peer_left_any_.store(true, std::memory_order_release);
++}
++
++void Emu::lan_peer_left_apply() {
++#ifdef BANANADS_LAN
++    if (!peer_left_any_.load(std::memory_order_acquire)) return;
++    std::vector<std::string> names;
++    {
++        std::lock_guard<std::mutex> l(lan_mu_);
++        names.swap(peer_left_);
++        peer_left_any_.store(false, std::memory_order_release);
++    }
++    for (const std::string& n : names) {
++        if (!local_ || MPInterface::GetType() != MPInterface_LAN) {
++            Log(LogLevel::Info, "[room] a member left: no local session here, nothing to exclude\n");
++            continue;
++        }
++        LAN& lan = static_cast<LAN&>(MPInterface::Get());
++        if (lan.PeerLeft(n.c_str()))
++            Log(LogLevel::Info, "[room] a member left: no longer waited for in the local MP (its replies fail from now on)\n");
++        else
++            Log(LogLevel::Warn, "[room] a member left, not found once among the local players: the missed-command count decides\n");
++    }
++#endif
++}
++
+ void Emu::lan_request(LanMode mode, const std::string& addr, int max_players, bool join_only) {
+     std::lock_guard<std::mutex> l(lan_mu_);
+     if (!lan_st_.built) return;
+@@ -2736,6 +2765,7 @@ void Emu::service_net() {
+     lobbyctl_apply(*this);
+     lobbyctl_tick(*this);
+     lan_apply();
++    lan_peer_left_apply();
+     lan_link_tick();
+     lan_net_check(false);
+     if (local_) MPInterface::Get().Process();
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index cdd305b..5e6f4fe 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -212,6 +212,9 @@ public:
+     // max_players: Host's (0: as it was); Auto hosts with Host's. Requests are carried out in order
+     // join_only: with Auto, Auto Join (wifi.local = autojoin): it looks for a host and joins, and never hosts
+     void lan_request(LanMode mode, const std::string& addr = "", int max_players = 0, bool join_only = false);  // any thread
++    // Pixelado: the room's PEER_LEFT (a member's name): it is no longer waited for in the local MP at the next
++    // service_net (emulator thread), as a player out of range. Any thread.
++    void lan_peer_left(const std::string& name);
+     // Connection: Direct (true) or Router; only with the mode Off (otherwise ignored). Any thread
+     void lan_link_request(bool direct);
+     bool lan_link_progress(std::string& phase, int& secs) const;  // the direct link starting: DirectLink::progress
+@@ -276,6 +279,9 @@ private:
+     std::string notice1_, notice2_;
+     void update_mp_active();
+     void lan_apply();      // the menu's wifi.local requests, if any, in order (emulator thread, net_mu_ held)
++    void lan_peer_left_apply();  // the room's PEER_LEFT names, if any (emulator thread, net_mu_ held; lan_mu_ inside)
++    std::vector<std::string> peer_left_;   // the names the room said left (lan_mu_)
++    std::atomic<bool> peer_left_any_{false};  // peer_left_ has names: the frame path takes no lock while it is false
+     void lan_refresh(bool now);  // lan_st_'s players and hosts from melonDS's LAN, twice a second (same)
+ #ifdef BANANADS_LAN
+     void lan_stop();                                  // the session ended, discovery off (same)
+diff --git a/bananads/src/roomctl.cpp b/bananads/src/roomctl.cpp
+index 5e4f1b0..be84ba2 100644
+--- a/bananads/src/roomctl.cpp
++++ b/bananads/src/roomctl.cpp
+@@ -6,6 +6,7 @@
+ #include "emu.h"
+ 
+ #include <atomic>
++#include <cctype>
+ #include <csignal>
+ #include <cstdio>
+ #include <cstring>
+@@ -24,6 +25,25 @@ using melonDS::Platform::LogLevel;
+ 
+ namespace bananads {
+ 
++// a value of a room line (" key=value"), escaped as Pixelado Party's rl_escape: %XX for the bytes that need it
++static std::string room_value(const std::string& line, const char* key) {
++    const std::string k = std::string(" ") + key + "=";
++    size_t p = line.find(k);
++    if (p == std::string::npos) return "";
++    p += k.size();
++    const size_t e = line.find(' ', p);
++    const std::string v = line.substr(p, e == std::string::npos ? std::string::npos : e - p);
++    std::string out;
++    for (size_t i = 0; i < v.size(); i++) {
++        if (v[i] == '%' && i + 2 < v.size() && isxdigit((unsigned char)v[i + 1]) && isxdigit((unsigned char)v[i + 2])) {
++            out += (char)std::stoi(v.substr(i + 1, 2), nullptr, 16);
++            i += 2;
++        } else
++            out += v[i];
++    }
++    return out;
++}
++
+ static std::thread g_thread;
+ static std::atomic<bool> g_run{false}, g_ended{false};
+ static int g_fd = -1;
+@@ -69,7 +89,11 @@ static void loop(Emu* emu, std::string path, std::string gid) {
+             while ((nl = buf.find('\n')) != std::string::npos) {
+                 const std::string line = buf.substr(0, nl);
+                 buf.erase(0, nl + 1);
+-                if (line.compare(0, 4, "END ") == 0 || line == "END") {
++                if (line.compare(0, 10, "PEER_LEFT ") == 0) {
++                    // a member left the room (Party's PEER_LEFT seat= name=): out of the local MP at once
++                    const std::string name = room_value(line, "name");
++                    if (!name.empty()) emu->lan_peer_left(name);
++                } else if (line.compare(0, 4, "END ") == 0 || line == "END") {
+                     Log(LogLevel::Info, "[room] the room ended the game (%s)\n", line.c_str());
+                     g_ended = true;
+                     raise(SIGTERM);   // (the frontend quits as for a shutdown: the save written)
