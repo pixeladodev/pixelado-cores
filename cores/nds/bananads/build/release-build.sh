@@ -21,6 +21,16 @@ _NCPU=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
 JOBS=${PIXELADO_CORE_JOBS:-$(( _NCPU * 8 / 10 > 0 ? _NCPU * 8 / 10 : 1 ))}
 export BANANADS_LTO_JOBS=${BANANADS_LTO_JOBS:-12}
 DRAFT=${PIXELADO_CORE_DRAFT:-}
+# PIXELADO_CORE_TARGET=muos: the muOS build for the H700 (RG34XXSP, RG40XXH; Cortex-A53, ARMv8.0). The default is the BananaOS build
+# (RG DS, RK3568, Cortex-A55), unchanged. An A55 build uses LSE atomics (casal, ldaddal, swpal, ldapr) and dies with SIGILL on
+# the H700, so the muOS one is built for cortex-a53 with no LSE and no outline-atomics helpers (those check HWCAP at run time).
+# It goes to dist/pixelado-core-bananads-muos with its own sha file; its sha is not in ./manifest (the manifest pins BananaOS's).
+TARGET=${PIXELADO_CORE_TARGET:-}
+case "$TARGET" in
+    muos) CPU=cortex-a53; KMS=OFF; FBDEV=ON; OUT_NAME=pixelado-core-bananads-muos; ATOMICS="-mno-outline-atomics" ;;
+    "")   CPU=cortex-a55; KMS=ON;  FBDEV=OFF; OUT_NAME=pixelado-core-bananads;      ATOMICS="" ;;
+    *) echo "release-build: PIXELADO_CORE_TARGET is muos or empty, not '$TARGET'" >&2; exit 1 ;;
+esac
 
 if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1 || ! command -v patch >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
@@ -34,7 +44,29 @@ fi
 BOOTLIN_NAME=aarch64--glibc--stable-2025.08-1
 BOOTLIN_SHA256=dfb47eee874eef9e8a7fc042eee4e0a183f444b6bcde6a82fef8f009918389c9
 TC=${PIXELADO_CORE_BOOTLIN:-/opt/$BOOTLIN_NAME}
-if [ ! -x "$TC/bin/aarch64-linux-gcc" ]; then
+SHIM=/usr/local/lib/aarch64-gcc-shim.sh
+SHIM_TC=
+if [ "$TARGET" = muos ] && [ -x "$SHIM" ]; then
+    # The arm64 image (bananads-build:arm64): a Bootlin GCC doesn't run on an arm64 host, so the image's shim (clang and lld
+    # against the same Bootlin sysroot, which the image carries) stands behind Bootlin's names in a folder of the cache. The
+    # BananaOS build (x86_64 Bootlin GCC) never takes this branch. Binaries are not the same bytes as the GCC ones.
+    IMG=/workspace/bananads-lan-test/$BOOTLIN_NAME
+    TC=/opt/clang-shim-$BOOTLIN_NAME
+    SHIM_TC=1
+    mkdir -p "$TC/bin" "$TC/aarch64-buildroot-linux-gnu"
+    ln -sfn "$IMG/aarch64-buildroot-linux-gnu/sysroot" "$TC/aarch64-buildroot-linux-gnu/sysroot"
+    for t in gcc g++; do ln -sfn "$SHIM" "$TC/bin/aarch64-linux-$t.br_real"; ln -sfn "$SHIM" "$TC/bin/aarch64-linux-$t"; done
+    ln -sfn /usr/bin/aarch64-linux-gnu-ar "$TC/bin/aarch64-linux-ar"
+    ln -sfn /usr/bin/aarch64-linux-gnu-ar "$TC/bin/aarch64-linux-gcc-ar"
+    ln -sfn /usr/bin/aarch64-linux-gnu-ranlib "$TC/bin/aarch64-linux-ranlib"
+    ln -sfn /usr/bin/aarch64-linux-gnu-ranlib "$TC/bin/aarch64-linux-gcc-ranlib"
+    ln -sfn /usr/bin/aarch64-linux-gnu-nm "$TC/bin/aarch64-linux-nm"
+    ln -sfn /usr/bin/aarch64-linux-gnu-nm "$TC/bin/aarch64-linux-gcc-nm"
+    ln -sfn /usr/bin/aarch64-linux-gnu-objdump "$TC/bin/aarch64-linux-objdump"
+    ln -sfn /usr/bin/aarch64-linux-gnu-readelf "$TC/bin/aarch64-linux-readelf"
+    ln -sfn /usr/bin/aarch64-linux-gnu-strip "$TC/bin/aarch64-linux-strip"
+    ln -sfn /usr/bin/aarch64-linux-gnu-objcopy "$TC/bin/aarch64-linux-objcopy"
+elif [ ! -x "$TC/bin/aarch64-linux-gcc" ]; then
     mkdir -p /opt
     curl -fsSLo /tmp/bootlin.tar.xz \
         "https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/$BOOTLIN_NAME.tar.xz"
@@ -61,8 +93,10 @@ exec $(printf '%q' "${real}.unpinned") "\${args[@]}"
 PIN
     chmod +x "$real"
 }
-pin_flto "$TC/bin/aarch64-linux-gcc.br_real"
-pin_flto "$TC/bin/aarch64-linux-g++.br_real"
+if [ -z "$SHIM_TC" ]; then
+    pin_flto "$TC/bin/aarch64-linux-gcc.br_real"
+    pin_flto "$TC/bin/aarch64-linux-g++.br_real"
+fi
 # .br_real, not Buildroot's wrapper: the wrapper adds -fstack-protector-strong and rejects some -L paths
 export CC="$TC/bin/aarch64-linux-gcc.br_real" CXX="$TC/bin/aarch64-linux-g++.br_real" AR="$TC/bin/aarch64-linux-ar"
 export PKG_CONFIG_SYSROOT_DIR=$SYS PKG_CONFIG_PATH=
@@ -116,16 +150,17 @@ bash "$ROOT/build/apply-patches.sh" -s "$SRC/melonds" "$ROOT/patches/melonds" '*
 # BananaDS with our patches, on melonDS. The tree is what upstream.lock pins plus the patches in this folder.
 echo "pixelado-core-bananads: BananaDS + melonDS, our patches"
 export BANANADS_BOOTLIN=$TC
-F="-D_LARGEFILE_SOURCE -D_LARGEFILE64_SOURCE -D_FILE_OFFSET_BITS=64 -O2 -g0 -D_FORTIFY_SOURCE=1 -fPIE"
+F="-D_LARGEFILE_SOURCE -D_LARGEFILE64_SOURCE -D_FILE_OFFSET_BITS=64 -O2 -g0 -D_FORTIFY_SOURCE=1 -fPIE $ATOMICS"
 rm -rf /tmp/vmac/build
 cmake -G Ninja -S "$SRC/bananads" -B /tmp/vmac/build \
     -DCMAKE_TOOLCHAIN_FILE="$SRC/bananads/cmake/bootlin-a55.cmake" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_SHARED_LIBS=ON \
     -DCMAKE_C_FLAGS="$F" -DCMAKE_CXX_FLAGS="$F" -DCMAKE_ASM_FLAGS="$F" \
-    -DCMAKE_EXE_LINKER_FLAGS="-mcpu=cortex-a55 -Wl,-z,relro -fPIE -pie -static-libstdc++ -static-libgcc" \
+    -DCMAKE_EXE_LINKER_FLAGS="-mcpu=$CPU -Wl,-z,relro -fPIE -pie -static-libstdc++ -static-libgcc $ATOMICS" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-mcpu=$CPU -Wl,-z,relro" \
     -DBANANADS_MELONDS_DIR="$SRC/melonds" -DBANANADS_MELONDS_PATCHES=OFF -DBANANADS_JIT=melonds \
-    -DBANANADS_SDL=OFF -DBANANADS_ALSA=ON -DBANANADS_KMS=ON -DBANANADS_LAN=ON \
-    -DBANANADS_CPU=cortex-a55 -DBANANADS_LTO=ON \
+    -DBANANADS_SDL=OFF -DBANANADS_ALSA=ON -DBANANADS_KMS=$KMS -DBANANADS_FBDEV=$FBDEV -DBANANADS_LAN=ON \
+    -DBANANADS_CPU=$CPU -DBANANADS_LTO=ON \
     ${PIXELADO_CORE_CMAKE_EXTRA:-} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 # PIXELADO_CORE_PREPARE_ONLY=1: the patched sources and the configured build (/tmp/vmac/build/compile_commands.json) and
 # nothing compiled, for a tool that builds something else against exactly this tree (e.g. a renderer plugin)
@@ -133,11 +168,27 @@ if [ "${PIXELADO_CORE_PREPARE_ONLY:-}" = 1 ]; then echo "prepared: /tmp/vmac/bui
 ninja -C /tmp/vmac/build -j"$JOBS" bananads
 "$TC/bin/aarch64-linux-strip" --remove-section=.comment --remove-section=.note --strip-unneeded \
     -o /tmp/vmac/pixelado-core-bananads /tmp/vmac/build/bananads
-if "$TC/bin/aarch64-linux-readelf" -d /tmp/vmac/pixelado-core-bananads | grep -q 'libstdc++\|libgcc_s'; then
+if "$TC/bin/aarch64-linux-objdump" -p /tmp/vmac/pixelado-core-bananads | grep NEEDED | grep -q 'libstdc++\|libgcc_s'; then
     echo "stopped: libstdc++ or libgcc_s is still a shared dependency" >&2; exit 1
 fi
 got=$(sha256sum /tmp/vmac/pixelado-core-bananads | awk '{print $1}')
 mkdir -p "$ROOT/dist"
+if [ "$TARGET" = muos ]; then
+    # The H700 is a Cortex-A53: an LSE atomic (casal, ldaddal, swpal, ldapr...) in our code is a SIGILL at start. The core's own code
+    # is built with -mno-outline-atomics (no helper calls); the static libstdc++ (GCC) still calls libgcc's outline-atomics helpers
+    # (__aarch64_cas*, __aarch64_ldadd*...), whose LSE variants run only when the kernel reports the atomics (HWCAP): the A53 doesn't,
+    # so they take the LL/SC path. So the rule is: LSE inside a __aarch64_ helper is allowed, LSE anywhere else is not.
+    LSE_RE='[[:space:]](cas[a-z]*|ldadd[a-z]*|ldclr[a-z]*|ldeor[a-z]*|ldset[a-z]*|swp[a-z]*|stadd[a-z]*|stclr[a-z]*|steor[a-z]*|stset[a-z]*|ldapr[a-z]*)[[:space:]]'
+    FUNCS=$("$TC/bin/aarch64-linux-objdump" -d /tmp/vmac/build/bananads | awk -v re="$LSE_RE" '/^[0-9a-f]+ </{f=$2} $0 ~ re {print f}' | sort | uniq -c)
+    echo "lse functions (count, symbol):" >&2; printf '%s\n' "$FUNCS" >&2
+    if printf '%s\n' "$FUNCS" | grep -v '<__aarch64_' | grep -q '<'; then
+        echo "stopped: LSE atomics outside libgcc's helpers (the H700 is Cortex-A53)" >&2; exit 1
+    fi
+    cp /tmp/vmac/pixelado-core-bananads "$ROOT/dist/$OUT_NAME"
+    echo "$got  $OUT_NAME" > "$ROOT/dist/$OUT_NAME.sha256"
+    echo "dist/$OUT_NAME  $got  (target muos: cortex-a53, FBDEV, no KMS; not in ./manifest)"
+    exit 0
+fi
 # PIXELADO_CORE_UNSTRIPPED=1: also the binary before the strip, with its symbols, as dist/pixelado-core-bananads.unstripped (for prof.syms,
 # the profiler's function names on a handheld; never shipped). The stripped one is the same either way.
 if [ "${PIXELADO_CORE_UNSTRIPPED:-}" = 1 ]; then cp -f /tmp/vmac/build/bananads "$ROOT/dist/pixelado-core-bananads.unstripped"; fi
