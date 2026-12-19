@@ -1,0 +1,86 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] fbdev frontend: a FIFO frame queue, every frame shown in order
+
+The fbdev presenter kept one unshown frame: a newer one overwrote it, so
+a burst of frames inside one vsync lost some. The queue keeps up to three
+published frames and presents them oldest first; a free slot is taken
+first, and only when none is free the oldest unshown frame goes (counted
+in dropped). The poll does not wait while a frame is queued.
+
+fbdev.fifo (default on) selects it; off keeps the newest-wins behaviour.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 8c9b1ab..1793e4e 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -543,33 +543,40 @@ struct FrameQueue {
+     Slot slots[3];  // (three, not two: a lockstep burst publishes two frames inside one vsync; the third slot keeps the first from being overwritten before the presenter reaches it)
+     std::mutex mu;
+     std::condition_variable cv;
+-    int ready = -1;              // slot with the newest unpublished frame, or -1
++    int q[3] = {-1, -1, -1};     // published, not yet taken, oldest first
++    int qn = 0;
++    bool fifo = false;           // fbdev.fifo: every published frame is shown, in order; off: the newest wins
+     bool presenting[3] = {};
+     bool reserved[3] = {};
+     long dropped = 0;
+ 
+-    // a slot for the emulator thread to copy into (the unpublished one is overwritten: newest wins,
+-    // and counted in dropped: a frame the presenter never showed is a dropped frame, whichever way)
++    bool queued(int i) const { for (int k = 0; k < qn; k++) if (q[k] == i) return true; return false; }
++    void pop_front() { for (int k = 0; k + 1 < qn; k++) q[k] = q[k + 1]; qn--; }
++    bool pending() { std::lock_guard<std::mutex> l(mu); return qn > 0; }
++
++    // a slot for the emulator thread to copy into. Newest wins: the unshown frame is overwritten and
++    // counted in dropped. FIFO: a free slot first; only when none is free the oldest unshown goes.
+     int reserve() {
+         std::lock_guard<std::mutex> l(mu);
+-        if (ready >= 0 && !presenting[ready]) { dropped++; reserved[ready] = true; const int i = ready; ready = -1; return i; }
++        if (qn > 0 && !fifo) { dropped++; const int i = q[0]; pop_front(); reserved[i] = true; return i; }
+         for (int i = 0; i < 3; i++)
+-            if (!presenting[i] && !reserved[i]) { reserved[i] = true; return i; }
++            if (!presenting[i] && !reserved[i] && !queued(i)) { reserved[i] = true; return i; }
++        if (qn > 0) { dropped++; const int i = q[0]; pop_front(); reserved[i] = true; return i; }
+         dropped++;
+         return -1;
+     }
+     void publish(int i) {
+-        { std::lock_guard<std::mutex> l(mu); reserved[i] = false; ready = i; }
++        { std::lock_guard<std::mutex> l(mu); reserved[i] = false; q[qn++] = i; }
+         cv.notify_all();
+         if (wake_fd >= 0) { const uint64_t one = 1; ssize_t r = ::write(wake_fd, &one, sizeof one); (void)r; }
+     }
+     // the presenter's take: the slot to present, or -1 (blocks up to ms)
+     int take(int ms) {
+         std::unique_lock<std::mutex> l(mu);
+-        if (ready < 0) cv.wait_for(l, std::chrono::milliseconds(ms));
+-        if (ready < 0 || g_quit) return -1;
+-        const int i = ready;
+-        ready = -1;
++        if (qn == 0) cv.wait_for(l, std::chrono::milliseconds(ms));
++        if (qn == 0 || g_quit) return -1;
++        const int i = q[0];
++        pop_front();
+         presenting[i] = true;
+         return i;
+     }
+@@ -1384,6 +1391,8 @@ struct FbFrontend {
+         stats_every = cfg.num("fbdev.stats", 0);
+         // an explicit layout from the command line/config wins over the remembered swap
+         if (!fb.open(cfg.str("fbdev.device", "/dev/fb0"))) return 1;
++        queue.fifo = cfg.flag("fbdev.fifo", true);
++        Log(LogLevel::Info, "[fbdev] frame queue: %s\n", queue.fifo ? "fifo (every frame shown, in order)" : "newest wins");
+         shadow.assign((size_t)fb.w * fb.h, 0xFF000000u);
+         menu_buf[0].assign((size_t)fb.w * fb.h, 0xFF000000u);
+         menu_buf[1].assign((size_t)fb.w * fb.h, 0xFF000000u);
+@@ -1489,7 +1498,7 @@ struct FbFrontend {
+         long long last_loop = now_ms();
+         long long party_check_at = 0;
+         while (run.load() && !g_quit && !emu.stopped()) {
+-            const int ready = poll(pfd.data(), pfd.size(), 50);  // (woken by input or by a published frame's eventfd; 50 ms is only a safety net)
++            const int ready = poll(pfd.data(), pfd.size(), queue.pending() ? 0 : 50);  // (woken by input or by a published frame's eventfd; 50 ms is only a safety net)
+             if (wake_slot >= 0 && (pfd[wake_slot].revents & POLLIN)) queue.drain_wake();
+             if (party_channel && now_ms() - party_check_at >= 250) {
+                 party_check_at = now_ms();
