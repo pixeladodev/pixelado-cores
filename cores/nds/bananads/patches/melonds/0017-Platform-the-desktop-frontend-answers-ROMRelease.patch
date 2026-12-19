@@ -1,0 +1,29 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] Platform: the desktop frontend answers ROMRelease
+
+Platform.h declares ROMRelease (BananaDS's 0015 patch: NDSCart and CartCommon
+ask the frontend whether a ROM it mapped is its own to release). The desktop
+frontend loads its ROMs into memory and keeps the cart's delete[], so it
+answers false, as MP_HoldWait does for the room. Without it the desktop
+frontend does not link.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/frontend/qt_sdl/Platform.cpp b/src/frontend/qt_sdl/Platform.cpp
+index affd2f2..51144cd 100644
+--- a/src/frontend/qt_sdl/Platform.cpp
++++ b/src/frontend/qt_sdl/Platform.cpp
+@@ -292,6 +292,13 @@ u64 FileLength(FileHandle* file)
+     return reinterpret_cast<QFile*>(file)->size();
+ }
+ 
++bool ROMRelease(u8* rom)
++{
++    // the desktop frontend loads ROMs into memory: the cart owns the buffer and frees it
++    (void)rom;
++    return false;
++}
++
+ void Log(LogLevel level, const char* fmt, ...)
+ {
+     if (fmt == nullptr)
