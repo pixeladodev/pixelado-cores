@@ -1,0 +1,81 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] Wifi: the room's pause, a client's wait reads a hold that came with its timeout
+
+A client waiting for its host reads the room's hold before it counts a
+timeout as host silence: the hold can be in the socket when the wait ends
+(the host sends it and stops at once), and the timeout used to move the
+emulated time on with a blank reply. Wifi::NetResumed also clears the
+wall-clock host-silence start, and the first CMD after a pause is not
+counted as late (the pause moved no emulated time on).
+
+Platform::MP_HoldWait is defined for the desktop frontend too (no room
+there: it never holds).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/src/Wifi.cpp b/src/Wifi.cpp
+index 5d3e3e2..81fa13f 100644
+--- a/src/Wifi.cpp
++++ b/src/Wifi.cpp
+@@ -2529,16 +2529,19 @@ bool Wifi::CheckRX(int type) // 0=regular 1=MP replies 2=MP host frames
+         // we also need to determine how far we can run after having received this frame
+ 
+         RXTimestamp = timestamp;
++        const bool cmd = MACEqual(&RXBuffer[12 + 4], MPCmdMAC);
+         const bool late = RXTimestamp < USTimestamp;
++        // Pixelado 0012: the first CMD after the room's pause isn't counted as late (the pause moved no time on)
++        const bool countLate = late && !(cmd && ResumedCmd);
+         if (late)
+         {
+             // Pixelado 0009 diag: a host frame stamped before this client's time (it ran too far): clamped for good
+-            hold::NLate++; hold::LateUS += USTimestamp - RXTimestamp;
++            if (countLate) { hold::NLate++; hold::LateUS += USTimestamp - RXTimestamp; }
+             RXTimestamp = USTimestamp;
+         }
+-        if (MACEqual(&RXBuffer[12 + 4], MPCmdMAC))
++        if (cmd)
+         {
+-            hold::LastCmdTS = timestamp; hold::LastCmdAt = Platform::GetUSCount(); hold::LastCmdLate = late;
++            hold::LastCmdTS = timestamp; hold::LastCmdAt = Platform::GetUSCount(); hold::LastCmdLate = countLate; ResumedCmd = false;
+             hold::LastReplyKind = hold::RNone;
+         }
+         hold::LateFlush();
+diff --git a/src/Wifi.h b/src/Wifi.h
+index d0cce10..12bca74 100644
+--- a/src/Wifi.h
++++ b/src/Wifi.h
+@@ -176,7 +176,7 @@ public:
+     bool InMPMode() const { return IsMP; }
+     // Pixelado: the emulation ran again after a pause (the room's): the host's silence counted before it isn't the
+     // host gone (HostQuietSince is wall-clock time, and the pause would count as silence)
+-    void NetResumed() { HostQuietCount = 0; }
++    void NetResumed() { HostQuietCount = 0; HostQuietSince = 0; ResumedCmd = true; }
+     // BananaDS: the game's Wi-Fi is powered on (Platform::MP_Begin was called and MP_End not since)
+     bool IsPoweredOn() const { return PowerOn; }
+ 
+@@ -261,6 +261,7 @@ private:
+     u64 NextSync;           // for clients: timestamp for next sync point
+     u64 HostQuietSince;     // for clients: when the host's frames stopped coming (ms), with HostQuietCount waits
+     int HostQuietCount;     // for clients: the waits for a host frame in a row that timed out
++    bool ResumedCmd = false;  // Pixelado 0012: the room's pause just ended; its first CMD isn't counted late
+     u64 RXTimestamp;
+ 
+     class WifiAP* WifiAP;
+diff --git a/src/frontend/qt_sdl/Platform.cpp b/src/frontend/qt_sdl/Platform.cpp
+index dda7e78..affd2f2 100644
+--- a/src/frontend/qt_sdl/Platform.cpp
++++ b/src/frontend/qt_sdl/Platform.cpp
+@@ -511,6 +511,13 @@ u16 MP_RecvReplies(u8* data, u64 timestamp, u16 aidmask, void* userdata)
+     return MPInterface::Get().RecvReplies(inst, data, timestamp, aidmask);
+ }
+ 
++bool MP_HoldWait(void* userdata)
++{
++    // the room's pause is a frontend feature of BananaDS; the desktop frontend has no room to hold
++    (void)userdata;
++    return false;
++}
++
+ 
+ int Net_SendPacket(u8* data, int len, void* userdata)
+ {
