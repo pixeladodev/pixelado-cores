@@ -32,8 +32,178 @@ index 2cb52c7..5aadeb2 100644
  if(BANANADS_ALSA)
      pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)
      target_sources(bananads PRIVATE src/alsa.cpp src/stretch.cpp)
+diff --git a/bananads/src/alsa.cpp b/bananads/src/alsa.cpp
+index 477d5bb..b2764fb 100644
+--- a/bananads/src/alsa.cpp
++++ b/bananads/src/alsa.cpp
+@@ -43,6 +43,10 @@ struct Alsa {
+     int servo_target;  // audio.servo_target: the SPU backlog it holds, in frames
+     int first_prime;   // the backlog the sound first waits for (audio.first_prime: twice the target, below)
+     bool stats;        // audio.stats: a line every 10 s (short chunks, the servo's range)
++    // always-on diag counters for the frontend's [diag] line (event increments only; read via alsa_diag)
++    std::atomic<long> d_xruns{0}, d_short{0}, d_held{0}, d_stretched{0};
++    std::atomic<int> d_backlog{0}, d_bmin{1 << 30}, d_delay{-1}, d_skewm{1000};
++    std::atomic<unsigned> d_period{0}, d_buffer{0};
+     std::string dump;  // audio.dump: <path>.in.raw (the game's sound) and <path>.out.raw (what ALSA plays), 48 kHz s16 stereo
+     bool mic_idle;     // mic.idle_stop: the capture stopped while nothing listens (below)
+     bool close_child;  // audio.close_child: the output closed by a child process after the quit (below)
+@@ -101,6 +105,25 @@ static void out_thread(Alsa* a) {
+     bool had_conf = conf_id(conf);
+     snd_pcm_t* pcm = open_pcm(a->out_dev, SND_PCM_STREAM_PLAYBACK, 2, 48000, a->latency_us);
+     if (!pcm) return;
++    // the negotiated period/buffer in frames, for the [diag] line (the PipeWire plugin grants the ask in
++    // its quanta: the 30 ms ask comes back as a 1440-frame buffer with a 360-frame period at 48 kHz)
++    auto note_params = [a](snd_pcm_t* p) {
++        // snd_pcm_get_params, not the hw_params getters: the PipeWire plugin does not answer those.
++        // The plugin reports frames where the API promises microseconds (1440/360 for a 30 ms ask at
++        // 48 kHz, matching pw-top's quantum); a direct device reports microseconds. The buffer time
++        // tells which: >= 10 ms of microseconds against at most ~9.6k frames of a 200 ms buffer.
++        snd_pcm_uframes_t bt = 0, pt = 0;
++        if (snd_pcm_get_params(p, &bt, &pt) == 0 && bt) {
++            if (bt >= 10000) {
++                a->d_buffer = (unsigned)(bt * 48 / 1000);
++                a->d_period = (unsigned)(pt * 48 / 1000);
++            } else {
++                a->d_buffer = (unsigned)bt;
++                a->d_period = (unsigned)pt;
++            }
++        }
++    };
++    note_params(pcm);
+     const int chunk = 256;  // SuperDrastic's pump chunk
+     std::vector<int16_t> buf(chunk * 2);
+     int16_t last[2] = {0, 0};
+@@ -158,6 +181,7 @@ static void out_thread(Alsa* a) {
+                 Log(LogLevel::Info, "[alsa] %s changed: %s opened again%s\n", JACK_CONF, a->out_dev.c_str(),
+                     pcm ? "" : " (failed: no sound)");
+                 if (!pcm) return;
++                note_params(pcm);
+             }
+         }
+         // fast-forward over (the mute let go, kms.ff_mute): what is still queued was made at its speed, and the SPU's
+@@ -275,6 +299,21 @@ static void out_thread(Alsa* a) {
+                 }
+             }
+         }
++        a->d_backlog = backlog;
++        a->d_skewm = (int)std::lround(skew * 1000.0);
++        if (tempo < 1.0) a->d_stretched++;
++        if (primed && !hold) {
++            int cur = a->d_bmin.load(std::memory_order_relaxed);
++            while (backlog < cur && !a->d_bmin.compare_exchange_weak(cur, backlog, std::memory_order_relaxed)) {}
++        }
++        {
++            snd_pcm_sframes_t q = 0;
++            if (snd_pcm_delay(pcm, &q) == 0) a->d_delay = (int)q;
++        }
++        if (got < n) {
++            a->d_short++;
++            a->d_held += (n - got);
++        }
+         for (int i = got; i < n; i++) {
+             buf[i * 2] = last[0];
+             buf[i * 2 + 1] = last[1];
+@@ -326,6 +365,7 @@ static void out_thread(Alsa* a) {
+         }
+         snd_pcm_sframes_t w = snd_pcm_writei(pcm, buf.data(), n);
+         if (w < 0) {
++            a->d_xruns++;
+             if (a->stats && st_xruns++ < 3) Log(LogLevel::Warn, "[alsa] write: %s\n", snd_strerror((int)w));
+             snd_pcm_recover(pcm, (int)w, 1);
+         }
+@@ -417,6 +457,24 @@ Alsa* alsa_start(Emu& emu, const Config& cfg) {
+     return a;
+ }
+ 
++void alsa_diag(Alsa* a, AlsaDiag& d) {
++    if (!a) return;
++    d.xruns = a->d_xruns.exchange(0);
++    d.short_chunks = a->d_short.exchange(0);
++    d.held_frames = a->d_held.exchange(0);
++    d.stretched = a->d_stretched.exchange(0);
++    const int mn = a->d_bmin.exchange(1 << 30);
++    d.backlog_min = mn == (1 << 30) ? -1 : mn;
++    d.backlog = a->d_backlog.load();
++    d.delay = a->d_delay.load();
++    d.skew = a->d_skewm.load() / 1000.0;
++    d.tempo = g_audio_tempo.load() / 1000.0;
++    d.period_frames = a->d_period.load();
++    d.buffer_frames = a->d_buffer.load();
++    d.rate = 48000;
++    d.device = a->out_dev;
++}
++
+ void alsa_release(Alsa* a) {
+     if (!a) return;
+     // Banana Lobby stays up after a game. The quit's child would hold the device until this
+diff --git a/bananads/src/cpugov.cpp b/bananads/src/cpugov.cpp
+index ad6f9d4..c8647d3 100644
+--- a/bananads/src/cpugov.cpp
++++ b/bananads/src/cpugov.cpp
+@@ -451,7 +451,7 @@ void Pacer::wait() {
+     behind_ = b;
+     feed_.catching.store(catching_ || b > 0, std::memory_order_relaxed);
+     if (due_ > now) std::this_thread::sleep_until(due_);
+-    else if (now - due_ > period_ * CATCH_UP) {  // too far behind (or back from a stop): don't run to catch up
++    else if (now - due_ > period_ * catchup_max_) {  // too far behind (or back from a stop): don't run to catch up
+         due_ = now;
+         behind_ = 0;
+         catching_ = false;
+diff --git a/bananads/src/cpugov.h b/bananads/src/cpugov.h
+index 298eda8..fb0dbbb 100644
+--- a/bananads/src/cpugov.h
++++ b/bananads/src/cpugov.h
+@@ -45,6 +45,10 @@ public:
+     // kms.lowlat: the next frame is due at `next` (the frontend aims each frame at a vblank), counted as wait() counts
+     void wait_until(std::chrono::steady_clock::time_point next) { due_ = next - period_; wait(); }
+     void set_speed(int times);  // fast-forward: the frames due this many times as often (1: the normal rate)
++    // how many frames behind it may run back to back to catch up before the schedule is dropped and
++    // resynced (the default CATCH_UP; a display-paced frontend in a lockstep session sets 1: the host's
++    // commands pace the game there, and a burst of catch-up frames only floods the presenter's queue)
++    void set_catchup(int n) { catchup_max_ = n < 0 ? 0 : (n > CATCH_UP ? CATCH_UP : n); }
+     // kms.pace_phase: when the next frame is due (wait() sleeps until then), and the schedule moved by d from it on
+     // (the period stays: a frame once d sooner or later, then every period as before)
+     std::chrono::steady_clock::time_point next_due() const { return due_ + period_; }
+@@ -57,6 +61,7 @@ private:
+     long behind_ = 0;  // whole frames behind after the last frame
+     long peak_ = 0;          // catching up after a clock change: the most it has been behind since
+     bool catching_ = false;
++    int catchup_max_ = CATCH_UP;
+     static const int CATCH_UP = 8;  // 134 ms: a clock's step up after a late frame, with the sound buffer's 60 ms
+ };
+ 
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index c189683..65d66b0 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -2647,7 +2647,11 @@ bool Emu::load_rom(const std::string& path) {
+ #ifdef BANANADS_2D
+     // render.2d_thread: on draws the Banana 2D engine's lines on a thread of its own (gpu2d/GPU_Banana.h), the same
+     // pictures (the default at render.scale=2); off (the default at 1x) draws them on the emulator's thread
+-    // (on by default at 2x, where unit A composites four times: HeartGold at 1104 MHz 39.8 -> 49.6 fps)
++    // (on by default at 2x, where unit A composites four times: HeartGold at 1104 MHz 39.8 -> 49.6 fps;
++    // on by default at 1x too on the fbdev build: measured on the RG34XXSP (H700, 1.8 GHz) presenting in
++    // game, Mario Kart DS's race start went from 15.3 ms of emulator run per frame (51 fps, 2D on the
++    // emulator's thread) to 8.7 ms (60 fps) with its own thread, and New Super Mario Bros, SoulSilver
++    // and Metroid Prime Hunters each kept several ms more margin; the fence wait stays under ~0.3 ms)
+     if (banana2d) banana_ = &static_cast<BananaRenderer&>(nds_->GetRenderer());
+     // render.2d_ring: split (the default) puts the job ring's counters the two threads write for every job (Head;
+     // Tail and the copy log's read position) on cache lines of their own, and the emulator's thread reads the 2D
+@@ -2663,7 +2667,11 @@ bool Emu::load_rom(const std::string& path) {
+     // render.2d_test_delay (tests only, default 0): the 2D thread sleeps this many microseconds after each job, so that
+     // it falls behind and the job ring and the copy log fill: the checks then reach their full paths
+     if (banana2d) banana_->SetTestDelay((u32)cfg_.num("render.2d_test_delay", 0));
+-    if (banana2d && cfg_.flag("render.2d_thread", scale_ >= 2)) banana_->SetThreaded2D(true);
++    bool thread2d = scale_ >= 2;
++#ifdef BANANADS_FBDEV
++    thread2d = true;  // (the fbdev build above: the 2D thread by default even at 1x)
++#endif
++    if (banana2d && cfg_.flag("render.2d_thread", thread2d)) banana_->SetThreaded2D(true);
+     // render.2d_kick: how many jobs (a frame has 383: 192 lines, 191 sprite lines) go to the 2D thread before it is
+     // woken; a wake of the sleeping thread is a futex call on the emulator's thread (16 was the old fixed batch)
+     if (banana2d) banana_->SetKickBatch((u32)cfg_.num("render.2d_kick", 64));
 diff --git a/bananads/src/frontend.h b/bananads/src/frontend.h
-index 8d9ac9e..4555ccf 100644
+index 8d9ac9e..7006f1f 100644
 --- a/bananads/src/frontend.h
 +++ b/bananads/src/frontend.h
 @@ -22,6 +22,12 @@ int run_sdl(Emu& emu, const Config& cfg);
@@ -49,12 +219,31 @@ index 8d9ac9e..4555ccf 100644
  #ifdef BANANADS_ALSA
  // Sound out and the microphone in through ALSA, on their own threads (audio.out_device, mic.device).
  struct Alsa;
+@@ -35,7 +41,17 @@ void alsa_mute(Alsa* a, bool on);
+ // stays up, so the library can open the output again. alsa_stop's child would hold it until exit.
+ void alsa_release(Alsa* a);
+ // (kms.lowlat_trace) the sound thread's backlog (stereo frames queued ahead of ALSA, the stretch's included) and tempo x 1000
+-extern std::atomic<int> g_audio_backlog, g_audio_tempo;  // the game's sound faded out (fast-forward: sped-up sound is chopped noise), or back
++extern std::atomic<int> g_audio_backlog, g_audio_tempo;
++// snapshot of the sound thread's counters for the frontend's [diag] line: the window counters
++// (xruns, short chunks, held frames, stretched chunks, backlog minimum) are reset by the read
++struct AlsaDiag {
++    long xruns = 0, short_chunks = 0, held_frames = 0, stretched = 0;
++    int backlog = 0, backlog_min = -1, delay = -1;
++    double skew = 1.0, tempo = 1.0;
++    unsigned period_frames = 0, buffer_frames = 0, rate = 0;
++    std::string device;
++};
++void alsa_diag(Alsa* a, AlsaDiag& d);  // the game's sound faded out (fast-forward: sped-up sound is chopped noise), or back
+ void alsa_duck(Alsa* a, float level);  // the game's sound at this level (0-1): lowered under the menu over a running game
+ #endif
+ 
 diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
 new file mode 100644
-index 0000000..8967542
+index 0000000..8c9b1ab
 --- /dev/null
 +++ b/bananads/src/frontend_fbdev.cpp
-@@ -0,0 +1,1402 @@
+@@ -0,0 +1,1610 @@
 +// frontend=fbdev: the handheld path for panels without DRM/KMS (muOS on the H700: a single /dev/fb0).
 +// Both DS screens are composed into one frame by the CPU and presented on the framebuffer (double buffer
 +// with pan where the driver has room, overwritten in place where it has not); the pad is evdev in muOS-Keys
@@ -90,10 +279,12 @@ index 0000000..8967542
 +#include <linux/fb.h>
 +#include <linux/input.h>
 +#include <poll.h>
++#include <sys/eventfd.h>
 +#include <sched.h>
 +#include <signal.h>
 +#include <sys/ioctl.h>
 +#include <sys/mman.h>
++#include <sys/resource.h>
 +#include <sys/stat.h>
 +#include <unistd.h>
 +
@@ -104,6 +295,13 @@ index 0000000..8967542
 +#include "frontend.h"
 +#include "menu.h"
 +#include "partyctl.h"
++#if defined(__aarch64__) && !defined(__APPLE__)
++#include <arm_neon.h>  // (the upscale path of scale_into below)
++#endif
++#ifdef BANANADS_GENGIS
++#include "NDS.h"              // (emu.nds()->GetRenderer() for the [diag] late count)
++#include "gengis_renderer.h"
++#endif
 +#include "ra.h"
 +#ifdef BANANADS_ALSA
 +#include <alsa/asoundlib.h>
@@ -403,9 +601,10 @@ index 0000000..8967542
 +    }
 +
 +    bool menu_combo(const std::string& how) const {
++        if (down(BTN_MODE)) return true;  // the Anbernic MENU button always opens it (as Home does on the RG DS)
 +        if (how == "l3") return down(BTN_THUMBL);
 +        if (how == "mode") return down(BTN_MODE);
-+        return down(BTN_START) && down(BTN_SELECT);  // startselect (default)
++        return down(BTN_START) && down(BTN_SELECT);  // startselect (default, kept as an alternative)
 +    }
 +};
 +
@@ -487,18 +686,78 @@ index 0000000..8967542
 +    }
 +}
 +
-+void scale_into(uint32_t* dst, int W, const Rect& r, const uint32_t* src, int sw, int sh) {
-+    // nearest neighbour with an incremental fixed-point step: no division in the inner loop
-+    // (the A53 divides slowly, and this runs over both screens every frame)
-+    uint32_t* d = dst + (size_t)r.y * W + r.x;
-+    const uint32_t xstep = (uint32_t)(((uint64_t)sw << 16) / (uint32_t)r.w);
-+    const uint32_t ystep = (uint32_t)(((uint64_t)sh << 16) / (uint32_t)r.h);
++// the nearest-neighbour mapping of one scaled screen, rebuilt only when its size changes: the
++// per-row source row and source column of every output pixel (the same fixed-point map the
++// incremental loop below used to recompute per pixel, LUTs instead of divisions)
++struct ScaleLut {
++    int sw = 0, sh = 0, w = 0, h = 0;
++    std::vector<int> xmap, ymap;
++    // per 16-output-pixel block: source offset of the block's first pixel and the TBL byte indices
++    // that pick this block's 16 pixels out of the 16 source pixels loaded there (upscale only)
++    struct XBlock { int off; uint8_t idx[64]; };
++    std::vector<XBlock> xblocks;
++};
++ScaleLut& lut_for(ScaleLut& lut, int sw, int sh, int w, int h) {
++    if (lut.sw == sw && lut.sh == sh && lut.w == w && lut.h == h) return lut;
++    lut.sw = sw; lut.sh = sh; lut.w = w; lut.h = h;
++    lut.xmap.resize(w); lut.ymap.resize(h);
++    const uint32_t xstep = (uint32_t)(((uint64_t)sw << 16) / (uint32_t)w);
++    const uint32_t ystep = (uint32_t)(((uint64_t)sh << 16) / (uint32_t)h);
++    uint32_t sx = 0;
++    for (int x = 0; x < w; x++, sx += xstep) lut.xmap[x] = (int)(sx >> 16);
 +    uint32_t sy = 0;
-+    for (int y = 0; y < r.h; y++, sy += ystep) {
-+        const uint32_t* srow = src + (size_t)(sy >> 16) * sw;
++    for (int y = 0; y < h; y++, sy += ystep) lut.ymap[y] = (int)(sy >> 16);
++    lut.xblocks.clear();
++    if (w > sw) {  // upscale: a 16-pixel block spans at most 16 source pixels
++        const int nb = w / 16;
++        lut.xblocks.resize(nb);
++        for (int b = 0; b < nb; b++) {
++            const int x0 = b * 16;
++            int off = lut.xmap[x0];
++            if (off > sw - 16) off = sw - 16;
++            lut.xblocks[b].off = off;
++            for (int i = 0; i < 16; i++)
++                for (int k = 0; k < 4; k++)
++                    lut.xblocks[b].idx[i * 4 + k] = (uint8_t)(((lut.xmap[x0 + i] - off) << 2) + k);
++        }
++    }
++    return lut;
++}
++void scale_into(uint32_t* dst, int W, const Rect& r, const uint32_t* src, int sw, int sh, ScaleLut& lut) {
++    lut_for(lut, sw, sh, r.w, r.h);
++    uint32_t* d = dst + (size_t)r.y * W + r.x;
++    int prev_sy = -1;
++    for (int y = 0; y < r.h; y++) {
 +        uint32_t* drow = d + (size_t)y * W;
-+        uint32_t sx = 0;
-+        for (int x = 0; x < r.w; x++, sx += xstep) drow[x] = srow[sx >> 16];
++        const int sy = lut.ymap[y];
++        if (sy == prev_sy) {  // (upscaled: this row is the previous one again: copy it)
++            memcpy(drow, drow - W, (size_t)r.w * sizeof(uint32_t));
++            continue;
++        }
++        const uint32_t* srow = src + (size_t)sy * sw;
++#if defined(__aarch64__) && !defined(__APPLE__)
++        int x = 0;
++        for (size_t b = 0; b < lut.xblocks.size(); b++, x += 16) {
++            const uint8_t* sp = (const uint8_t*)(srow + lut.xblocks[b].off);
++            const uint8x16x4_t t = { vld1q_u8(sp), vld1q_u8(sp + 16), vld1q_u8(sp + 32), vld1q_u8(sp + 48) };
++            const uint8_t* ix = lut.xblocks[b].idx;
++            // (clang's arm_neon.h has no vtbl4q_u8: the tbl instruction itself, one per 4 pixels)
++            auto tbl4 = [](uint8x16x4_t tt, uint8x16_t ii) {
++                uint8x16_t o;
++                __asm__ volatile("tbl %0.16b, {%1.16b, %2.16b, %3.16b, %4.16b}, %5.16b"
++                                 : "=w"(o) : "w"(tt.val[0]), "w"(tt.val[1]), "w"(tt.val[2]), "w"(tt.val[3]), "w"(ii));
++                return o;
++            };
++            vst1q_u8((uint8_t*)&drow[x], tbl4(t, vld1q_u8(ix)));
++            vst1q_u8((uint8_t*)&drow[x + 4], tbl4(t, vld1q_u8(ix + 16)));
++            vst1q_u8((uint8_t*)&drow[x + 8], tbl4(t, vld1q_u8(ix + 32)));
++            vst1q_u8((uint8_t*)&drow[x + 12], tbl4(t, vld1q_u8(ix + 48)));
++        }
++        for (; x < r.w; x++) drow[x] = srow[lut.xmap[x]];
++#else
++        for (int x = 0; x < r.w; x++) drow[x] = srow[lut.xmap[x]];
++#endif
++        prev_sy = sy;
 +    }
 +}
 +void draw_px(uint32_t* dst, int W, int H, int x, int y, uint32_t c) {
@@ -518,19 +777,29 @@ index 0000000..8967542
 +// --- the one-frame-deep queue between the emulator thread and the presenter -----------------------
 +struct FrameQueue {
 +    struct Slot { std::vector<uint32_t> top, bot; };
-+    Slot slots[2];
++    // wakes the presenter's poll the moment a frame is published (eventfd): the alternative,
++    // polling inputs every 1 ms, spins the presenter ~1000x/s between frames for nothing
++    int wake_fd = -1;
++    FrameQueue() : wake_fd(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {}
++    ~FrameQueue() { if (wake_fd >= 0) ::close(wake_fd); }
++    void drain_wake() {
++        uint64_t v = 0;
++        while (wake_fd >= 0 && ::read(wake_fd, &v, sizeof v) > 0) {}
++    }
++    Slot slots[3];  // (three, not two: a lockstep burst publishes two frames inside one vsync; the third slot keeps the first from being overwritten before the presenter reaches it)
 +    std::mutex mu;
 +    std::condition_variable cv;
 +    int ready = -1;              // slot with the newest unpublished frame, or -1
-+    bool presenting[2] = {};
-+    bool reserved[2] = {};
++    bool presenting[3] = {};
++    bool reserved[3] = {};
 +    long dropped = 0;
 +
-+    // a slot for the emulator thread to copy into (the unpublished one is overwritten: newest wins)
++    // a slot for the emulator thread to copy into (the unpublished one is overwritten: newest wins,
++    // and counted in dropped: a frame the presenter never showed is a dropped frame, whichever way)
 +    int reserve() {
 +        std::lock_guard<std::mutex> l(mu);
-+        if (ready >= 0 && !presenting[ready]) { reserved[ready] = true; const int i = ready; ready = -1; return i; }
-+        for (int i = 0; i < 2; i++)
++        if (ready >= 0 && !presenting[ready]) { dropped++; reserved[ready] = true; const int i = ready; ready = -1; return i; }
++        for (int i = 0; i < 3; i++)
 +            if (!presenting[i] && !reserved[i]) { reserved[i] = true; return i; }
 +        dropped++;
 +        return -1;
@@ -538,6 +807,7 @@ index 0000000..8967542
 +    void publish(int i) {
 +        { std::lock_guard<std::mutex> l(mu); reserved[i] = false; ready = i; }
 +        cv.notify_all();
++        if (wake_fd >= 0) { const uint64_t one = 1; ssize_t r = ::write(wake_fd, &one, sizeof one); (void)r; }
 +    }
 +    // the presenter's take: the slot to present, or -1 (blocks up to ms)
 +    int take(int ms) {
@@ -631,6 +901,7 @@ index 0000000..8967542
 +    std::string cursor_how = "rstick";
 +    std::string cursor_button = "a";
 +    long stats_every = 0;
++    ScaleLut lut_top, lut_bot;  // (the presenter's scaled-screen maps; rebuilt on layout/scale changes)
 +
 +    std::vector<uint32_t> shadow;        // the last composed frame (tight, fb size), for Party/grab
 +    std::vector<uint32_t> menu_buf[2];   // the in-game menu's panel buffers (fb size each)
@@ -640,7 +911,8 @@ index 0000000..8967542
 +    bool gov_started = false;             // cpugov_start ran (fbdev.cpugov=on)          // Party handed us party.fd: watch it (and our parent) in the loop below
 +    int vol_pct = 50;                    // the menu's volume as last set/read here
 +    int vol_saved_pct = 50;              // the volume when Party's menu opened (restored if left at 0)
-+    int bri_saved_param = -1;            // the backlight level at menu open (raw, restored at close)
++    int bri_saved_param = -1;            // the backlight level at menu open (raw)
++    int bri_cur_param = -1;              // the level the menu last set (-1: unchanged)
 +
 +    // the virtual cursor (DS pixels on the bottom screen)
 +    float cur_x = 128, cur_y = 96;
@@ -664,6 +936,20 @@ index 0000000..8967542
 +    }
 +
 +    // --- the emulator thread
++    static unsigned long gengis_late(Emu& emu) {
++#ifdef BANANADS_GENGIS
++        // the renderer on the NDS is the template wrapper, which holds the Gengis 3D renderer in
++        // Rend3D: cast to it (a cast to GengisRenderer3D used to miss and read a permanent +0)
++        const melonDS::Renderer& r = emu.nds()->GetRenderer();
++#ifdef BANANADS_2D
++        if (const auto* g = dynamic_cast<const GengisBananaRenderer*>(&r))
++            return g->gengis3d() ? g->gengis3d()->LateFrames.load() : 0;
++#endif
++        if (const auto* g = dynamic_cast<const GengisSoftRenderer*>(&r))
++            return g->gengis3d() ? g->gengis3d()->LateFrames.load() : 0;
++#endif
++        return 0;
++    }
 +    void emu_loop() {
 +        // sched.emu_excl (on, as in kms): this thread on a core of its own, the others off it. On the
 +        // 4-core H700 the emulator, Gengis' workers, the 2D thread, the presenter and sound all
@@ -700,7 +986,26 @@ index 0000000..8967542
 +        }
 +        if (cfg.flag("render.2d_lazy", true)) emu.set_lazy_2d(true);
 +        bool direct = true;  // draw each frame straight into its queue slot (as kms into scanout); off for good if a renderer refuses
-+        Pacer pace(feed);
++        // fbdev.pace (display, the default, as kms.pace): run the DS at the panel's refresh (the muOS panel
++        // is 60 Hz: fbdev.period_us) with the SPU's rate lowered as much, so the sound keeps 48000 samples
++        // a second. At the DS's own 59.826 Hz the SPU makes ~0.3% fewer samples than ALSA plays and the
++        // sound thread's rate servo sits pinned at its +0.5% limit the whole race (measured: skew 1.005
++        // constant, the cushion draining through every slow window into tempo stretches)
++        const long per_us = cfg.num("fbdev.period_us", 16667);
++        const bool pace_display = cfg.str("fbdev.pace", "display") != "ds" && per_us > 15000 && per_us < 18000;
++        const std::chrono::nanoseconds period(pace_display ? (long long)(per_us * 1000LL) : 16715180LL);
++        if (pace_display) {
++            const double rate = 48000.0 * (double)per_us * 1000.0 / 16715180.0;
++            emu.set_audio_rate(rate);
++            Log(LogLevel::Info, "[fbdev] pace display: %ld us (%.2f Hz), SPU rate %.0f Hz\n", per_us, 1e6 / per_us, rate);
++        } else {
++            Log(LogLevel::Info, "[fbdev] pace ds: 16715 us (59.83 Hz)\n");
++        }
++        Pacer pace(feed, period);
++        // a display-paced frontend does not burst to catch up (fbdev.catchup, default 1 there, the
++        // Pacer's own 8 otherwise): in a lockstep session the host's commands pace the game, and a
++        // burst of owed frames only floods this presenter's two slots, newest-wins discarding most)
++        pace.set_catchup((int)cfg.num("fbdev.catchup", pace_display ? 1 : 8));
 +        const auto held = [&] {
 +            return (pause_req.load() || (menu_on && emu.room_hold_others() > 0)) && run.load() && !g_quit;
 +        };
@@ -784,15 +1089,33 @@ index 0000000..8967542
 +    int last_slot = -1;  // the slot the presenter last took (its pictures stay put while the menu pauses the emu)
 +    void compose_into32(uint32_t* dst, int pitch, const FrameQueue::Slot& s, bool show_cursor) {
 +        const int sw = 256 * emu.scale(), sh = 192 * emu.scale();
-+        for (int y = 0; y < fb.h; y++) {
-+            uint32_t* row = dst + (size_t)y * pitch;
-+            for (int x = 0; x < fb.w; x++) row[x] = 0xFF000000u;
-+        }
 +        Rect top, bot;
 +        bool top_shown = true, bot_shown = true;
 +        layout_rects(layout, swapped, fb.w, fb.h, top, bot, top_shown, bot_shown);
-+        if (top_shown) scale_into(dst, pitch, top, s.top.data(), sw, sh);
-+        if (bot_shown) scale_into(dst, pitch, bot, s.bot.data(), sw, sh);
++        // only what the screens do not cover is cleared (the bars above/below and the gaps between
++        // them): a full-panel fill every flip was ~45% of the clear work for nothing
++        const int y0 = std::min(top_shown ? top.y : fb.h, bot_shown ? bot.y : fb.h);
++        const int y1 = std::max(top_shown ? top.y + top.h : 0, bot_shown ? bot.y + bot.h : 0);
++        auto fill_span = [&](int y, int x0, int x1) {
++            if (x1 > x0) std::fill(dst + (size_t)y * pitch + x0, dst + (size_t)y * pitch + x1, 0xFF000000u);
++        };
++        for (int y = 0; y < y0; y++) fill_span(y, 0, fb.w);
++        for (int y = y1; y < fb.h; y++) fill_span(y, 0, fb.w);
++        for (int y = y0; y < y1; y++) {
++            int cov[2][2];
++            int nc = 0;
++            if (top_shown && y >= top.y && y < top.y + top.h) { cov[nc][0] = top.x; cov[nc][1] = top.x + top.w; nc++; }
++            if (bot_shown && y >= bot.y && y < bot.y + bot.h) { cov[nc][0] = bot.x; cov[nc][1] = bot.x + bot.w; nc++; }
++            if (nc == 2 && cov[0][0] > cov[1][0]) std::swap(cov[0], cov[1]);
++            int cur = 0;
++            for (int k = 0; k < nc; k++) {
++                fill_span(y, cur, std::max(cur, cov[k][0]));
++                cur = std::max(cur, cov[k][1]);
++            }
++            fill_span(y, cur, fb.w);
++        }
++        if (top_shown) scale_into(dst, pitch, top, s.top.data(), sw, sh, lut_top);
++        if (bot_shown) scale_into(dst, pitch, bot, s.bot.data(), sw, sh, lut_bot);
 +        if (show_cursor) {
 +            const Rect& r = bot_shown ? bot : top;  // in single-on-top, the cursor still maps by the shown rect
 +            const int cx = r.x + (int)(cur_x * r.w / 256);
@@ -958,6 +1281,23 @@ index 0000000..8967542
 +            closedir(d);
 +        }
 +        return false;
++    }
++
++    // muOS' user brightness setting (MUOS_CONF_GLOBAL/settings/general/brightness), written the way
++    // its SET_VAR_DIRECT does (tmp file + rename, no newline); a no-op where muOS is not (BananaOS).
++    void persist_brightness(int param) {
++        if (param < 1 || param > 255) return;  // (no valid level: write nothing)
++        const char* dir = "/opt/muos/config/settings/general";
++        struct stat st {};
++        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
++        char tmp[256];
++        snprintf(tmp, sizeof tmp, "%s/brightness.tmp.%d", dir, (int)getpid());
++        if (write_text_file(tmp, std::to_string(param))) {
++            char dst[256];
++            snprintf(dst, sizeof dst, "%s/brightness", dir);
++            if (rename(tmp, dst) != 0) unlink(tmp);
++            else Log(LogLevel::Info, "[fbdev] brightness %d persisted to muOS settings\n", param);
++        }
 +    }
 +
 +    // --- bmenu host (our own menu, one panel: the bottom panel's page is presented full-screen)
@@ -1141,6 +1481,7 @@ index 0000000..8967542
 +            }
 +            if (key == "brightness") {
 +                const int param = std::clamp(v, 5, 100) * 255 / 100;
++                f->bri_cur_param = param;
 +                Log(LogLevel::Info, "[fbdev] brightness %d%% -> dispdbg %d %s\n", v, param,
 +                    f->bright_write_param(param) ? "ok" : "FAILED");
 +                return;
@@ -1157,16 +1498,20 @@ index 0000000..8967542
 +            return r;
 +        }
 +        void opts_close() override {
-+            // the brightness comes back as it was when the menu opened (muOS reapplies its own
-+            // setting from its config on resume). The volume stays where the player left it, unless
-+            // it was left at 0: then the level from before the menu comes back (0% persisted in the
-+            // mixer would mute every later app).
++            // The brightness persists like the volume: written to muOS's own user setting
++            // (settings/general/brightness, the same file its SET_VAR writes, tmp+rename) so muOS
++            // reapplies the new level itself from then on. Nothing of muOS' is patched: this is the
++            // file its own settings write. The volume stays where the player left it, unless it was
++            // left at 0: then the level from before the menu comes back (0% persisted in the mixer
++            // would mute every later app).
 +            if (f->vol_pct == 0 && f->vol_saved_pct > 0) {
 +                f->vol_pct = f->vol_saved_pct;
 +                f->mixer_write_pct(f->vol_pct);
 +                bmenu_ext_set("volume", f->vol_pct);
 +            }
-+            if (f->bri_saved_param >= 0) f->bright_write_param(f->bri_saved_param);
++            if (f->bri_cur_param >= 0 && f->bri_cur_param != f->bri_saved_param)
++                f->persist_brightness(f->bri_cur_param);
++            f->bri_cur_param = -1;
 +            f->bri_saved_param = -1;
 +            bmenu_ext_close();
 +        }
@@ -1253,6 +1598,26 @@ index 0000000..8967542
 +    }
 +
 +    int run_frontend() {
++        // the presenter shares cpu0-2 with Gengis, the 2D thread, sound and the network: ahead of
++        // them all (SCHED_FIFO 1, below the sound thread's 10; the poll loop blocks, never spins, so
++        // realtime here cannot starve the workers it preempts for its ~1 ms compose). Measured in an
++        // MP race (metro: presenter's compose preempted by Gengis bursts on cpu0-2, overwrites counted
++        // in [diag] dropped): with nice -10 alone ~5 frames/10 s still died in the queue; fbdev.presenter_fifo=off
++        // brings the nice(-10) behaviour back
++        if (cfg.flag("fbdev.presenter_fifo", true)) {
++            struct sched_param sp {};
++            sp.sched_priority = 1;
++            if (sched_setscheduler(0, SCHED_FIFO, &sp) == 0)
++                Log(LogLevel::Info, "[fbdev] presenter SCHED_FIFO 1\n");
++            else
++                Log(LogLevel::Warn, "[fbdev] presenter SCHED_FIFO: %s (nice fallback)\n", strerror(errno));
++        }
++        if (!cfg.flag("fbdev.presenter_fifo", true) || sched_getscheduler(0) != SCHED_FIFO) {
++            const long pn = cfg.num("fbdev.presenter_nice", -10);
++            if (pn != 0 && setpriority(PRIO_PROCESS, 0, (int)pn) == 0)
++                Log(LogLevel::Info, "[fbdev] presenter nice %ld\n", pn);
++        }
++
 +        setenv("XDG_RUNTIME_DIR", "/run", 0);
 +        setenv("PIPEWIRE_RUNTIME_DIR", "/run", 0);
 +        menu_how = cfg.str("fbdev.menu", "startselect");
@@ -1337,13 +1702,41 @@ index 0000000..8967542
 +
 +        std::vector<pollfd> pfd;
 +        for (auto& d : input.devs) pfd.push_back({d.fd, POLLIN, 0});
++        const int wake_slot = queue.wake_fd >= 0 ? (int)pfd.size() : -1;
++        if (wake_slot >= 0) pfd.push_back({queue.wake_fd, POLLIN, 0});
 +        bool prev_swap = false, prev_layout = false, prev_combo = false;
 +        long shown = 0, shown_mark = 0;
 +        long long since = now_us();
++        // [diag]: every ~10 s and on exit, the presented rate and the sound thread's counters in one line
++        long shown_diag = 0, emu_diag = 0, drop_diag = 0, late_diag = 0;
++        unsigned long glate_diag = 0;
++        long long diag_since = since;
++        auto emit_diag = [&](bool final) {
++            const long long t = now_us();
++            const double sec = (t - diag_since) / 1e6;
++            AlsaDiag ad{};
++#ifdef BANANADS_ALSA
++            alsa_diag(snd, ad);
++#endif
++            const unsigned long glate = gengis_late(emu);
++            const long elate = feed.late.load();
++            Log(LogLevel::Info, "[diag] %s%.0f s: shown %ld (%.1f/s) emu +%ld late(gengis) +%lu emu-late +%ld dropped +%ld | audio dev=%s %u Hz period %u buffer %u delay %d xruns %ld short %ld held %ld stretched %ld backlog %d (min %d) skew %.3f tempo %.3f\n",
++                final ? "final " : "", sec, shown - shown_diag, sec > 0 ? (shown - shown_diag) / sec : 0.0,
++                (long)feed.frames.load() - emu_diag, glate - glate_diag, elate - late_diag, (long)queue.dropped - drop_diag,
++                ad.device.c_str(), ad.rate, ad.period_frames, ad.buffer_frames, ad.delay,
++                ad.xruns, ad.short_chunks, ad.held_frames, ad.stretched, ad.backlog, ad.backlog_min, ad.skew, ad.tempo);
++            shown_diag = shown;
++            emu_diag = feed.frames.load();
++            drop_diag = queue.dropped;
++            late_diag = elate;
++            glate_diag = glate;
++            diag_since = t;
++        };
 +        long long last_loop = now_ms();
 +        long long party_check_at = 0;
 +        while (run.load() && !g_quit && !emu.stopped()) {
-+            const int ready = poll(pfd.data(), pfd.size(), 4);
++            const int ready = poll(pfd.data(), pfd.size(), 50);  // (woken by input or by a published frame's eventfd; 50 ms is only a safety net)
++            if (wake_slot >= 0 && (pfd[wake_slot].revents & POLLIN)) queue.drain_wake();
 +            if (party_channel && now_ms() - party_check_at >= 250) {
 +                party_check_at = now_ms();
 +                if (getppid() == 1 || !party_up()) {
@@ -1425,6 +1818,7 @@ index 0000000..8967542
 +                shown_mark = shown;
 +                since = t;
 +            }
++            if (now_us() - diag_since >= 10000000) emit_diag(false);
 +        }
 +        const bool signalled = g_quit.load();
 +        run = false;
@@ -1432,6 +1826,7 @@ index 0000000..8967542
 +        queue.cv.notify_all();
 +        if (emu_thread.joinable()) emu_thread.join();
 +        Log(LogLevel::Info, "[fbdev] %s: %ld frames shown\n", signalled ? "asked to quit" : "quit", shown);
++        emit_diag(true);
 +
 +        const bool lobby_spot = !cfg.str("wifi.lobbyctl_dir", "").empty();
 +        if (g_save || (cfg.flag("resume.on_quit", true) && !nosave && !lobby_spot))
@@ -1452,11 +1847,54 @@ index 0000000..8967542
 +}  // namespace
 +
 +int run_fbdev(Emu& emu, const Config& cfg) {
-+    FbFrontend f(emu, cfg);
++    Config cfg_fb = cfg;
++    if (cfg_fb.str("audio.latency_us", "").empty()) cfg_fb.set("audio.latency_us", "60000");
++    FbFrontend f(emu, cfg_fb);
 +    return f.run_frontend();
 +}
 +
 +}  // namespace bananads
+diff --git a/bananads/src/gengis_renderer.cpp b/bananads/src/gengis_renderer.cpp
+index b1f84ba..cde2c56 100644
+--- a/bananads/src/gengis_renderer.cpp
++++ b/bananads/src/gengis_renderer.cpp
+@@ -9,6 +9,9 @@
+ #include <cstring>
+ #include <time.h>
+ 
++#ifdef __clang__
++#include <arm_acle.h>  // (__crc32cd/__crc32cw below: clang has no __builtin_aarch64_crc32c*)
++#endif
+ #include "GPU.h"
+ #include "NDS.h"
+ #include "Platform.h"
+@@ -685,8 +688,13 @@ void GengisRenderer3D::RenderFrame() {
+         // frames: compare two builds' runs line by line)
+         uint32_t c = ~0u;
+         const uint64_t* w = (const uint64_t*)Out;
++#ifdef __clang__
++        for (size_t i = 0, n = OutWords() / 2; i < n; i++) c = __crc32cd(c, w[i]);
++        CrcFold = __crc32cw(CrcFold, ~c);
++#else
+         for (size_t i = 0, n = OutWords() / 2; i < n; i++) c = __builtin_aarch64_crc32cx(c, w[i]);
+         CrcFold = __builtin_aarch64_crc32cw(CrcFold, ~c);
++#endif
+         if (++CrcN == 60) {
+             Platform::Log(Platform::LogLevel::Info, "[gengis] crc frames %u-%u: %08x\n", Gen - 59, Gen, CrcFold);
+             CrcN = 0; CrcFold = 0;
+diff --git a/bananads/src/gengis_renderer.h b/bananads/src/gengis_renderer.h
+index 5dc92bc..aca2d22 100644
+--- a/bananads/src/gengis_renderer.h
++++ b/bananads/src/gengis_renderer.h
+@@ -208,6 +208,8 @@ public:
+     }
+     void PostSavestate() override { Resync2D(this); }
+     void SetRenderSettings(melonDS::RendererSettings&) override {}
++    // the 3D renderer held (the frontend's [diag] reads its late-frame count through here)
++    const GengisRenderer3D* gengis3d() const { return static_cast<const GengisRenderer3D*>(this->Rend3D.get()); }
+ };
+ using GengisSoftRenderer = GengisRendererOn<melonDS::SoftRenderer>;
+ #ifdef BANANADS_2D
 diff --git a/bananads/src/main.cpp b/bananads/src/main.cpp
 index 4facd83..2b19c5b 100644
 --- a/bananads/src/main.cpp
@@ -1484,7 +1922,7 @@ index 4facd83..2b19c5b 100644
          else if (fe == "sdl") {
              code = run_sdl(emu, cfg);
 diff --git a/bananads/src/menu.c b/bananads/src/menu.c
-index a121d52..32920ea 100644
+index a121d52..9b4e7f4 100644
 --- a/bananads/src/menu.c
 +++ b/bananads/src/menu.c
 @@ -40,6 +40,9 @@
@@ -1634,6 +2072,43 @@ index a121d52..32920ea 100644
          }
          if (b >= 0) {
              int t = bl_pm(0), u = bl_pm(1);
+@@ -537,11 +640,35 @@ static int bri_set(int v) {          /* 1 if it changed */
+ }
+ /* the brightness changed in this menu, into /data/banana/backlight ("<top> <bottom>" in thousandths, bananad's file)
+  * as the menu closes, on this thread: a quit from the menu follows at once */
++static int has_sysfs_backlight(void) {
++    return access("/sys/class/backlight/backlight0/max_brightness", F_OK) == 0 ||
++           access("/sys/class/backlight/backlight1/max_brightness", F_OK) == 0;
++}
+ static void bri_save_now(void) {
+     if (!bri_changed) return;
+     bri_changed = 0;
++    if (!has_sysfs_backlight()) {
++        /* muOS (dispdbg): persist into muOS' own user setting, the file its SET_VAR writes.
++         * Decided by the absence of the sysfs backlights, not by the read-back levels: bl_pm()
++         * falls back to dispdbg there, so its values are positive and must not misroute this
++         * into /data/banana/backlight (which then reverting on the way out undid the choice). */
++        const int param = bri * 255 / 100;
++        if (param < 1 || param > 255) return;
++        const char *dir = "/opt/muos/config/settings/general";
++        struct stat st;
++        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
++            char tmp[256], dst[256];
++            snprintf(tmp, sizeof tmp, "%s/brightness.tmp.%d", dir, (int)getpid());
++            snprintf(dst, sizeof dst, "%s/brightness", dir);
++            FILE *f = fopen(tmp, "w");
++            if (f) {
++                fprintf(f, "%d", param);
++                if (!fclose(f) && rename(tmp, dst)) unlink(tmp);
++            }
++        }
++        return;
++    }
+     int t = bl_pm(0), u = bl_pm(1);
+-    if (t <= 0 && u <= 0) return;
+     FILE *f = fopen("/data/banana/backlight", "w");
+     if (f) { fprintf(f, "%d %d\n", t > 0 ? t : u, u > 0 ? u : t); fflush(f); fsync(fileno(f)); fclose(f); }
+ }
 diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
 index febc9bc..6913bec 100644
 --- a/bananads/src/partyctl.cpp
