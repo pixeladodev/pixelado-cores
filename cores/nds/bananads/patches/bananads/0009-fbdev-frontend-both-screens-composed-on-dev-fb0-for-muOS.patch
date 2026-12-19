@@ -1922,7 +1922,7 @@ index 4facd83..2b19c5b 100644
          else if (fe == "sdl") {
              code = run_sdl(emu, cfg);
 diff --git a/bananads/src/menu.c b/bananads/src/menu.c
-index a121d52..9b4e7f4 100644
+index a121d52..9b6661a 100644
 --- a/bananads/src/menu.c
 +++ b/bananads/src/menu.c
 @@ -40,6 +40,9 @@
@@ -2072,7 +2072,7 @@ index a121d52..9b4e7f4 100644
          }
          if (b >= 0) {
              int t = bl_pm(0), u = bl_pm(1);
-@@ -537,11 +640,35 @@ static int bri_set(int v) {          /* 1 if it changed */
+@@ -537,11 +640,36 @@ static int bri_set(int v) {          /* 1 if it changed */
  }
  /* the brightness changed in this menu, into /data/banana/backlight ("<top> <bottom>" in thousandths, bananad's file)
   * as the menu closes, on this thread: a quit from the menu follows at once */
@@ -2106,6 +2106,7 @@ index a121d52..9b4e7f4 100644
 +    }
      int t = bl_pm(0), u = bl_pm(1);
 -    if (t <= 0 && u <= 0) return;
++    if (t <= 0 && u <= 0) return;   /* BananaOS: no readable level, keep the saved one */
      FILE *f = fopen("/data/banana/backlight", "w");
      if (f) { fprintf(f, "%d %d\n", t > 0 ? t : u, u > 0 ? u : t); fflush(f); fsync(fileno(f)); fclose(f); }
  }
