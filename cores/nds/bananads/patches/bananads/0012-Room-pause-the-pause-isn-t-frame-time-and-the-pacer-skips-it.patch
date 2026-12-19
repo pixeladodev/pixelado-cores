@@ -1,0 +1,134 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] Room pause: the pause isn't frame time, and the pacer skips it
+
+The room's pause ran inside a frame (a client waiting for its host pauses
+where it waits), so the frame's measured time, the governor's sample and
+the run-ahead estimate counted the whole pause (2.7 s seen in one frame).
+Emu counts the time each pause held it (note_paused / paused_us); the
+frames subtract it, and the pacer's schedule moves on by the pause so it
+does not burst to catch up after it.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 7964b57..3180165 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -2790,6 +2790,7 @@ std::string Emu::room_hold_names() const {
+ bool Emu::mp_hold_wait() {
+ #ifdef BANANADS_LAN
+     if (!local_ || hidden_ || !hold_wait_) return false;
++    MPInterface::Get().Process();   // Pixelado 0012: a hold that arrived with the wait's timeout is read first
+     lan_hold_tick();   // (who holds the room: told at a frame's start, and this is the middle of one)
+     if (hold_others_.load(std::memory_order_acquire) <= 0) return false;
+     return hold_wait_();
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index a81ecd9..cdd305b 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -160,6 +160,9 @@ public:
+     // frontend pauses while it is > 0), room_hold_names their names, one per line (any thread). net_resumed: the
+     // emulator's thread runs frames again after a pause (the MP waits' wall-clock counts start again)
+     void room_hold_set(bool on) { my_hold_.store(on, std::memory_order_relaxed); }
++    // Pixelado 0012: the time the room's pauses held this emulator (us, in all): a frame's time is measured without it
++    void note_paused(long long us) { paused_us_.fetch_add(us, std::memory_order_relaxed); }
++    long long paused_us() const { return paused_us_.load(std::memory_order_relaxed); }
+     int room_hold_others() const { return hold_others_.load(std::memory_order_acquire); }
+     std::string room_hold_names() const;
+     void net_resumed();
+@@ -320,6 +323,7 @@ private:
+     bool local_ = false;
+     std::atomic<bool> mp_active_{false};
+     std::atomic<bool> my_hold_{false};
++    std::atomic<long long> paused_us_{0};
+     std::atomic<int> hold_others_{0};
+     uint16_t hold_mask_ = 0;       // the others holding the room, by LAN player ID (emulator thread)
+     std::string hold_names_;       // their names (lan_mu_)
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 1793e4e..af60a85 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -771,6 +771,7 @@ struct FbFrontend {
+             return (pause_req.load() || (menu_on && emu.room_hold_others() > 0)) && run.load() && !g_quit;
+         };
+         const auto room_pause = [&] {
++            const auto pause_t0 = std::chrono::steady_clock::now();
+             emu.service_net();
+             std::unique_lock<std::mutex> l(pm);
+             paused = true;
+@@ -784,6 +785,10 @@ struct FbFrontend {
+             }
+             paused = false;
+             l.unlock();
++            // Pixelado 0012: the pause isn't frame time: the pacer's schedule moves on by it (no catch-up burst)
++            const auto paused_for = std::chrono::steady_clock::now() - pause_t0;
++            emu.note_paused(std::chrono::duration_cast<std::chrono::microseconds>(paused_for).count());
++            pace.shift(std::chrono::duration_cast<std::chrono::nanoseconds>(paused_for));
+             emu.net_resumed();
+         };
+         emu.set_hold_wait([&] { return held() ? (room_pause(), true) : false; });
+@@ -813,8 +818,10 @@ struct FbFrontend {
+                 drew_direct = false;
+             }
+             const auto t0 = std::chrono::steady_clock::now();
++            const long long pz_run = emu.paused_us();   // (a room's pause inside the frame isn't its time)
+             emu.run_frame();
+-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()
++                              - (emu.paused_us() - pz_run) / 1000.0;
+             feed.frame_time((float)ms);
+             uint32_t fence = 0;
+             if (emu.frame_fence(fence)) emu.wait_frame(fence);
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 8dee3fc..20c376a 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -2567,6 +2567,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             return (pause_req.load() || (menu_on && emu.room_hold_others() > 0)) && run.load() && !g_quit;
+         };
+         const auto room_pause = [&] {
++            const auto pause_t0 = std::chrono::steady_clock::now();
+             const bool ours = pause_req.load(std::memory_order_acquire);
+             emu.service_net();   // (our hold out to the room at once, before the wait)
+             std::unique_lock<std::mutex> l(pm);
+@@ -2584,6 +2585,10 @@ int run_kms(Emu& emu, const Config& cfg) {
+             }
+             paused = false;
+             l.unlock();
++            // Pixelado 0012: the pause isn't frame time: the pacer's schedule moves on by it (no catch-up burst)
++            const auto paused_for = std::chrono::steady_clock::now() - pause_t0;
++            emu.note_paused(std::chrono::duration_cast<std::chrono::microseconds>(paused_for).count());
++            pace.shift(std::chrono::duration_cast<std::chrono::nanoseconds>(paused_for));
+             emu.net_resumed();
+             aim = 0;  // (kms.lowlat: aimed again from now, not from before the menu)
+         };
+@@ -2689,6 +2694,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             dp.gridded[s] = grid_now;
+             dp.is16[s] = on16;
+             const auto work0 = std::chrono::steady_clock::now();  // (cpugov.tail: the frame's work, to its publish)
++            const long long pz_work = emu.paused_us();   // (a room's pause inside the frame isn't its work)
+             const long long t_start = now_us();
+             bool ahead = ra_n && !ff && t_start >= ra_off_until && emu_frames > 60 && emu.runahead_ok();
+             if (ahead && ra_plain * (1 + ra_n) + ra_snap > dp.period_us * 0.00085) {
+@@ -2708,9 +2714,10 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 else emu.draw_into(dp.map(0, s), dp.map(1, s));
+             }
+             if (!emu_frames++) start_mark("first frame: start");
++            const long long pz_run = emu.paused_us();
+             emu.run_frame();
+             if (ra_n && emu_frames > 60) {   // (not the load's first frames; a stall isn't a frame's cost)
+-                const double w = (now_us() - t_start) / 1000.0;
++                const double w = (now_us() - t_start) / 1000.0 - (emu.paused_us() - pz_run) / 1000.0;
+                 if (w < dp.period_us * 0.003) ra_plain = std::max(w, ra_plain * 0.995);
+             }
+             if (emu_frames == 1) start_mark("first frame: emulated");
+@@ -2762,7 +2769,8 @@ int run_kms(Emu& emu, const Config& cfg) {
+             }
+             uint32_t fence = 0;
+             const bool fenced = emu.frame_fence(fence);
+-            feed.frame_time(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - work0).count());
++            feed.frame_time(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - work0).count()
++                            - (emu.paused_us() - pz_work) / 1000.0f);
+             dp.ra_now = shown_ahead ? ra_n : 0;
+             dp.publish(s, depth, fenced, fence, lowlat || !dp.trace.empty() ? t_start : 0, lowlat && !ff ? aim : 0, aim_slips);
+             // kms.lowlat: the next frame aimed at the next deadline, started its measured time (the emulator's + the
