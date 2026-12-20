@@ -1,0 +1,54 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] LAN: a player holding the room is not waited for
+
+A client whose in-game menu is open holds the room (Cmd_Hold) and pauses its
+emulation at once, so it sends no replies to the host's CMD. The host kept
+waiting for that reply: three 300 ms grace waits (and then the short timeout),
+so it paused about 1 s after the others. Its emulated time moved ~1 s ahead
+of the paused consoles; after resuming, the clients were that far behind the
+host's CMD timestamps and Mario Kart DS sent its deauth on every client,
+ending local wireless ("local wireless game over") while the race went on.
+
+Players whose bit is set in HoldMask are now left out of the host's waitmask
+in RecvReplies (no wait, no missed-command count), and the loop finishes as
+soon as only held players remain. The host pauses within a frame or two of
+the guest's menu opening, as it does with its own menu.
+
+Co-Authored-By: DeepSeek V4.1 Flash <noreply@minimax.io>
+---
+diff --git a/src/net/LAN.cpp b/src/net/LAN.cpp
+index b900661..dc1b2a6 100644
+--- a/src/net/LAN.cpp
++++ b/src/net/LAN.cpp
+@@ -2162,9 +2162,12 @@ u16 LAN::RecvReplies(int inst, u8* packets, u64 timestamp, u16 aidmask)
+     const u64 waitstart = Platform::GetUSCount();
+ 
+     // only the LAN players that take part in local MP with us are waited for (MPActiveBitmask, see LAN.h)
++    // Pixelado: a player whose menu holds the room is paused on purpose and sends no replies; the host pauses as
++    // soon as the hold arrives, so it doesn't wait for that reply (before: the 300 ms grace three times, ~1 s of
++    // emulated time the host moved ahead of the paused consoles, and after resuming MKDS left the room)
+     auto waitmask = [&]() -> u16
+     {
+-        return ConnectedBitmask & (MPActiveBitmask | (1 << MyPlayer.ID));
++        return (u16)(ConnectedBitmask & (MPActiveBitmask | (1 << MyPlayer.ID)) & ~HoldMask);
+     };
+     auto finish = [&](bool timedout) -> u16
+     {
+@@ -2236,6 +2239,8 @@ u16 LAN::RecvReplies(int inst, u8* packets, u64 timestamp, u16 aidmask)
+ 
+     for (;;)
+     {
++        if ((myinstmask & waitmask()) == waitmask())
++            return finish(false);  // all waited players answered, or the one missing holds the room (paused)
+         if (patient)
+         {
+             const u64 now = Platform::GetUSCount();
+@@ -2244,6 +2249,8 @@ u16 LAN::RecvReplies(int inst, u8* packets, u64 timestamp, u16 aidmask)
+             MPRecvTimeout = until > now ? (int)((until - now + 999) / 1000) : 1;
+         }
+         ProcessLAN(2);
++        if ((myinstmask & waitmask()) == waitmask())
++            return finish(false);  // a hold arrived in this wait: that player is paused, not gone
+         if (RXQueue.empty())
+         {
+             if (!patient)
