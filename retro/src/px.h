@@ -46,7 +46,7 @@ void px_card_draw(px_canvas *c, const px_card *k);
 
 /* ---- video: the game on one panel, scaled (fit or whole numbers); the card on the other ---- */
 typedef struct px_video_cfg {
-    const char *kind;     /* "kms" or "null" */
+    const char *kind;     /* "kms", "fbdev" (muOS) or "null" */
     const char *top;      /* the top panel's connector name (BANANADS_TOP: DSI-2 on the RG DS) */
     int game_panel;       /* 0 top, 1 bottom */
     int null_w, null_h;   /* "null": the panels' size */

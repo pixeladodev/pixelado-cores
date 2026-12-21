@@ -29,6 +29,7 @@ cable byte by byte: it speaks a few protocols, picked per game (`gpsp_serial=aut
 
 ```sh
 build/build.sh          # Docker; dist/pixelado-core-gpsp and dist/pixelado-core-gpsp-<version>.zip
+PIXELADO_CORE_TARGET=muos build/build.sh   # muOS (H700): dist/pixelado-core-gpsp-muos and its .sha256
 tests/run.sh            # Docker, arm64: the tests (below)
 ```
 
@@ -37,6 +38,12 @@ repository at `/cores` in the container, paths mapped away; the binary's sha-256
 `manifest` (`PIXELADO_CORE_DRAFT=1` keeps one that differs, while trying a change). It links the console's glibc,
 libdrm and alsa-lib; libgcc is static. Without network: `PIXELADO_CORE_GPSP_GIT` (a gpSP clone),
 `PIXELADO_CORE_TOOLCHAIN_CACHE` (the toolchain and the console's libraries; the DS core's cache works).
+
+`PIXELADO_CORE_TARGET=muos` is the H700 build (RG34XXSP, RG40XXH), the same as the DS core's: Cortex-A53 with no LSE
+atomics (`-mno-outline-atomics`, checked with objdump), `FBDEV=1 MUOS=1 KMS=0`, built in `bananads-build:arm64` with
+the clang shim (on an arm64 Mac natively) and Toolchain cache `.cache/toolchain-arm64`. It lands in
+`dist/pixelado-core-gpsp-muos` with `.sha256` and is not in `manifest` (that pins the BananaOS binary); Pixelado
+Party's muOS package ships it as `cores/gba/pixelado-core-gpsp`.
 
 ## Tests
 

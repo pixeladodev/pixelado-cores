@@ -38,6 +38,21 @@ green() { case $(px "$1" 320 200) in 00f[0-9a-f]00) return 0 ;; esac; return 1; 
 byte() { od -An -tu1 -j"$2" -N1 "$1" | tr -d ' '; }
 chr() { od -An -c -j"$2" -N1 "$1" | tr -d ' '; }
 
+echo "=== pixelado-core-gpsp, the muOS build (FBDEV + MUOS: muOS-Keys order, no KMS)"
+make -s -C "$R/retro" SYS=gba NAME=gpsp-muos CORE_LIB="$T/core/libgpsp.a" VERSION=test OUT="$T/bin-muos" \
+    DEFAULT_OPTIONS="gpsp_sound_rate=32768" LDFLAGS="-static-libgcc" KMS=0 ALSA=1 EVDEV=1 FBDEV=1 MUOS=1 \
+    > "$T/bin-muos.log" 2>&1 || { cat "$T/bin-muos.log"; exit 1; }
+MBIN=$T/bin-muos/pixelado-core-gpsp-muos
+check "pixelado-core-gpsp muOS build (FBDEV, MUOS, ALSA and evdev in)" '[ -x "$MBIN" ]'
+"$MBIN" --version
+mkdir -p "$T/muos"
+printf C > "$T/muos/linktest.srm"
+mrc=0
+"$MBIN" --video null --audio null --input none --frames 30 --dump-frame "20:$T/muos.ppm" --option gpsp_serial=rfu \
+    --save-dir "$T/muos" --log "$T/muos.log" "$T/linktest.gba" || mrc=$?
+check "muOS build: the ROM boots, draws and exits 0 ($(px "$T/muos.ppm" 320 200))" \
+    '[ "$mrc" = 0 ] && [ "$(px "$T/muos.ppm" 320 200)" = "0000ff" ]'
+
 # the ROM on one binary: alone, then two of it linked, the host opening its menu for 6 s once they are
 rom_tests() {
     B=$1 D=$2 L=$3

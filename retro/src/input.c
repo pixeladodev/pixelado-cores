@@ -3,6 +3,8 @@
  * Select, the d-pad, the hat and the left stick as the d-pad. F (BTN_MODE) is the hotkey: F + Start quits, F alone
  * (a tap) opens the menu, as do HOME (BTN_Z), F2 and L3; a keyboard's Esc quits. A menu opens when its button is let go, and only if it was
  * pressed while the game had the screen (ROOM-PROTOCOL §12.7: the F that closes Party's menu must not open ours).
+ * On muOS (PX_MUOS) the pad is muOS-Keys in Xbox order: A is BTN_SOUTH, B is BTN_EAST (X/Y, L/R, Start, Select as
+ * labelled); Home is BTN_MODE and L3 (BTN_THUMBL) is not Home (PARTY-024).
  * For tests (script:<file>): lines "<frame> <keys>", keys a,b,x,y,l,r,start,select,up,down,left,right, "-" (none),
  * "menu" or "quit". */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -146,8 +148,13 @@ static int evdev_open(void)
 static uint32_t code_bit(int c)
 {
     switch (c) {
+#ifdef PX_MUOS
+    case BTN_SOUTH: case KEY_ENTER: return J(A);   /* muOS-Keys: labeled A is south (Xbox order) */
+    case BTN_EAST: case KEY_BACKSPACE: return J(B);
+#else
     case BTN_EAST: case KEY_ENTER: return J(A);   /* the RG DS's A is east (Nintendo layout) */
     case BTN_SOUTH: case KEY_BACKSPACE: return J(B);
+#endif
     case BTN_NORTH: case KEY_X: return J(X);
     case BTN_WEST: case KEY_Y: return J(Y);
     case BTN_TL: case KEY_PAGEUP: return J(L);
@@ -164,7 +171,11 @@ static uint32_t code_bit(int c)
     return 0;
 }
 static int is_f(int c) { return c == BTN_MODE || c == KEY_F1; }
+#ifdef PX_MUOS
+static int is_menu(int c) { return c == BTN_Z || c == KEY_F2; }   /* (L3, BTN_THUMBL, is not Home on muOS) */
+#else
 static int is_menu(int c) { return c == BTN_Z || c == KEY_F2 || c == BTN_THUMBL; }
+#endif
 
 static void key(int c, int v)
 {
@@ -221,7 +232,11 @@ static void evdev_poll(void)
     if (g_down[BTN_MODE] || g_down[KEY_F1]) pad = 0;   /* (F + a button is a hotkey, not the game's) */
     g_pressed_edges |= pad & ~g_pad;
     g_pad = pad;
+#ifdef PX_MUOS
+    if (g_down[BTN_MODE] || g_down[KEY_F1] || g_down[BTN_Z] || g_down[KEY_F2]) {
+#else
     if (g_down[BTN_MODE] || g_down[KEY_F1] || g_down[BTN_Z] || g_down[KEY_F2] || g_down[BTN_THUMBL]) {
+#endif
         if (!g_menu_since) g_menu_since = px_now_ms();
     } else
         g_menu_since = 0;

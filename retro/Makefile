@@ -6,6 +6,8 @@
 # core's own name (the program it builds: pixelado-core-<name>).
 # On Linux the handheld's parts (KMS, ALSA, evdev) are in by default; elsewhere (a Mac) only the null ones:
 #   KMS=0 ALSA=0 EVDEV=0 turn them off. DRM_CFLAGS/DRM_LIBS for a cross build (pkg-config otherwise).
+# FBDEV=1 adds the raw framebuffer backend (muOS on the H700; look at gpsp's build/release-build.sh).
+# MUOS=1 builds for muOS (muOS-Keys' button order, Home = BTN_MODE, L3 not Home, ALSA default under /run).
 CC ?= cc
 SYS ?= retro
 NAME ?= $(SYS)
@@ -48,6 +50,14 @@ LIBS += -lasound
 endif
 ifeq ($(EVDEV),1)
 PXFLAGS += -DPX_HAVE_EVDEV
+endif
+FBDEV ?= 0
+MUOS ?= 0
+ifeq ($(FBDEV),1)
+PXFLAGS += -DPX_HAVE_FBDEV
+endif
+ifeq ($(MUOS),1)
+PXFLAGS += -DPX_MUOS
 endif
 
 .PHONY: all fake test clean

@@ -66,7 +66,11 @@ static void usage(void)
             "  --title TEXT            the game's name as shown\n"
             "  --scale fit|integer     the game's size: the largest that keeps its aspect ratio (default), or whole numbers\n"
             "  --screen top|bottom     the game's panel (top); the card on the other\n"
+#ifdef PX_HAVE_FBDEV
+            "  --video fbdev|kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
+#else
             "  --video kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
+#endif
             "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps\n");
 }
 
@@ -296,6 +300,11 @@ int main(int argc, char **argv)
     long long next, fps_t0;
     int fps_n = 0, cli_scale = -1, null_w = 0, null_h = 0;
 
+#ifdef PX_MUOS
+    /* muOS: ALSA's default PCM is PipeWire's plugin, whose socket lives in /run */
+    if (!getenv("XDG_RUNTIME_DIR")) setenv("XDG_RUNTIME_DIR", "/run", 0);
+    if (!getenv("PIPEWIRE_RUNTIME_DIR")) setenv("PIPEWIRE_RUNTIME_DIR", "/run", 0);
+#endif
     if (!top || !*top) top = getenv("BANANADS_TOP");
     if (getenv("PIXELADO_ROOM_PLAYER")) g_player = atoi(getenv("PIXELADO_ROOM_PLAYER"));
     /* the build's own option defaults first, the command line's over them */

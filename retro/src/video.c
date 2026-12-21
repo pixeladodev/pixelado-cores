@@ -4,6 +4,10 @@
  * the other. Frames go to the screen
  * by page flips through three dumb buffers (the newest frame waits for the next flip: never a tear, never a wait).
  * The modes stay as they are; closing the device gives everything back.
+ * On muOS (fbdev, the H700: no DRM): the same scaling on the one panel of /dev/fb0 (XRGB8888), double buffered with
+ * FBIOPAN_DISPLAY where the driver has the room; the mode and the frame as found are saved on open and handed back
+ * on close (the .muxapp path does not restore the framebuffer, MUOS-APPS §7.6). While Party has the screen, nothing
+ * is presented (dropped); repaint draws the last frame again.
  * Elsewhere (null): the same scaling into memory, for tests (--dump-frame). */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -26,7 +30,17 @@
 #include <xf86drmMode.h>
 #endif
 
+#ifdef PX_HAVE_FBDEV
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#endif
+
 static int g_kms;                 /* 1: kms, 0: null */
+#ifdef PX_HAVE_FBDEV
+static int g_fbdev;               /* 1: fbdev (muOS) */
+#endif
 static int g_W = 640, g_H = 480;  /* the panels' size */
 static int g_game = 0;            /* the game's panel (0 top, 1 bottom) */
 static int g_npanels = 2;
@@ -125,6 +139,104 @@ static void render_into(uint32_t *dst, int pitch, int buf)
         memcpy(d, row, (size_t)g_ow * 4);
     }
 }
+
+/* ======================================== fbdev (muOS) ======================================== */
+#ifdef PX_HAVE_FBDEV
+static struct {
+    int fd;
+    int w, h, bpp, line;
+    size_t map_size;
+    uint8_t *map;
+    int can_pan;
+    int pan_y;                       /* the buffer not on screen: the next frame goes here */
+    struct fb_var_screeninfo saved_var;
+    int have_saved;
+    uint8_t *saved_frame;
+    size_t saved_len;
+    int dropped;                     /* Party has the screen: do not present */
+} fbd = {.fd = -1};
+
+/* hand the panel back as found: the frontend's paused frame, its mode and its pan */
+static void fbdev_close(void)
+{
+    if (fbd.map && fbd.saved_frame && fbd.saved_len) memcpy(fbd.map, fbd.saved_frame, fbd.saved_len);
+    if (fbd.fd >= 0 && fbd.have_saved) {
+        struct fb_var_screeninfo var = fbd.saved_var;
+        int crt = 0;
+        ioctl(fbd.fd, FBIOPUT_VSCREENINFO, &var);
+        ioctl(fbd.fd, FBIO_WAITFORVSYNC, &crt);   /* (best-effort: some drivers lack it) */
+    }
+    if (fbd.map) munmap(fbd.map, fbd.map_size);
+    if (fbd.fd >= 0) close(fbd.fd);
+    free(fbd.saved_frame);
+    memset(&fbd, 0, sizeof fbd);
+    fbd.fd = -1;
+}
+
+static int fbdev_open(const px_video_cfg *cfg)
+{
+    const char *dev = getenv("PIXELADO_CORE_FB");
+    struct fb_var_screeninfo var;
+    struct fb_fix_screeninfo fix;
+    size_t visible;
+    int shown;
+    (void)cfg;
+    fbd.fd = open(dev && *dev ? dev : "/dev/fb0", O_RDWR | O_CLOEXEC);
+    if (fbd.fd < 0) { px_log("[fbdev] no framebuffer device (%s)", strerror(errno)); return 0; }
+    if (ioctl(fbd.fd, FBIOGET_VSCREENINFO, &var) < 0 || ioctl(fbd.fd, FBIOGET_FSCREENINFO, &fix) < 0) {
+        px_log("[fbdev] geometry ioctl (%s)", strerror(errno));
+        return 0;
+    }
+    fbd.w = (int)var.xres;
+    fbd.h = (int)var.yres;
+    fbd.bpp = (int)var.bits_per_pixel;
+    fbd.line = (int)fix.line_length;
+    if (fbd.w <= 0 || fbd.h <= 0 || fbd.bpp != 32 || fbd.line < fbd.w * 4) {
+        px_log("[fbdev] unsupported panel %dx%d at %d bpp (line %d)", fbd.w, fbd.h, fbd.bpp, fbd.line);
+        return 0;
+    }
+    fbd.map_size = fix.smem_len > 0 ? (size_t)fix.smem_len : (size_t)fbd.line * (size_t)var.yres_virtual;
+    fbd.map = mmap(NULL, fbd.map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fbd.fd, 0);
+    if (fbd.map == MAP_FAILED) {
+        fbd.map = NULL;
+        px_log("[fbdev] mmap (%s)", strerror(errno));
+        return 0;
+    }
+    fbd.can_pan = var.yres_virtual >= 2 * (unsigned)fbd.h;
+    fbd.saved_var = var;
+    fbd.have_saved = 1;
+    /* the frontend's paused frame (both pages) and mode, restored on close */
+    visible = var.yres_virtual > 0 ? (size_t)fbd.line * (size_t)var.yres_virtual : fbd.map_size;
+    fbd.saved_len = visible < fbd.map_size ? visible : fbd.map_size;
+    fbd.saved_frame = malloc(fbd.saved_len);
+    if (fbd.saved_frame) memcpy(fbd.saved_frame, fbd.map, fbd.saved_len);
+    shown = var.yoffset >= (unsigned)fbd.h ? fbd.h : 0;
+    fbd.pan_y = fbd.can_pan ? (shown == 0 ? fbd.h : 0) : 0;
+    g_W = fbd.w;
+    g_H = fbd.h;
+    g_dirty = ~0u;
+    px_log("[fbdev] panel %dx%d, %d bpp, line %d, pan %s", fbd.w, fbd.h, fbd.bpp, fbd.line,
+           fbd.can_pan ? "yes" : "no");
+    return 1;
+}
+
+/* the last frame, scaled, into the back buffer, then shown with FBIOPAN_DISPLAY */
+static void fbdev_present(void)
+{
+    const int off = fbd.can_pan ? fbd.pan_y : 0;
+    const int idx = fbd.can_pan && off ? 1 : 0;
+    uint32_t *dst = (uint32_t *)(void *)(fbd.map + (size_t)off * (size_t)fbd.line);
+    render_into(dst, fbd.line / 4, idx);
+    if (fbd.can_pan) {
+        struct fb_var_screeninfo var;
+        if (ioctl(fbd.fd, FBIOGET_VSCREENINFO, &var) == 0) {
+            var.yoffset = (uint32_t)off;
+            if (ioctl(fbd.fd, FBIOPAN_DISPLAY, &var) == 0 || ioctl(fbd.fd, FBIOPUT_VSCREENINFO, &var) == 0)
+                fbd.pan_y = off == 0 ? fbd.h : 0;
+        }
+    }
+}
+#endif /* PX_HAVE_FBDEV */
 
 /* ======================================== kms ======================================== */
 #ifdef PX_HAVE_KMS
@@ -374,6 +486,9 @@ int px_video_open(const px_video_cfg *cfg)
     lut_init();
     g_game = cfg->game_panel ? 1 : 0;
     g_kms = 0;
+#ifdef PX_HAVE_FBDEV
+    g_fbdev = 0;
+#endif
 #ifdef PX_HAVE_KMS
     if (!cfg->kind || !strcmp(cfg->kind, "kms")) {
         if (!kms_open(cfg)) return 0;
@@ -382,7 +497,17 @@ int px_video_open(const px_video_cfg *cfg)
 #else
     if (cfg->kind && !strcmp(cfg->kind, "kms")) { px_log("[video] this build has no kms"); return 0; }
 #endif
-    if (!g_kms) {
+#ifdef PX_HAVE_FBDEV
+    if (!g_kms && (!cfg->kind || !strcmp(cfg->kind, "fbdev"))) {
+        if (!fbdev_open(cfg)) { fbdev_close(); return 0; }
+        g_fbdev = 1;
+    }
+#endif
+    if (!g_kms
+#ifdef PX_HAVE_FBDEV
+        && !g_fbdev
+#endif
+    ) {
         g_W = cfg->null_w > 0 ? cfg->null_w : 640;
         g_H = cfg->null_h > 0 ? cfg->null_h : 480;
         g_null_game = calloc((size_t)g_W * (size_t)g_H, 4);
@@ -401,6 +526,12 @@ void px_video_close(void)
 {
 #ifdef PX_HAVE_KMS
     if (g_kms) kms_close();
+#endif
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) {
+        fbdev_close();
+        g_fbdev = 0;
+    }
 #endif
     free(g_null_game);
     free(g_card.px);
@@ -425,6 +556,12 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
         px_log("[video] the game is %dx%d, shown %dx%d at %d,%d (%s)", w, h, g_ow, g_oh, g_ox, g_oy, g_scale_fit ? "fit" : "integer");
     }
     for (y = 0; y < h; y++) memcpy(g_frame + (size_t)y * (size_t)w, src + (size_t)y * (size_t)pitch, (size_t)w * 2);
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) {
+        if (!fbd.dropped) fbdev_present();
+        return;
+    }
+#endif
 #ifdef PX_HAVE_KMS
     if (g_kms) {
         int t = k_queued;
@@ -476,6 +613,13 @@ void px_video_panel_size(int *w, int *h)
 int px_video_grab(int panel, uint32_t *dst, int w, int h)
 {
     if (w != g_W || h != g_H) return 0;
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) {
+        clear(dst, w, 0xFF000000u);
+        render_into(dst, w, 31);
+        return 1;
+    }
+#endif
     if (panel == g_game || (g_kms && g_npanels < 2)) {
         clear(dst, w, 0xFF000000u);
         render_into(dst, w, 31);
@@ -492,6 +636,12 @@ int px_video_drop_master(void)
         return drmDropMaster(kfd) == 0;
     }
 #endif
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) {
+        fbd.dropped = 1;   /* Party draws on the panel while it has the screen */
+        return 1;
+    }
+#endif
     return 1;
 }
 
@@ -499,6 +649,12 @@ int px_video_take_master(int ms)
 {
 #ifdef PX_HAVE_KMS
     if (g_kms) return kms_take(ms);
+#endif
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) {
+        fbd.dropped = 0;
+        return 1;
+    }
 #endif
     (void)ms;
     return 1;
@@ -519,6 +675,13 @@ void px_video_repaint(void)
             px_video_card_commit();
             if (setcrtc(1 - game_i(), cbuf.fb)) px_log("[kms] repaint: the card panel (%s)", strerror(errno));
         }
+    }
+#endif
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) {
+        /* Party drew over the panel: our buffers' borders are theirs, so every buffer cleared before it is drawn on */
+        g_dirty = ~0u;
+        if (g_frame) fbdev_present();
     }
 #endif
 }

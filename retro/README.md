@@ -8,12 +8,12 @@ channel (`common/`). About 3,000 lines of C99.
 |---|---|
 | `src/main.c` | the options, the loop at the core's own rate, the pause (Party's menu or our own card), the exit codes |
 | `src/core.c` | the libretro host: environment, options (`SET_VARIABLES`), the save RAM in a `.srm` |
-| `src/video.c` | KMS: the game on one panel, scaled to fit or by a whole number, and centred; the card on the other; or `null` |
-| `src/audio.c` | ALSA `default` at the core's rate (BananaOS's plug converts), non-blocking; or `null` |
-| `src/input.c` | evdev, mapped as BananaOS maps it; or a script (tests) |
+| `src/video.c` | KMS: the game on one panel, scaled to fit or by a whole number, and centred; the card on the other; fbdev (`PX_HAVE_FBDEV`, muOS): the same scaling on `/dev/fb0`, double buffered with `FBIOPAN_DISPLAY` when the driver has the room; or `null` |
+| `src/audio.c` | ALSA `default` at the core's rate (BananaOS's or muOS's plug converts), non-blocking; or `null` |
+| `src/input.c` | evdev, mapped as BananaOS maps it (muOS-Keys under `PX_MUOS`); or a script (tests) |
 | `src/link.c` | libretro's netpacket interface over TCP between the handhelds, with the group's pause |
 | `src/card.c` | the card on the second panel, in a 5x7 pixel font |
-| `src/system.c` | BananaOS's volume, brightness and menu sounds, for Party's menu; the core's own settings file |
+| `src/system.c` | the volume, brightness and menu sounds, for Party's menu (BananaOS: `banana/volume`, the two backlights; muOS under `PX_MUOS`: the ALSA mixer, dispdbg and muOS's brightness setting); the core's own settings file |
 | `include/libretro.h` | libretro's API header (MIT, the RetroArch team) |
 | `tests/` | a fake core, the link's loopback test, the Party and room test |
 
@@ -35,7 +35,12 @@ channel (`common/`). About 3,000 lines of C99.
 - **Sound:** ALSA `default` at the core's rate (the GBA core asks gpSP for 32768 Hz), stereo, 64 ms of buffer.
 - **Buttons:** every pad and keyboard under `/dev/input`, read, never grabbed. A east and B south (Nintendo layout),
   X, Y, L, R, Start, Select, the d-pad, the hat and the left stick as the d-pad. F + Start quits; F alone, HOME, F2 or
-  L3 open the menu when let go (and only if pressed while the game had the screen).
+  L3 open the menu when let go (and only if pressed while the game had the screen). On muOS (`PX_MUOS`): muOS-Keys
+  order, A south and B east; Home is `BTN_MODE` (F) and L3 is not Home.
+- **On muOS (fbdev):** the one panel of `/dev/fb0` (XRGB8888), its size from `FBIOGET_VSCREENINFO`; the mode and the
+  frame as found are saved on open and put back on close (MUOS-APPS §7.6). While Party has the screen nothing is
+  presented (`drop_master`); `repaint` shows the last frame again. `XDG_RUNTIME_DIR` and `PIPEWIRE_RUNTIME_DIR`
+  default to `/run`, where muOS's PipeWire socket lives. Build it with `make -C retro FBDEV=1 MUOS=1 KMS=0`.
 - **Saves:** the core's save RAM in `<save-dir>/<save-name>.srm`, RetroArch's format (the raw save), checked every
   2 s and written whole beside it then renamed over it; and at the end.
 
@@ -71,14 +76,17 @@ pixelado-core-<sys> [options] ROM
   --party-fd FD (PIXELADO_PARTY_FD)  --room-ctl SOCK (PIXELADO_ROOM_CTL)  --room-game GID (PIXELADO_ROOM_GAME)
   --set party.fd=|room.ctl=|room.gid=|link.port=      (the DS core's spelling)
   --save-dir DIR  --save-name NAME  --system-dir DIR (the BIOS)  --option key=value (a core option)  --title TEXT
-  --scale fit|integer  --set screen.scale=fit|integer  --screen top|bottom  --top CONNECTOR (BANANADS_TOP)  --video kms|null  --audio alsa|null  --input evdev|none|script:F
+  --scale fit|integer  --set screen.scale=fit|integer  --screen top|bottom  --top CONNECTOR (BANANADS_TOP)  --video fbdev|kms|null  --audio alsa|null  --input evdev|none|script:F
   --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps
 ```
+
+(`--video fbdev` exists in builds with `FBDEV=1`; `PIXELADO_CORE_FB` names the framebuffer device, `/dev/fb0` by default.)
 
 ## Build and test
 
 ```sh
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a VERSION=0.1.1   # cores/gba/gpsp/build/ does this for the handhelds
+make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a KMS=0 FBDEV=1 MUOS=1   # the muOS (H700) build
 make -C retro fake test                                           # the loopback test with the fake core (a Mac too)
 python3 retro/tests/party_room.py retro/build/pixelado-core-fake  # two cores with a scripted Party and room
 ```

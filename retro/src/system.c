@@ -1,7 +1,9 @@
 /* The handheld's own settings, as the DS core's menu does them on BananaOS (bananads menu.c): the volume through
  * /usr/libexec/banana/volume (and bananad told, it keeps the level), the brightness on both panels' backlights
  * (backlight1 the top, backlight0 the bottom), saved in /data/banana/backlight when the menu closes; the menu's sounds
- * are the theme's WAVs. Elsewhere every call does nothing. The slow ones (the volume script) run on a worker thread. */
+ * are the theme's WAVs. Elsewhere every call does nothing. The slow ones (the volume script) run on a worker thread.
+ * On muOS (PX_MUOS) the volume is the codec's ALSA mixer, the brightness is dispdbg's (persisted in muOS' own
+ * setting); the menu's sounds are silent there, as on the DS core's fbdev frontend. */
 #include "px.h"
 
 #ifndef PX_SYS
@@ -14,9 +16,193 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef PX_MUOS
+#include <alsa/asoundlib.h>
+#include <dirent.h>
+#endif
 
+#ifndef PX_MUOS
 static const char *BLN[2] = {"backlight1", "backlight0"};   /* top, bottom */
+#endif
 
+#ifdef PX_MUOS
+/* ---- muOS (H700): the codec's mixer ("digital volume"), the dispdbg backlight and muOS' own brightness setting ---- */
+static int muos_write_file(const char *path, const char *v)
+{
+    FILE *f = fopen(path, "w");
+    int ok;
+    if (!f) return 0;
+    ok = fputs(v, f) >= 0;
+    fclose(f);
+    return ok;
+}
+
+static int muos_read_file_int(const char *path, int *out)
+{
+    FILE *f = fopen(path, "r");
+    char b[128] = "";
+    size_t n;
+    char *e = NULL;
+    long v;
+    if (!f) return 0;
+    n = fread(b, 1, sizeof b - 1, f);
+    fclose(f);
+    if (!n) return 0;
+    v = strtol(b, &e, 10);
+    if (e == b) return 0;
+    *out = (int)v;
+    return 1;
+}
+
+static int muos_mixer_elem(snd_mixer_t **mx, snd_mixer_elem_t **el)
+{
+    static const char *names[4] = {NULL, "digital volume", "Master", "PCM"};
+    int i;
+    *mx = NULL;
+    *el = NULL;
+    if (snd_mixer_open(mx, 0) < 0) return 0;
+    if ((snd_mixer_attach(*mx, "hw:0") < 0 && snd_mixer_attach(*mx, "default") < 0) ||
+        snd_mixer_selem_register(*mx, NULL, NULL) < 0 || snd_mixer_load(*mx) < 0) {
+        snd_mixer_close(*mx);
+        *mx = NULL;
+        return 0;
+    }
+    for (i = 1; i < 4; i++) {
+        snd_mixer_elem_t *e;
+        for (e = snd_mixer_first_elem(*mx); e; e = snd_mixer_elem_next(e)) {
+            const char *n = snd_mixer_selem_get_name(e);
+            if (n && !strcmp(n, names[i])) {
+                *el = e;
+                return 1;
+            }
+        }
+    }
+    snd_mixer_close(*mx);
+    *mx = NULL;
+    return 0;
+}
+
+static int muos_mixer_read_pct(void)
+{
+    snd_mixer_t *mx = NULL;
+    snd_mixer_elem_t *el = NULL;
+    long lo = 0, hi = 0, sum = 0;
+    int ch, n = 0;
+    if (!muos_mixer_elem(&mx, &el)) return -1;
+    snd_mixer_selem_get_playback_volume_range(el, &lo, &hi);
+    for (ch = 0; ch < 8; ch++) {
+        const snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
+        long v = lo;
+        if (!snd_mixer_selem_has_playback_channel(el, c)) continue;
+        if (snd_mixer_selem_get_playback_volume(el, c, &v) == 0) { sum += v; n++; }
+    }
+    snd_mixer_close(mx);
+    if (!n || hi <= lo) return -1;
+    return (int)((sum / n - lo) * 100 / (hi - lo));
+}
+
+static int muos_mixer_write_pct(int pct)
+{
+    snd_mixer_t *mx = NULL;
+    snd_mixer_elem_t *el = NULL;
+    long lo = 0, hi = 0, raw;
+    int ch;
+    if (!muos_mixer_elem(&mx, &el)) return 0;
+    snd_mixer_selem_get_playback_volume_range(el, &lo, &hi);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    raw = lo + (hi - lo) * pct / 100;
+    if (snd_mixer_selem_has_playback_switch(el))
+        for (ch = 0; ch < 8; ch++) {
+            const snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
+            if (snd_mixer_selem_has_playback_channel(el, c)) snd_mixer_selem_set_playback_switch(el, c, 1);
+        }
+    for (ch = 0; ch < 8; ch++) {
+        const snd_mixer_selem_channel_id_t c = (snd_mixer_selem_channel_id_t)ch;
+        if (snd_mixer_selem_has_playback_channel(el, c)) snd_mixer_selem_set_playback_volume(el, c, raw);
+    }
+    snd_mixer_close(mx);
+    return 1;
+}
+
+/* the backlight as dispdbg's 0..255 (DISPLAY_WRITE in muOS's display.sh); a sysfs backlight elsewhere */
+static int muos_bright_read_param(int *out)
+{
+    struct dirent *e;
+    DIR *d;
+    if (muos_write_file("/sys/kernel/debug/dispdbg/name", "disp0") &&
+        muos_write_file("/sys/kernel/debug/dispdbg/command", "getbl") &&
+        muos_write_file("/sys/kernel/debug/dispdbg/start", "1\n") &&
+        muos_read_file_int("/sys/kernel/debug/dispdbg/info", out))
+        return 1;
+    d = opendir("/sys/class/backlight");
+    if (!d) return 0;
+    while ((e = readdir(d)) != NULL) {
+        char path[256];
+        int mx = 0, cur = 0;
+        if (e->d_name[0] == '.') continue;
+        snprintf(path, sizeof path, "/sys/class/backlight/%s/max_brightness", e->d_name);
+        if (!muos_read_file_int(path, &mx) || mx <= 0) continue;
+        snprintf(path, sizeof path, "/sys/class/backlight/%s/brightness", e->d_name);
+        if (!muos_read_file_int(path, &cur)) continue;
+        closedir(d);
+        *out = cur * 255 / mx;
+        return 1;
+    }
+    closedir(d);
+    return 0;
+}
+
+static int muos_bright_write_param(int param)
+{
+    char b[16];
+    struct dirent *e;
+    DIR *d;
+    if (param < 0) param = 0;
+    if (param > 255) param = 255;
+    snprintf(b, sizeof b, "%d", param);
+    if (muos_write_file("/sys/kernel/debug/dispdbg/name", "disp0") &&
+        muos_write_file("/sys/kernel/debug/dispdbg/command", "setbl") &&
+        muos_write_file("/sys/kernel/debug/dispdbg/param", b) &&
+        muos_write_file("/sys/kernel/debug/dispdbg/start", "1\n"))
+        return 1;
+    d = opendir("/sys/class/backlight");
+    if (!d) return 0;
+    while ((e = readdir(d)) != NULL) {
+        char path[256], v[16];
+        int mx = 0;
+        if (e->d_name[0] == '.') continue;
+        snprintf(path, sizeof path, "/sys/class/backlight/%s/max_brightness", e->d_name);
+        if (!muos_read_file_int(path, &mx) || mx <= 0) continue;
+        snprintf(path, sizeof path, "/sys/class/backlight/%s/brightness", e->d_name);
+        snprintf(v, sizeof v, "%d", param * mx / 255);
+        closedir(d);
+        return muos_write_file(path, v);
+    }
+    closedir(d);
+    return 0;
+}
+
+/* muOS' user brightness setting (the same file its own SET_VAR writes) */
+static void muos_bright_persist(int param)
+{
+    const char *dir = "/opt/muos/config/settings/general";
+    char tmp[256], dst[256], v[16];
+    struct stat st;
+    if (param < 1 || param > 255) return;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    snprintf(tmp, sizeof tmp, "%s/brightness.tmp.%d", dir, (int)getpid());
+    snprintf(dst, sizeof dst, "%s/brightness", dir);
+    snprintf(v, sizeof v, "%d", param);
+    if (muos_write_file(tmp, v)) {
+        if (rename(tmp, dst) != 0) unlink(tmp);
+    }
+}
+
+static int g_bri_param = -1, g_bri_saved_param = -1;
+#endif
+
+#ifndef PX_MUOS
 static int rd_int(const char *p)
 {
     FILE *f = fopen(p, "r");
@@ -55,17 +241,24 @@ static void bl_set_pm(int i, int pm)
         fclose(f);
     }
 }
+#endif
 
 /* ---- the volume, off the caller's thread ---- */
 static pthread_mutex_t wm = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wc = PTHREAD_COND_INITIALIZER;
 static int w_vol = -1, w_read, w_started;
 static volatile int g_vol_read = -1;
-static int g_vol = 50, g_bri = 80, g_bri_changed, g_bl_base[2] = {-1, -1}, g_bl_avg = 80;
+static int g_vol = 50, g_bri = 80, g_bri_changed;
+#ifndef PX_MUOS
+static int g_bl_base[2] = {-1, -1}, g_bl_avg = 80;
+#endif
 static long long g_vol_set_at, g_bri_set_at;
 
 static int vol_script(void)
 {
+#ifdef PX_MUOS
+    return muos_mixer_read_pct();
+#else
     FILE *p;
     int v = -1;
     if (access("/usr/libexec/banana/volume", X_OK)) return -1;
@@ -74,6 +267,7 @@ static int vol_script(void)
     if (fscanf(p, "%d", &v) != 1) v = -1;
     pclose(p);
     return v < 0 ? -1 : v > 100 ? 100 : v;
+#endif
 }
 
 static void *worker(void *a)
@@ -88,6 +282,10 @@ static void *worker(void *a)
         w_vol = -1;
         w_read = 0;
         pthread_mutex_unlock(&wm);
+#ifdef PX_MUOS
+        if (v >= 0) muos_mixer_write_pct(v);
+        if (r && v < 0) g_vol_read = vol_script();
+#else
         if (v >= 0 && !access("/usr/libexec/banana/volume", X_OK)) {
             char cmd[96];
             snprintf(cmd, sizeof cmd, "/usr/libexec/banana/volume set %d >/dev/null 2>&1", v);
@@ -95,6 +293,7 @@ static void *worker(void *a)
             if (system("killall -HUP bananad >/dev/null 2>&1")) {}   /* (it keeps the level across reboots) */
         }
         if (r && v < 0) g_vol_read = vol_script();
+#endif
     }
     return NULL;
 }
@@ -133,6 +332,17 @@ void px_sys_volume_set(int v)
 
 int px_sys_brightness_get(void)
 {
+#ifdef PX_MUOS
+    int p = -1;
+    if (muos_bright_read_param(&p)) {
+        g_bri = (p * 100 + 127) / 255;
+        if (g_bri < 5) g_bri = 5;
+        if (g_bri > 100) g_bri = 100;
+        g_bri_param = g_bri_saved_param = p;
+        g_bri_changed = 0;
+    }
+    return g_bri;
+#else
     int i, n = 0, sum = 0;
     for (i = 0; i < 2; i++) {
         g_bl_base[i] = bl_pm(i);
@@ -142,10 +352,21 @@ int px_sys_brightness_get(void)
     g_bri = g_bl_avg;
     g_bri_changed = 0;
     return g_bri;
+#endif
 }
 
 void px_sys_brightness_set(int v)
 {
+#ifdef PX_MUOS
+    int p;
+    v = v < 5 ? 5 : v > 100 ? 100 : v;
+    if (v == g_bri) return;
+    g_bri = v;
+    p = v * 255 / 100;
+    if (muos_bright_write_param(p)) g_bri_param = p;
+    g_bri_changed = 1;
+    g_bri_set_at = px_now_ms();
+#else
     int i;
     v = v < 5 ? 5 : v > 100 ? 100 : v;
     if (v == g_bri) return;
@@ -159,10 +380,19 @@ void px_sys_brightness_set(int v)
     }
     g_bri_changed = 1;
     g_bri_set_at = px_now_ms();
+#endif
 }
 
 void px_sys_brightness_save(void)
 {
+#ifdef PX_MUOS
+    if (!g_bri_changed) return;
+    g_bri_changed = 0;
+    if (g_bri_param > 0 && g_bri_param != g_bri_saved_param) {
+        muos_bright_persist(g_bri_param);
+        g_bri_saved_param = g_bri_param;
+    }
+#else
     int t, u;
     FILE *f;
     if (!g_bri_changed) return;
@@ -177,19 +407,32 @@ void px_sys_brightness_save(void)
         fsync(fileno(f));
         fclose(f);
     }
+#endif
 }
 
 int px_sys_opts_tick(int *vol, int *bri)
 {
     const long long t = px_now_ms();
-    int changed = 0, r, i, n = 0, sum = 0;
+    int changed = 0, r;
     want(-1, 1);
     r = g_vol_read;
     if (r >= 0) {
         g_vol_read = -1;
         if (r != g_vol && t - g_vol_set_at > 1500) { g_vol = r; changed = 1; }
     }
+#ifdef PX_MUOS
     if (t - g_bri_set_at > 1500) {
+        int p = -1;
+        if (muos_bright_read_param(&p)) {
+            int nb = (p * 100 + 127) / 255;
+            if (nb < 5) nb = 5;
+            if (nb > 100) nb = 100;
+            if (nb - g_bri >= 3 || g_bri - nb >= 3) { g_bri = nb; g_bri_param = p; changed = 1; }
+        }
+    }
+#else
+    if (t - g_bri_set_at > 1500) {
+        int i, n = 0, sum = 0;
         for (i = 0; i < 2; i++) {
             const int x = bl_pm(i);
             if (x > 0) { sum += x; n++; }
@@ -199,6 +442,7 @@ int px_sys_opts_tick(int *vol, int *bri)
             if (nb - g_bri >= 3 || g_bri - nb >= 3) { g_bri = px_sys_brightness_get(); changed = 1; }
         }
     }
+#endif
     *vol = g_vol;
     *bri = g_bri;
     return changed;
