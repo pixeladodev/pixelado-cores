@@ -29,8 +29,6 @@
 #define TAKE_MS 1000
 /* with the screen Party says PING every 2 s: this long with nothing from it and it is taken for gone */
 #define SILENT_MS 6000
-/* a menu button held this long while Party has the screen quits the game (ROOM-PROTOCOL.md §12.5) */
-#define HOLD_QUIT_MS 3000
 /* the screen taken back: DRM master tried for this long */
 #define RETAKE_MS 2000
 
@@ -416,14 +414,8 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
             out = PX_PARTY_FALLBACK;
             break;
         }
-        if (h->menu_held_ms && h->menu_held_ms(h->ctx) >= HOLD_QUIT_MS) {
-            hlog(h, "[party] the menu button held 3 s while Party had the screen: quit\n");
-            if (h->take_master) h->take_master(h->ctx, RETAKE_MS);
-            if (held && h->hold_set) h->hold_set(h->ctx, 0);
-            if (h->opts_close) h->opts_close(h->ctx);
-            if (h->quit) h->quit(h->ctx);
-            return PX_PARTY_QUIT;
-        }
+        /* MENU alone never quits the game (product decision): the hook only reads the core's input and drops it */
+        if (h->menu_held_ms) h->menu_held_ms(h->ctx);
         /* the group's pause by the others, for the wait screen; over (and not ours): the screen wanted back */
         if (t - hold_at >= 30) {
             int k = 0;

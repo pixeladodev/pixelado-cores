@@ -44,7 +44,7 @@ typedef struct px_party_host {
     void (*sound)(void *ctx, int id);   /* 0 move, 1 select, 2 back: the menu's sounds on the core's audio device */
     void (*quit)(void *ctx);            /* the player quit from Party's menu (the core quits after it) */
     /* while Party has the screen: the core's own input read and thrown away; how long a menu button has been held,
-     * ms (0: none). Held 3 s: the game quits (Party may have crashed with the screen) */
+     * ms (0: none). Informational only: a held MENU never quits the game (the core ignores the value) */
     int (*menu_held_ms)(void *ctx);
     int (*stopping)(void *ctx);         /* the process is shutting down (SIGTERM, the room's END) */
     /* called every ~10 ms while Party has the screen: what must not stop while the game is paused (a network link's

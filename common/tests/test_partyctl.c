@@ -23,7 +23,7 @@ static int fails;
 
 /* ---- the core's side: a fake host that records what Party asked for ---- */
 typedef struct {
-    int vol, bri, scale, sound, holds_on, holds_off, quits, others_ms, masters_dropped, masters_taken, repaints, idles;
+    int vol, bri, scale, sound, holds_on, holds_off, quits, others_ms, masters_dropped, masters_taken, repaints, idles, held_ms;
     long long t0;
 } fake;
 
@@ -58,7 +58,7 @@ static int f_tick(void *c, int *v, int *b) { (void)c; (void)v; (void)b; return 0
 static void f_close(void *c) { (void)c; }
 static void f_sound(void *c, int id) { ((fake *)c)->sound = id; }
 static void f_quit(void *c) { ((fake *)c)->quits++; }
-static int f_held(void *c) { (void)c; return 0; }
+static int f_held(void *c) { return ((fake *)c)->held_ms; }
 static int f_stop(void *c) { (void)c; return 0; }
 static void f_idle(void *c) { ((fake *)c)->idles++; }
 static int f_lan(void *c, char *out, size_t cap)
@@ -85,6 +85,7 @@ static int core_child(int fd, int scenario)
     if (!px_party_open(fd, "gba", "pause-own,screen", "Link Test", 0, "9c1e22f0")) return 90;
     f.t0 = now_ms();
     if (scenario == 4) f.others_ms = 300;
+    if (scenario == 5) f.held_ms = 10000;   /* a MENU held 10 s: it must not quit */
     r = px_party_menu(&h, scenario != 4);
     switch (scenario) {
     case 1:   /* menu, settings, Party gives the screen back */
@@ -102,6 +103,8 @@ static int core_child(int fd, int scenario)
         return r == PX_PARTY_QUIT && f.quits == 1 ? 0 : 30;
     case 4:   /* another player's menu: the wait screen until it is over */
         return r == PX_PARTY_DONE && f.holds_on == 0 ? 0 : 40;
+    case 5:   /* MENU held 10 s while Party has the screen: no quit, the screen goes back to Party */
+        return r == PX_PARTY_DONE && f.quits == 0 ? 0 : 50;
     }
     return 99;
 }
@@ -242,6 +245,10 @@ static int run(int scenario)
         CHECK(expect(sv[0], "SCREEN", "want", NULL), "no SCREEN want once the others let go");
         say(sv[0], "SCREEN state=give");
         CHECK(expect(sv[0], "SCREEN", "taken", NULL), "no SCREEN taken after give");
+    } else if (scenario == 5) {
+        usleep(300000);   /* the core polls its menu button meanwhile */
+        say(sv[0], "SCREEN state=give");
+        CHECK(expect(sv[0], "SCREEN", "taken", NULL), "no SCREEN taken after give");
     }
     waitpid(pid, &st, 0);
     close(sv[0]);
@@ -302,6 +309,7 @@ int main(void)
     run(2);
     run(3);
     run(4);
+    run(5);
     run_room();
     printf(fails ? "common: %d FAILED\n" : "common: all passed\n", fails);
     return fails ? 1 : 0;
