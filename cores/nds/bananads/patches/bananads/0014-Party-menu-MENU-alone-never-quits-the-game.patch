@@ -1,0 +1,137 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] Party menu: MENU alone never quits the game
+
+A menu button held 3 s while Party had the screen quit the game. The fbdev
+frontend kept its press timestamp across Party sessions (cleared only by a
+Party poll that saw the button up), so the next single MENU press passed the
+3 s at once and quit.
+
+Product decision: only MENU held with START exits a game; MENU alone never
+does. The hold-quit path goes, with its per-frontend press state. The hook
+keeps reading and dropping the engine's input while Party has the screen.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index af60a85..bf8b380 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -682,7 +682,6 @@ struct FbFrontend {
+     std::deque<bmenu_ev> menu_q;
+     uint32_t menu_prev_keys = 0;
+     long long menu_since[5] = {}, menu_repeat_at[5] = {};  // held-direction repeat (up, down, left, right, menu)
+-    long long party_menu_since = 0;
+     bool menu_combo_was = false;  // the chord that opened the menu, as last seen by mh_poll
+ 
+     explicit FbFrontend(Emu& e, const Config& c) : emu(e), cfg(c) {}
+@@ -1286,12 +1285,7 @@ struct FbFrontend {
+         void sound(int id) override { bmenu_ext_sound(id); }
+         void quit() override { f->quit = true; }
+         int menu_held_ms() override {
+-            f->input.read_all();
+-            if (f->input.menu_combo(f->menu_how)) {
+-                if (!f->party_menu_since) f->party_menu_since = now_ms();
+-                return (int)(now_ms() - f->party_menu_since);
+-            }
+-            f->party_menu_since = 0;
++            f->input.read_all();   // read and thrown away; a held MENU never quits (product decision)
+             return 0;
+         }
+         bool stopping() override { return g_quit.load(); }
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 20c376a..f1ca621 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -2122,8 +2122,6 @@ static void mh_lan_link_set(void*, int direct) {
+ struct KmsParty : PartyHost {
+     MenuHost* mh;
+     explicit KmsParty(MenuHost* m) : mh(m) {}
+-    long long held_since = 0;   // a menu button down since (us), while Party has the screen
+-    int held_codes = 0;
+     bool drop_master() override { return drmDropMaster(mh->dp->fd) == 0; }
+     bool take_master(int ms) override {
+         for (int i = 0; i * 10 < ms; i++) {
+@@ -2136,8 +2134,6 @@ struct KmsParty : PartyHost {
+     bool grab(int panel, uint32_t* dst, int w, int h) override { return mh->dp->grab(panel, dst, w * 4, w, h); }
+     void repaint() override {
+         mh->dp->show_game_modeset();
+-        held_since = 0;
+-        held_codes = 0;
+     }
+     void hold_set(bool on) override { mh->emu->room_hold_set(on); }
+     int hold_others(std::string& names) override {
+@@ -2157,26 +2153,12 @@ struct KmsParty : PartyHost {
+     int menu_held_ms() override {
+         // (the governor counts the game's frames as mh_poll does)
+         if (mh->feed) mh->feed->frames = mh->dp->made.load();
++        // read and thrown away; a held menu button never quits the game (product decision)
+         for (auto& d : *mh->devs) {
+             input_event e[64];
+-            ssize_t n;
+-            while ((n = read(d.fd, e, sizeof e)) > 0)
+-                for (int j = 0; j < n / (int)sizeof(input_event); j++) {
+-                    const input_event& x = e[j];
+-                    if (x.type != EV_KEY || x.value == 2 || d.touch) continue;
+-                    int bit = x.code == BTN_MODE || x.code == KEY_F1 ? 1 : x.code == BTN_Z ? 2 : x.code == KEY_F2 ? 4
+-                            : x.code == BTN_THUMBL ? 8 : 0;
+-                    if (!bit) continue;
+-                    if (x.value) {
+-                        if (!held_codes) held_since = now_us();
+-                        held_codes |= bit;
+-                    } else {
+-                        held_codes &= ~bit;
+-                        if (!held_codes) held_since = 0;
+-                    }
+-                }
++            while (read(d.fd, e, sizeof e) > 0) {}
+         }
+-        return held_codes && held_since ? (int)((now_us() - held_since) / 1000) : 0;
++        return 0;
+     }
+     bool stopping() override { return g_quit.load(); }
+     void log(const char* line) override { Log(LogLevel::Info, "%s", line); }
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index 6913bec..52ec389 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -28,8 +28,6 @@ namespace {
+ constexpr int TAKE_MS = 1000;
+ // with the screen Party says PING every 2 s: this long with nothing from it and it is taken for gone
+ constexpr int SILENT_MS = 6000;
+-// a menu button held this long while Party has the screen quits the game (ROOM-PROTOCOL.md §12.5)
+-constexpr int HOLD_QUIT_MS = 3000;
+ // the screen taken back: DRM master tried for this long
+ constexpr int RETAKE_MS = 2000;
+ 
+@@ -437,14 +435,8 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+             out = PartyMenu::Fallback;
+             break;
+         }
+-        if (h.menu_held_ms() >= HOLD_QUIT_MS) {
+-            hlog(h, "[party] the menu button held 3 s while Party had the screen: quit\n");
+-            h.take_master(RETAKE_MS);
+-            if (held) h.hold_set(false);
+-            h.opts_close();
+-            h.quit();
+-            return PartyMenu::Quit;
+-        }
++        // MENU alone never quits the game (product decision): the hook only reads the engine's input and drops it
++        h.menu_held_ms();
+         // the room's pause by the others, for the wait screen; over (and not ours): the screen wanted back
+         if (t - hold_at >= 30) {
+             hold_at = t;
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 11b08ec..8c5fd10 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -48,8 +48,8 @@ struct PartyHost {
+     virtual int layout() { return -1; }
+     virtual void sound(int id) = 0;   // 0 move, 1 select, 2 back (the menu's WAVs, on the engine's sound device)
+     virtual void quit() = 0;          // the player quit from Party's menu (after it the frontend quits, as menu's quit)
+-    // while Party has the screen: the engine's own input read and thrown away; how long a menu button (F, HOME, F2,
+-    // L3) has been held, ms (0: none). Held 3 s: the game quits (Party may have crashed with the screen)
++    // while Party has the screen: the engine's own input read and thrown away. Returns 0: a held menu button (F, HOME,
++    // F2, L3) never quits the game
+     virtual int menu_held_ms() = 0;
+     virtual bool stopping() = 0;      // the process is shutting down (SIGTERM, END)
+     virtual void log(const char* line) = 0;
