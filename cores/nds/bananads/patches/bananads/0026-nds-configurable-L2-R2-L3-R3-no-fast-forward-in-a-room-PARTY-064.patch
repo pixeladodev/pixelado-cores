@@ -1,0 +1,228 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: configurable L2/R2/L3/R3, no fast-forward in a room (PARTY-064)
+
+PIXELADO_DS_BUTTONS=l2=..,r2=..,l3=..,r3=.. parser: cycle, menu,
+l (L2 only), r (R2 only), swap, ff, blow, touch and none. Missing,
+empty, unknown or invalid entries keep the frontend's own default,
+and a repeated key keeps the last valid value. The frontends apply
+it in a later commit, with fast-forward blocked while a room or a
+link is active. Unit test: tests/ds_buttons_test.cpp.
+
+Origin: product decision (PA-EMU-012).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index c818e61..9ad3497 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -244,6 +244,7 @@ add_executable(bananads
+     src/lobbyctl.cpp
+     src/roomctl.cpp
+     src/partyctl.cpp
++    src/ds_buttons.cpp
+     src/stylus.cpp
+     src/pixelado/hud.c
+     src/video_headless.cpp)
+@@ -319,6 +320,11 @@ add_executable(bananads-stylus-test tests/stylus_test.cpp src/stylus.cpp)
+ target_include_directories(bananads-stylus-test PRIVATE src)
+ add_test(NAME stylus COMMAND bananads-stylus-test)
+ 
++# PIXELADO_DS_BUTTONS (tests/ds_buttons_test.cpp, PA-EMU-012)
++add_executable(bananads-ds-buttons-test tests/ds_buttons_test.cpp src/ds_buttons.cpp)
++target_include_directories(bananads-ds-buttons-test PRIVATE src)
++add_test(NAME ds-buttons COMMAND bananads-ds-buttons-test)
++
+ # The CPU governor against a simulated game on a made-up cpufreq folder (tests/cpugov_test.cpp, ~90 s).
+ add_executable(bananads-cpugov-test tests/cpugov_test.cpp src/cpugov.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+ target_include_directories(bananads-cpugov-test PRIVATE src)
+diff --git a/bananads/src/ds_buttons.cpp b/bananads/src/ds_buttons.cpp
+new file mode 100644
+index 0000000..0a08aeb
+--- /dev/null
++++ b/bananads/src/ds_buttons.cpp
+@@ -0,0 +1,86 @@
++// See ds_buttons.h.
++#include "ds_buttons.h"
++
++#include <cstring>
++#include <string>
++
++namespace bananads {
++
++const char* ds_buttons_name(DsButtonId id) {
++    switch (id) {
++        case DSB_L2: return "l2";
++        case DSB_R2: return "r2";
++        case DSB_L3: return "l3";
++        case DSB_R3: return "r3";
++        default: return "?";
++    }
++}
++
++const char* ds_buttons_action_name(DsButtonAction a) {
++    switch (a) {
++        case DSB_CYCLE: return "cycle";
++        case DSB_MENU: return "menu";
++        case DSB_L: return "l";
++        case DSB_R: return "r";
++        case DSB_SWAP: return "swap";
++        case DSB_FF: return "ff";
++        case DSB_BLOW: return "blow";
++        case DSB_TOUCH: return "touch";
++        case DSB_NONE: return "none";
++        default: return "default";
++    }
++}
++
++namespace {
++
++bool parse_one(DsButtonId id, const std::string& v, DsButtonAction* out) {
++    if (v.empty()) return false;
++    if (v == "none") { *out = DSB_NONE; return true; }
++    if (v == "cycle") { *out = DSB_CYCLE; return true; }
++    if (v == "menu") { *out = DSB_MENU; return true; }
++    if (v == "swap") { *out = DSB_SWAP; return true; }
++    if (v == "ff") { *out = DSB_FF; return true; }
++    if (v == "blow") { *out = DSB_BLOW; return true; }
++    if (v == "touch") { *out = DSB_TOUCH; return true; }
++    if (v == "l" && id == DSB_L2) { *out = DSB_L; return true; }
++    if (v == "r" && id == DSB_R2) { *out = DSB_R; return true; }
++    return false;
++}
++
++std::string trim(const std::string& s) {
++    size_t a = 0, b = s.size();
++    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
++    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
++    return s.substr(a, b - a);
++}
++
++}  // namespace
++
++DsButtons ds_buttons_parse(const char* env) {
++    DsButtons out;
++    if (!env || !*env) return out;
++    const std::string s = env;
++    size_t at = 0;
++    while (at <= s.size()) {
++        const size_t comma = s.find(',', at);
++        const std::string tok = trim(s.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
++        if (!tok.empty()) {
++            const size_t eq = tok.find('=');
++            if (eq != std::string::npos) {
++                const std::string k = trim(tok.substr(0, eq));
++                const std::string v = trim(tok.substr(eq + 1));
++                for (int i = 0; i < DSB_COUNT; i++) {
++                    if (k != ds_buttons_name((DsButtonId)i)) continue;
++                    DsButtonAction a;
++                    if (parse_one((DsButtonId)i, v, &a)) out.act[i] = a;
++                    break;
++                }
++            }
++        }
++        if (comma == std::string::npos) break;
++        at = comma + 1;
++    }
++    return out;
++}
++
++}  // namespace bananads
+diff --git a/bananads/src/ds_buttons.h b/bananads/src/ds_buttons.h
+new file mode 100644
+index 0000000..576d205
+--- /dev/null
++++ b/bananads/src/ds_buttons.h
+@@ -0,0 +1,25 @@
++// PIXELADO_DS_BUTTONS (PA-EMU-012): the DS core's L2, R2, L3 and R3 jobs chosen in Pixelado Party, passed in the
++// environment when Party launches the engine: "l2=<...>,r2=<...>,l3=<...>,r3=<...>". The options are swap (swap
++// the screens), ff (fast-forward toggle), blow (blow on the mic while held), touch (press the touch at the virtual
++// stylus while held), menu (the in-game menu), cycle (cycle the screen layouts: fbdev/muOS only; KMS treats it as
++// none), l (as the DS's L: L2 only), r (as the DS's R: R2 only) and none. A missing or invalid entry leaves that button's behaviour as it is without the variable (the
++// frontends' own defaults or settings), and so does a missing or empty variable.
++#pragma once
++
++namespace bananads {
++
++enum DsButtonId { DSB_L2 = 0, DSB_R2, DSB_L3, DSB_R3, DSB_COUNT };
++enum DsButtonAction { DSB_DEFAULT = 0, DSB_CYCLE, DSB_MENU, DSB_L, DSB_R, DSB_SWAP, DSB_FF, DSB_BLOW, DSB_TOUCH, DSB_NONE };
++
++struct DsButtons {
++    DsButtonAction act[DSB_COUNT] = {DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT};
++};
++
++// parses the variable's value; entries are separated by commas and may have spaces around them. Anything unknown,
++// invalid for that button (l only on L2, r only on R2) or repeated keeps the last valid value, or leaves it default
++DsButtons ds_buttons_parse(const char* env);
++
++const char* ds_buttons_name(DsButtonId id);
++const char* ds_buttons_action_name(DsButtonAction a);
++
++}  // namespace bananads
+diff --git a/bananads/tests/ds_buttons_test.cpp b/bananads/tests/ds_buttons_test.cpp
+new file mode 100644
+index 0000000..7c0e836
+--- /dev/null
++++ b/bananads/tests/ds_buttons_test.cpp
+@@ -0,0 +1,61 @@
++// The DS core's PIXELADO_DS_BUTTONS parser (ds_buttons.h, PA-EMU-012) without a display or an emulator.
++#include "ds_buttons.h"
++
++#include <cstdio>
++#include <cstring>
++#include <cstdlib>
++#include <vector>
++
++using namespace bananads;
++static int fails;
++#define CHECK(c) do { if (!(c)) { fails++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++int main() {
++    // PIXELADO_DS_BUTTONS: missing or empty leaves every button to the frontend
++    {
++        const DsButtons b = ds_buttons_parse(nullptr);
++        for (int i = 0; i < DSB_COUNT; i++) CHECK(b.act[i] == DSB_DEFAULT);
++        CHECK(ds_buttons_parse("").act[DSB_L2] == DSB_DEFAULT);
++    }
++    // every job (swap, ff, blow, cycle, menu, none), spaces allowed
++    {
++        const DsButtons b = ds_buttons_parse(" l2=cycle , r2=menu , l3=none , r3=swap ");
++        CHECK(b.act[DSB_L2] == DSB_CYCLE);
++        CHECK(b.act[DSB_R2] == DSB_MENU);
++        CHECK(b.act[DSB_L3] == DSB_NONE);
++        CHECK(b.act[DSB_R3] == DSB_SWAP);
++        const DsButtons c = ds_buttons_parse("l2=blow,r2=swap,l3=ff,r3=blow");
++        CHECK(c.act[DSB_L2] == DSB_BLOW);
++        CHECK(c.act[DSB_R2] == DSB_SWAP);
++        CHECK(c.act[DSB_L3] == DSB_FF);
++        CHECK(c.act[DSB_R3] == DSB_BLOW);
++        const DsButtons d = ds_buttons_parse("l2=swap,r2=ff,l3=blow,r3=none");
++        CHECK(d.act[DSB_L2] == DSB_SWAP);
++        CHECK(d.act[DSB_R2] == DSB_FF);
++        CHECK(d.act[DSB_L3] == DSB_BLOW);
++        CHECK(d.act[DSB_R3] == DSB_NONE);
++    }
++    // l only on L2, r only on R2; otherwise invalid and left default
++    {
++        const DsButtons b = ds_buttons_parse("l2=l,r2=r");
++        CHECK(b.act[DSB_L2] == DSB_L);
++        CHECK(b.act[DSB_R2] == DSB_R);
++        const DsButtons c = ds_buttons_parse("l2=r,r2=l,l3=l,r3=r");
++        for (int i = 0; i < DSB_COUNT; i++) CHECK(c.act[i] == DSB_DEFAULT);
++        const DsButtons d = ds_buttons_parse("l3=l,r3=r");
++        CHECK(d.act[DSB_L3] == DSB_DEFAULT && d.act[DSB_R3] == DSB_DEFAULT);
++    }
++    // invalid values, unknown keys and empty fields are ignored; a valid one next to them still applies
++    {
++        const DsButtons b = ds_buttons_parse("l2=bogus,r2=,l3=menu,foo=menu,r3=cycle=1, l2 ");
++        CHECK(b.act[DSB_L2] == DSB_DEFAULT);
++        CHECK(b.act[DSB_R2] == DSB_DEFAULT);
++        CHECK(b.act[DSB_L3] == DSB_MENU);
++        CHECK(b.act[DSB_R3] == DSB_DEFAULT);
++        CHECK(ds_buttons_parse("l2=none,l2=cycle").act[DSB_L2] == DSB_CYCLE);
++        CHECK(ds_buttons_parse("l2=none,l2=bad").act[DSB_L2] == DSB_NONE);
++    }
++    if (fails) { std::fprintf(stderr, "ds_buttons: %d failure(s)\n", fails); return 1; }
++    std::printf("ds_buttons: all passed\n");
++    return 0;
++}

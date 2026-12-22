@@ -1,0 +1,325 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: stylus with an analog stick and a touch button (PARTY-068)
+
+The virtual stylus's stick (PIXELADO_DS_STYLUS left, right or off):
+a radial deadzone of 15 %, speed that follows the deflection and
+accelerates while held, the clamp to the DS's 256x192 touch space,
+the crosshair's visibility after 2 s idle, and the map from touch
+space to the rect where the bottom screen is drawn. The frontends
+wire it in a later commit. Unit test: tests/stylus_test.cpp.
+
+Origin: product decision (PA-EMU-013).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index b919757..c818e61 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -244,6 +244,7 @@ add_executable(bananads
+     src/lobbyctl.cpp
+     src/roomctl.cpp
+     src/partyctl.cpp
++    src/stylus.cpp
+     src/pixelado/hud.c
+     src/video_headless.cpp)
+ target_include_directories(bananads PRIVATE src)
+@@ -313,6 +314,11 @@ target_include_directories(bananads-tests PRIVATE src)
+ target_link_libraries(bananads-tests PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
+ add_test(NAME host COMMAND bananads-tests)
+ 
++# The virtual stylus's stick, deadzone and layout transform (tests/stylus_test.cpp, PA-EMU-013)
++add_executable(bananads-stylus-test tests/stylus_test.cpp src/stylus.cpp)
++target_include_directories(bananads-stylus-test PRIVATE src)
++add_test(NAME stylus COMMAND bananads-stylus-test)
++
+ # The CPU governor against a simulated game on a made-up cpufreq folder (tests/cpugov_test.cpp, ~90 s).
+ add_executable(bananads-cpugov-test tests/cpugov_test.cpp src/cpugov.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+ target_include_directories(bananads-cpugov-test PRIVATE src)
+diff --git a/bananads/src/stylus.cpp b/bananads/src/stylus.cpp
+new file mode 100644
+index 0000000..38d5f59
+--- /dev/null
++++ b/bananads/src/stylus.cpp
+@@ -0,0 +1,94 @@
++// See stylus.h.
++#include "stylus.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++namespace bananads {
++
++namespace {
++int map_axis(float v, int lo, int size, float maxv) {
++    if (size <= 0) return lo;
++    const float c = std::clamp(v, 0.0f, maxv);
++    if (size <= 1) return lo;
++    const int p = lo + (int)std::lround(c * (float)(size - 1) / maxv);
++    return std::clamp(p, lo, lo + size - 1);
++}
++void put(uint32_t* px, int pitch, int w, int h, int x, int y, uint32_t c) {
++    if (x >= 0 && x < w && y >= 0 && y < h) px[(size_t)y * pitch + x] = c;
++}
++}  // namespace
++
++StylusStick stylus_stick_parse(const char* env, StylusStick fallback) {
++    if (!env || !*env) return fallback;
++    if (!std::strcmp(env, "left")) return StylusStick::Left;
++    if (!std::strcmp(env, "right")) return StylusStick::Right;
++    if (!std::strcmp(env, "off")) return StylusStick::Off;
++    return fallback;
++}
++
++const char* stylus_stick_name(StylusStick s) {
++    switch (s) {
++        case StylusStick::Left: return "left";
++        case StylusStick::Right: return "right";
++        default: return "off";
++    }
++}
++
++bool stylus_step(StylusState& st, float ax, float ay, double dt_s, long long now_ms) {
++    ax = std::clamp(ax, -1.0f, 1.0f);
++    ay = std::clamp(ay, -1.0f, 1.0f);
++    if (!(dt_s > 0.0)) dt_s = 0.0;
++    if (dt_s > 0.25) dt_s = 0.25;  // (a frame hitch must not teleport the crosshair across the screen)
++    const float mag = std::sqrt(ax * ax + ay * ay);
++    if (mag <= kStylusDeadzone) {
++        st.hold_s = 0.0f;
++        return false;
++    }
++    const float dirx = ax / mag, diry = ay / mag;
++    const float eff = std::clamp((mag - kStylusDeadzone) / (1.0f - kStylusDeadzone), 0.0f, 1.0f);
++    st.hold_s = std::min(kStylusAccelTime, st.hold_s + (float)dt_s);
++    const float accel = 1.0f + kStylusAccelBoost * (st.hold_s / kStylusAccelTime);
++    const float dist = kStylusSpeed * eff * accel * (float)dt_s;
++    st.x = std::clamp(st.x + dirx * dist, 0.0f, 255.0f);
++    st.y = std::clamp(st.y + diry * dist, 0.0f, 191.0f);
++    st.last_active_ms = now_ms;
++    return true;
++}
++
++bool stylus_visible(const StylusState& st, long long now_ms) {
++    return now_ms >= st.last_active_ms && now_ms - st.last_active_ms <= kStylusIdleMs;
++}
++
++int stylus_touch_x(const StylusState& st) { return std::clamp((int)std::lround(st.x), 0, 255); }
++int stylus_touch_y(const StylusState& st) { return std::clamp((int)std::lround(st.y), 0, 191); }
++
++void stylus_map_point(const StylusRect& r, float x, float y, int* px, int* py) {
++    if (px) *px = map_axis(x, r.x, r.w, 255.0f);
++    if (py) *py = map_axis(y, r.y, r.h, 191.0f);
++}
++
++int stylus_radius(int w, int h) {
++    return std::clamp(std::min(w, h) / 48, 3, 10);
++}
++
++void stylus_draw_at(uint32_t* px, int pitch, int w, int h, int cx, int cy, int radius, uint32_t color) {
++    if (!px || w <= 0 || h <= 0 || radius <= 0) return;
++    for (int i = -radius; i <= radius; i++) {
++        if (!i) continue;
++        put(px, pitch, w, h, cx + i, cy, 0xFF000000u);
++        put(px, pitch, w, h, cx + i, cy - 1, 0xFFFFFFFFu);
++        put(px, pitch, w, h, cx, cy + i, 0xFF000000u);
++        put(px, pitch, w, h, cx, cy + i - 1, 0xFFFFFFFFu);
++    }
++    put(px, pitch, w, h, cx, cy, color);
++}
++
++void stylus_draw(uint32_t* px, int pitch, int w, int h, const StylusRect& r, float x, float y, uint32_t color) {
++    int cx = 0, cy = 0;
++    stylus_map_point(r, x, y, &cx, &cy);
++    stylus_draw_at(px, pitch, w, h, cx, cy, stylus_radius(r.w, r.h), color);
++}
++
++}  // namespace bananads
+diff --git a/bananads/src/stylus.h b/bananads/src/stylus.h
+new file mode 100644
+index 0000000..ec11a62
+--- /dev/null
++++ b/bananads/src/stylus.h
+@@ -0,0 +1,59 @@
++// Virtual stylus on the DS touch (bottom) screen (PA-EMU-012, product decision 2026-12-22): an analog stick moves a
++// crosshair over the bottom screen (left or right stick, or off: PIXELADO_DS_STYLUS=left|right|off; the frontend
++// chooses the default: left on muOS/fbdev, off on BananaOS/kms, which has a real touchscreen), and a button whose
++// job is touch (PIXELADO_DS_BUTTONS, "touch") presses the touch at the crosshair while held (drag works while held).
++// The crosshair is shown for kStylusIdleMs after the stick last moved. Coordinates are the DS's touch coordinates
++// (0..255 x 0..191), clamped; the frontend maps them into the rect where the bottom screen is drawn.
++#pragma once
++
++#include <cstdint>
++
++namespace bananads {
++
++enum class StylusStick { Off, Left, Right };
++
++// PIXELADO_DS_STYLUS=left|right|off; missing, empty or unknown leaves the frontend's default.
++StylusStick stylus_stick_parse(const char* env, StylusStick fallback);
++const char* stylus_stick_name(StylusStick s);
++
++struct StylusRect {
++    int x = 0, y = 0, w = 0, h = 0;
++};
++
++inline constexpr float kStylusDeadzone = 0.15f;   // radial deadzone (15% of the stick's throw)
++inline constexpr float kStylusSpeed = 240.0f;     // DS pixels a second at full deflection (before acceleration)
++inline constexpr float kStylusAccelBoost = 0.8f;  // up to +80% while the stick is held deflected
++inline constexpr float kStylusAccelTime = 0.6f;   // seconds held to reach the full acceleration
++inline constexpr long long kStylusIdleMs = 2000;  // the crosshair hides after this long without the stick
++
++struct StylusState {
++    float x = 128.0f, y = 96.0f;   // DS touch coordinates (0..255 x 0..191)
++    float hold_s = 0.0f;           // how long the stick has been deflected continuously (for acceleration)
++    long long last_active_ms = -(1LL << 60);
++};
++
++// Moves the crosshair by the normalized stick axes (-1..1) over dt_s; returns true while past the deadzone
++// (the axes are radially deadzoned at kStylusDeadzone, speed is proportional to the deflection and accelerates
++// while held, and the result is clamped to 0..255 x 0..191).
++bool stylus_step(StylusState& st, float ax, float ay, double dt_s, long long now_ms);
++
++// True while the crosshair is to be drawn (the stick moved within kStylusIdleMs).
++bool stylus_visible(const StylusState& st, long long now_ms);
++
++// The DS touch coordinates sent to the emulator (rounded and clamped to 0..255 x 0..191).
++int stylus_touch_x(const StylusState& st);
++int stylus_touch_y(const StylusState& st);
++
++// Maps a DS touch point to a pixel in rect (where the bottom screen is drawn on the panel or in a frame).
++void stylus_map_point(const StylusRect& r, float x, float y, int* px, int* py);
++
++// The crosshair's radius in pixels for a DS bottom screen drawn at w x h.
++int stylus_radius(int w, int h);
++
++// Draws the crosshair centered at (cx, cy) in a 32-bit XRGB8888 buffer (clipped; pitch in pixels).
++void stylus_draw_at(uint32_t* px, int pitch, int w, int h, int cx, int cy, int radius, uint32_t color = 0xFFFF0000u);
++// Maps (x, y) into rect and draws the crosshair there.
++void stylus_draw(uint32_t* px, int pitch, int w, int h, const StylusRect& r, float x, float y,
++                 uint32_t color = 0xFFFF0000u);
++
++}  // namespace bananads
+diff --git a/bananads/tests/stylus_test.cpp b/bananads/tests/stylus_test.cpp
+new file mode 100644
+index 0000000..bc59b39
+--- /dev/null
++++ b/bananads/tests/stylus_test.cpp
+@@ -0,0 +1,116 @@
++// The virtual stylus's stick parser, deadzone, speed, clamp, visibility and layout transform (stylus.h, PA-EMU-013).
++#include "stylus.h"
++
++#include <cstdio>
++#include <cstring>
++#include <cstdlib>
++#include <vector>
++
++using namespace bananads;
++static int fails;
++#define CHECK(c) do { if (!(c)) { fails++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++int main() {
++    // PIXELADO_DS_STYLUS: left, right, off; missing, empty or unknown keep the frontend's default
++    {
++        CHECK(stylus_stick_parse(nullptr, StylusStick::Off) == StylusStick::Off);
++        CHECK(stylus_stick_parse("", StylusStick::Left) == StylusStick::Left);
++        CHECK(stylus_stick_parse("left", StylusStick::Off) == StylusStick::Left);
++        CHECK(stylus_stick_parse("right", StylusStick::Off) == StylusStick::Right);
++        CHECK(stylus_stick_parse("off", StylusStick::Left) == StylusStick::Off);
++        CHECK(stylus_stick_parse("LEFT", StylusStick::Off) == StylusStick::Off);
++        CHECK(stylus_stick_parse("bogus", StylusStick::Right) == StylusStick::Right);
++        CHECK(!std::strcmp(stylus_stick_name(StylusStick::Right), "right"));
++    }
++    // deadzone: radial, 15% of the throw; inside it nothing moves and the hold restarts
++    {
++        StylusState st{};
++        const float x0 = st.x, y0 = st.y;
++        CHECK(!stylus_step(st, 0.10f, 0.10f, 0.1, 1000));       // radius 0.141 < 0.15
++        CHECK(!stylus_step(st, 0.0f, 0.0f, 0.1, 1000));
++        CHECK(st.x == x0 && st.y == y0);
++        CHECK(stylus_step(st, 0.12f, 0.12f, 0.1, 1000));        // radius 0.17 > 0.15
++        CHECK(st.x > x0 && st.y > y0);
++    }
++    // speed follows the deflection; full deflection moves right at ~240 px/s (+ acceleration while held)
++    {
++        StylusState st{};
++        st.x = 100.0f; st.y = 96.0f;
++        CHECK(stylus_step(st, 1.0f, 0.0f, 0.1, 1000));
++        const float dx = st.x - 100.0f;
++        CHECK(dx > 24.0f && dx < 30.0f);                        // 240 * 0.1 * (1 + 0.8 * 0.1/0.6) = 27.2
++        CHECK(st.y == 96.0f);
++        StylusState half{};
++        half.x = 100.0f; half.y = 96.0f;
++        CHECK(stylus_step(half, 0.5f, 0.0f, 0.1, 1000));
++        CHECK(half.x - 100.0f < dx);                            // a half deflection moves less
++        // acceleration caps after kStylusAccelTime seconds held (the hold resets when the stick returns)
++        StylusState acc{};
++        acc.x = 0.0f; acc.y = 96.0f;
++        for (int i = 0; i < 20; i++) stylus_step(acc, 1.0f, 0.0f, 0.1, 1000 + i * 100);
++        CHECK(acc.hold_s > kStylusAccelTime - 1e-4f && acc.hold_s <= kStylusAccelTime + 1e-4f);
++        stylus_step(acc, 0.0f, 0.0f, 0.1, 3000);
++        CHECK(acc.hold_s == 0.0f);
++    }
++    // clamp to 0..255 x 0..191; the touch coordinates are rounded and clamped too
++    {
++        StylusState st{};
++        st.x = 254.0f; st.y = 190.0f;
++        stylus_step(st, 1.0f, 1.0f, 1.0, 1000);                 // a long frame is capped at 0.25 s
++        CHECK(st.x == 255.0f && st.y == 191.0f);
++        StylusState lo{};
++        lo.x = 1.0f; lo.y = 1.0f;
++        stylus_step(lo, -1.0f, -1.0f, 1.0, 1000);
++        CHECK(lo.x == 0.0f && lo.y == 0.0f);
++        StylusState t{};
++        t.x = 300.0f; t.y = -4.0f;
++        CHECK(stylus_touch_x(t) == 255 && stylus_touch_y(t) == 0);
++        t.x = 10.4f; t.y = 10.6f;
++        CHECK(stylus_touch_x(t) == 10 && stylus_touch_y(t) == 11);
++    }
++    // visible for kStylusIdleMs after the stick last moved, then hidden
++    {
++        StylusState st{};
++        stylus_step(st, 1.0f, 0.0f, 0.05, 5000);
++        CHECK(stylus_visible(st, 5000));
++        CHECK(stylus_visible(st, 5000 + kStylusIdleMs));
++        CHECK(!stylus_visible(st, 5000 + kStylusIdleMs + 1));
++        CHECK(!stylus_visible(StylusState{}, 0));
++    }
++    // layout transform: the 256x192 touch space maps onto the rect where the bottom screen is drawn (any layout)
++    {
++        const StylusRect r{100, 240, 512, 384};                  // a 2x bottom screen at (100, 240) on a 640x480 panel
++        int px = -1, py = -1;
++        stylus_map_point(r, 0.0f, 0.0f, &px, &py);
++        CHECK(px == 100 && py == 240);
++        stylus_map_point(r, 255.0f, 191.0f, &px, &py);
++        CHECK(px == 611 && py == 623);                           // the rect's last pixel
++        stylus_map_point(r, 128.0f, 96.0f, &px, &py);
++        CHECK(std::abs(px - (100 + 256)) <= 1 && std::abs(py - (240 + 192)) <= 1);  // the middle, within a pixel
++        stylus_map_point(r, -50.0f, 300.0f, &px, &py);           // clamped into the rect
++        CHECK(px == 100 && py == 623);
++        const StylusRect side{0, 0, 256, 192};                   // a 1x top-left screen (single-screen layout)
++        stylus_map_point(side, 255.0f, 191.0f, &px, &py);
++        CHECK(px == 255 && py == 191);
++        const StylusRect swapped{320, 0, 320, 240};              // the bottom screen drawn in the right half (swapped)
++        stylus_map_point(swapped, 0.0f, 0.0f, &px, &py);
++        CHECK(px == 320 && py == 0);
++    }
++    // the crosshair's size and its drawing: centred, clipped at the edges, no write outside the buffer
++    {
++        CHECK(stylus_radius(256, 192) == 4);
++        CHECK(stylus_radius(10, 10) == 3);
++        CHECK(stylus_radius(4000, 4000) == 10);
++        const int w = 16, h = 16;
++        std::vector<uint32_t> px((size_t)w * h, 0);
++        stylus_draw_at(px.data(), w, w, h, 8, 8, 3, 0xFF00FF00u);
++        CHECK(px[(size_t)8 * w + 8] == 0xFF00FF00u);
++        CHECK(px[(size_t)8 * w + 5] == 0xFF000000u);            // the crosshair's black arm, outside its centre
++        stylus_draw_at(px.data(), w, w, h, -5, -5, 4, 0xFFFFFFFFu);  // fully off the buffer: nothing written
++        stylus_draw_at(px.data(), w, w, h, 0, 0, 6, 0xFFFFFFFFu);    // clipped at the corner
++        CHECK(px[0] == 0xFFFFFFFFu);
++    }
++    if (fails) { std::fprintf(stderr, "stylus: %d failure(s)\n", fails); return 1; }
++    std::printf("stylus: all passed\n");
++    return 0;
++}
