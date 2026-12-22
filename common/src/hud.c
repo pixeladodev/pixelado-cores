@@ -5,13 +5,14 @@
 
 #include <string.h>
 
-/* the design (480p units = pixels) and the brand colours, XRGB8888 */
-#define CHIP_H 30      /* 5/6 of the bar's chip: the HUD is read over a moving picture */
-#define CHIP_PAD 6     /* the run's inset on each side */
-#define CHIP_GAP 12    /* between the two chips */
-#define CHIP_MARGIN 8  /* from the picture's (or the video area's) edges: one grid unit */
-#define CHIP_RADIUS 8  /* the plate's corner */
-#define CHIP_BORDER 2  /* the plate's frame */
+/* the design (480p units = pixels) and the brand colours, XRGB8888. The glyphs are 19 modules tall (PXHUD_FONT_ROWS),
+ * one module per pixel on a 480p panel: the chip is the glyphs and a 1 px frame each side, 21 px in all. */
+#define CHIP_BORDER 1  /* the plate's frame */
+#define CHIP_PAD 4     /* the run's inset on each side */
+#define CHIP_GAP 6     /* between the two chips */
+#define CHIP_MARGIN 6  /* from the picture's (or the video area's) top-right corner */
+#define CHIP_RADIUS 4  /* the plate's corner */
+#define CHIP_BOX_H (PXHUD_FONT_ROWS + 2 * CHIP_BORDER)  /* the chip's height at 1x: 21 px */
 #define MAX_RUN 16     /* codepoints in one run ("100 FPS" and the dashes fit) */
 
 #define C_BACKDROP 0x070B17u  /* night.950 */
@@ -30,6 +31,11 @@ typedef struct {
 } run_t;
 
 int pxhud_scale(int panel_w) { return panel_w >= 960 ? 2 : 1; }
+
+int pxhud_band_rows(int panel_w, int h) {
+    const int r = (CHIP_MARGIN + CHIP_BOX_H) * pxhud_scale(panel_w);
+    return r > h ? h : r;
+}
 
 pxhud_tone pxhud_fps_tone(int fps_x10) {
     if (fps_x10 < 0) return PXHUD_NEUTRAL;
@@ -91,7 +97,7 @@ static const pxhud_glyph *glyph_of(uint32_t cp) {
     return NULL;
 }
 
-/* the run's width in pixels: its advances, module k px each */
+/* the run's width in pixels: its advances, k px each */
 static int run_width(const run_t *r, int k) {
     int w = 0;
     for (int i = 0; i < r->n; i++) {
@@ -127,9 +133,10 @@ static void fill(uint32_t *px, int pitch, int w, int h, int x0, int y0, int x1, 
     }
 }
 
-/* one chip: the plate (opaque, a frame of CHIP_BORDER*k), then the run in its tone, centred on the chip's height */
+/* one chip: the plate (opaque, a frame of CHIP_BORDER*k), then the run in its tone, the glyphs' rows at the chip's top
+ * inset by the frame (the chip is exactly the glyphs' height plus the two frames) */
 static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int cw, int k, const run_t *r, uint32_t ink) {
-    const int ch = CHIP_H * k, rad = CHIP_RADIUS * k, bd = CHIP_BORDER * k;
+    const int ch = CHIP_BOX_H * k, rad = CHIP_RADIUS * k, bd = CHIP_BORDER * k;
     for (int j = 0; j < ch; j++) {
         const int py = y + j;
         if (py < 0 || py >= h) continue;
@@ -140,8 +147,8 @@ static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int c
             else if (in_rounded(i, j, cw, ch, rad)) px[(size_t)py * pitch + px_x] = C_BORDER;
         }
     }
-    /* the run: its glyphs' modules, k x k pixels each, the cap height centred */
-    const int tx0 = x + CHIP_PAD * k, ty0 = y + (ch - 19 * k) / 2;
+    /* the run: its glyphs' modules, k x k pixels each, from the top of the glyphs' rows */
+    const int tx0 = x + CHIP_PAD * k, ty0 = y + bd;
     int tx = tx0;
     for (int i = 0; i < r->n; i++) {
         const pxhud_glyph *g = glyph_of(r->cp[i]);
@@ -165,26 +172,20 @@ static void build_runs(const pxhud_values *v, run_t *sys, run_t *fps) {
     run_fps(fps, v->fps_x10);
 }
 
-void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v) {
-    if (!px || !v || w <= 0 || h <= 0) return;
-    const int k = pxhud_scale(w);
+/* both chips right-aligned in the box's top-right corner: the rate on the right, the system on its left */
+void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box box, const pxhud_values *v) {
+    if (!px || !v || w <= 0 || h <= 0 || box.w <= 0 || box.h <= 0) return;
+    const int k = pxhud_scale(box.w);
     run_t sys, fps;
     build_runs(v, &sys, &fps);
     const int mg = CHIP_MARGIN * k, ch_w_fps = chip_width(&fps, k), ch_w_sys = chip_width(&sys, k);
-    const int fx = w - mg - ch_w_fps, sx = fx - CHIP_GAP * k - ch_w_sys;
-    if (sx < 0) return;   /* no room for both: the picture is too narrow for the HUD, nothing is drawn */
-    draw_chip(px, pitch, w, h, sx, mg, ch_w_sys, k, &sys, tone_ink(PXHUD_NEUTRAL));
-    draw_chip(px, pitch, w, h, fx, mg, ch_w_fps, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
-}
-
-void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box video, const pxhud_values *v) {
-    if (!px || !v || w <= 0 || h <= 0 || video.w <= 0 || video.h <= 0) return;
-    const int k = pxhud_scale(video.w);
-    run_t sys, fps;
-    build_runs(v, &sys, &fps);
-    const int mg = CHIP_MARGIN * k, ch_w_fps = chip_width(&fps, k), ch_w_sys = chip_width(&sys, k);
-    const int y = video.y + mg, sx = video.x + mg, fx = video.x + video.w - mg - ch_w_fps;
-    if (fx < sx + ch_w_sys + CHIP_GAP * k) return;   /* too narrow for both on one band: nothing is drawn */
+    const int y = box.y + mg, fx = box.x + box.w - mg - ch_w_fps, sx = fx - CHIP_GAP * k - ch_w_sys;
+    if (sx < box.x + mg) return;   /* too narrow for both: nothing is drawn */
     draw_chip(px, pitch, w, h, sx, y, ch_w_sys, k, &sys, tone_ink(PXHUD_NEUTRAL));
     draw_chip(px, pitch, w, h, fx, y, ch_w_fps, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
+}
+
+void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v) {
+    const pxhud_box whole = { 0, 0, w, h };
+    pxhud_draw_band(px, pitch, w, h, whole, v);
 }
