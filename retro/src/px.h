@@ -50,6 +50,7 @@ typedef struct px_video_cfg {
     const char *top;      /* the top panel's connector name (BANANADS_TOP: DSI-2 on the RG DS) */
     int game_panel;       /* 0 top, 1 bottom */
     int null_w, null_h;   /* "null": the panels' size */
+    int test_present_ms;  /* "null" (tests): each present sleeps this long, on the presenter thread (0: none) */
 } px_video_cfg;
 int px_video_open(const px_video_cfg *cfg);
 void px_video_close(void);
