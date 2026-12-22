@@ -34,6 +34,47 @@ enum { RC_QUIT = 0, RC_ERROR = 2, RC_END = 10, RC_NO_SESSION = 11, RC_SESSION_LO
 
 static volatile sig_atomic_t g_stop;
 static int g_fps_on, g_fps, g_fps10 = -1, g_hud_on, cli_hud;
+
+/* --stats (or --set stats=on): one line a second of the frame loop (PARTY-042): the core's run, the video's frame, the
+ * sleep to the next frame, the frames that ended after their deadline, and the CPU clock and governor (policy0). Times
+ * are a mean and a max in ms. Off by default: a few clock reads a frame and nothing else. */
+static struct {
+    int on, n, late;
+    long long core_sum, core_max, video_sum, video_max, sleep_sum, sleep_max;
+} g_st;
+static void st_add(long long *sum, long long *max, long long us)
+{
+    *sum += us;
+    if (us > *max) *max = us;
+}
+static void st_line(void)
+{
+    char gov[64] = "?";
+    long khz = -1;
+    FILE *f;
+    if (!g_st.on) return;
+    f = fopen("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", "r");
+    if (f) {
+        if (fgets(gov, sizeof gov, f)) gov[strcspn(gov, "\n")] = 0;
+        fclose(f);
+    }
+    f = fopen("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq", "r");
+    if (f) {
+        if (fscanf(f, "%ld", &khz) != 1) khz = -1;
+        fclose(f);
+    }
+    {
+        const double n = g_st.n > 0 ? (double)g_st.n : 1.0;
+        px_log("[stats] 1 s: %d frames, %d late | core %.2f/%.2f ms | video %.2f/%.2f ms | sleep %.2f/%.2f ms | cpu %s %ld kHz",
+               g_st.n, g_st.late,
+               g_st.core_sum / n / 1000.0, g_st.core_max / 1000.0,
+               g_st.video_sum / n / 1000.0, g_st.video_max / 1000.0,
+               g_st.sleep_sum / n / 1000.0, g_st.sleep_max / 1000.0,
+               gov, khz);
+    }
+    g_st.n = g_st.late = 0;
+    g_st.core_sum = g_st.core_max = g_st.video_sum = g_st.video_max = g_st.sleep_sum = g_st.sleep_max = 0;
+}
 static long long g_frame;
 static char g_title[128], g_nick[64];
 static int g_role, g_player;
@@ -71,7 +112,7 @@ static void usage(void)
 #else
             "  --video kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
 #endif
-            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps  --hud\n");
+            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps  --hud  --stats\n");
 }
 
 /* ---- the card ---- */
@@ -355,12 +396,15 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--unpaced")) unpaced = 1;
         else if (!strcmp(a, "--fps")) g_fps_on = 1;
         else if (!strcmp(a, "--hud")) cli_hud = 1;
+        else if (!strcmp(a, "--stats")) g_st.on = 1;
         else if (TAKE("--set")) {
             if (!strncmp(v, "party.fd=", 9)) party_fd = v + 9;
             else if (!strncmp(v, "room.ctl=", 9)) room_ctl = v + 9;
             else if (!strncmp(v, "room.gid=", 9)) gid = v + 9;
             else if (!strncmp(v, "link.port=", 10)) port = atoi(v + 10);
             else if (!strncmp(v, "screen.scale=", 13)) cli_scale = scale_parse(v + 13);
+            else if (!strcmp(v, "stats=on")) g_st.on = 1;
+            else if (!strcmp(v, "stats=off")) g_st.on = 0;
             else fprintf(stderr, "pixelado-core-%s: --set %s ignored\n", PX_SYS, v);
         } else if (a[0] == '-' && a[1] == '-') {
             fprintf(stderr, "pixelado-core-%s: unknown option %s\n", PX_SYS, a);
@@ -511,14 +555,23 @@ int main(int argc, char **argv)
             next = px_now_us();
             continue;
         }
-        px_core_run();
+        {
+            const long long t0 = g_st.on ? px_now_us() : 0;
+            px_core_run();
+            if (g_st.on) st_add(&g_st.core_sum, &g_st.core_max, px_now_us() - t0);
+        }
         g_frame++;
+        g_st.n++;
         {
             int w, h, pitch;
             size_t n;
             const uint16_t *f = px_core_frame(&w, &h, &pitch);
             const int16_t *s = px_core_samples(&n);
-            if (f) px_video_frame(f, w, h, pitch);
+            if (f) {
+                const long long t0 = g_st.on ? px_now_us() : 0;
+                px_video_frame(f, w, h, pitch);
+                if (g_st.on) st_add(&g_st.video_sum, &g_st.video_max, px_now_us() - t0);
+            }
             if (s && n) px_audio_write(s, n);
         }
         if (dump && g_frame == dump_at) {
@@ -533,6 +586,7 @@ int main(int argc, char **argv)
             g_fps = g_fps10 / 10;
             fps_n = 0;
             fps_t0 = px_now_ms();
+            st_line();
             if (g_fps_on) card_update();
             else if (g_role) card_update();   /* (the link's state) */
         }
@@ -549,8 +603,13 @@ int main(int argc, char **argv)
                 period *= 1.0 + adj;
             }
             next += (long long)period;
+            if (g_st.on && now > next) g_st.late++;   /* (the frame's work ended after its deadline) */
             if (next < now - 100000) next = now;   /* (late by much: a stop, a sleep; started again from now) */
-            sleep_until_us(next);
+            {
+                const long long t0 = g_st.on ? px_now_us() : 0;
+                sleep_until_us(next);
+                if (g_st.on) st_add(&g_st.sleep_sum, &g_st.sleep_max, px_now_us() - t0);
+            }
             px_video_service();
         }
     }
