@@ -1,0 +1,54 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] menu: the FPS counter on a whole panel, for fbdev
+
+bmenu_fps_panel draws the same FPS card as the top panel's overlay (the emulator's frames a second, the game's 3D frames beside it when they run slower, the fast-forward mark) in the physical top-right corner of a whole panel's picture, painted last on the composed frame. Its picture is rebuilt only when the counter's text changes, then blended. Built only with BANANADS_FBDEV: the BananaOS (KMS) binary is the same.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index 9b6661a..668eaa6 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -2293,6 +2293,27 @@ int bmenu_overlay(uint32_t *px, int pitch, int w, int h) {
+     return drew;
+ }
+ 
++#ifdef BANANADS_FBDEV
++/* fbdev (no top panel to draw on): the FPS counter on a whole panel's picture, in its physical top-right corner. Called
++ * last, on the composed frame (w x h XRGB8888, pitch in pixels): the same card and numbers as bmenu_overlay's. Its picture
++ * is rebuilt only when the counter's text changes (or the panel's width does), then blended. 1: drawn. */
++static ovpic OC;
++static int oc_val = -2, oc_ff = -1, oc_game = -2, oc_w = -1;
++int bmenu_fps_panel(uint32_t *px, int pitch, int w, int h) {
++    if (of_val < 0 || !px || !fonts_ready()) return 0;
++    const float sc = w / 640.0f;
++    if (of_val != oc_val || of_ff != oc_ff || of_game != oc_game || w != oc_w) {
++        canvas probe = { 0, w, 0, sc }, *c = &probe;
++        const int wide = of_game >= 0 && of_val - of_game >= 15;   /* "30.0 FPS  emu 60" */
++        const int bw = of_ff ? S(210) + (wide ? S(70) : 0) : wide ? S(188) : S(118), m = S(6);
++        if (!ov_make(&OC, bw, S(34), w - bw - m, m, sc, ov_draw_fps)) return 0;
++        oc_val = of_val; oc_ff = of_ff; oc_game = of_game; oc_w = w;
++    }
++    ov_blit(&OC, px, pitch, h, 0);
++    return 1;
++}
++#endif
++
+ /* ---------- Pixelado Party's menu (partyctl.h): Party draws it; its settings are done here, as this menu does them ------ */
+ static int ext_fps_opt(void) {   /* the frontend's FPS counter option (an on/off one), -1: none */
+     for (int n = H.opt_count ? H.opt_count(H.ctx) : 0, i = 0; i < n; i++)
+diff --git a/bananads/src/menu.h b/bananads/src/menu.h
+index f9081e9..1f5fa4c 100644
+--- a/bananads/src/menu.h
++++ b/bananads/src/menu.h
+@@ -146,6 +146,10 @@ int bmenu_overlay_rows(int w, int h);                       // the top rows it d
+ void bmenu_fps(int fps_x10, int ff);
+ /* the game's own frame rate (its 3D frames a second, x10) beside the emulator's, -1 when it draws no 3D */
+ void bmenu_fps_game(int fps_x10);
++#ifdef BANANADS_FBDEV
++// fbdev: the same counter on a whole panel's picture (w x h, pitch in pixels), in its top-right corner, drawn last; 1: drawn
++int bmenu_fps_panel(uint32_t* px, int pitch, int w, int h);
++#endif
+ // a pop-up of the frontend's own (a screenshot saved...): shown like an achievement's, for ms; any thread
+ void bmenu_popup(const char* line1, const char* line2, int ms);
+ // the game's name as the menu shows it (the gamelist's, else the file's), for the frontend's pop-ups; looked up at the

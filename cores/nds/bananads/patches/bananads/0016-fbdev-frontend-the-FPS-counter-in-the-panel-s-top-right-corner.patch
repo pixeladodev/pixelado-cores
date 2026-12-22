@@ -1,0 +1,157 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] fbdev frontend: the FPS counter in the panel's top-right corner
+
+kms.fps works on muOS too, with BananaOS's key and row: the in-game menu (and Pixelado Party's, over party.fd) gets an "FPS counter" On/Off row, saved to bananads.conf as BananaOS saves it, and the counter is painted last on the composed frame in the physical top-right corner whatever the layout. Twice a second the presenter gives the counter the frames emulated a second and the game's own 3D frames (as kms). fbdev has no fast-forward yet, so the counter has no fast-forward mark there.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index bf8b380..aaa67fe 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -12,7 +12,8 @@
+ // fbdev.menu (startselect | l3 | mode: the button that opens the in-game menu), fbdev.swap
+ // (r3 | l3 | none: swap the screens), fbdev.layout_button (l3 | r3 | none: cycle the layout),
+ // fbdev.cursor (rstick | lstick | off), fbdev.cursor_button (a | b | x | y: held, it presses the stylus
+-// at the cursor), fbdev.stats (log every N presented frames).
++// at the cursor), fbdev.stats (log every N presented frames), kms.fps (the FPS counter in the panel's top-right
++// corner: BananaOS's key and menu row, the same setting; Party's menu has the row too).
+ #include <algorithm>
+ #include <atomic>
+ #include <cerrno>
+@@ -24,6 +25,7 @@
+ #include <cstring>
+ #include <deque>
+ #include <dirent.h>
++#include <fstream>
+ #include <fcntl.h>
+ #include <mutex>
+ #include <string>
+@@ -637,6 +639,27 @@ void apply_lan(Emu& emu, int mode, int max_players, const char* addr) {
+     emu.lan_request(m, addr ? addr : "", max_players, mode == BM_LAN_AUTO_JOIN);
+ }
+ 
++// key = value in a settings file, as BananaOS's set_kv writes it (the key's line replaced, or added)
++static void set_conf_key(const std::string& path, const std::string& key, const std::string& value) {
++    std::ifstream f(path);
++    std::string ln, out;
++    bool done = false;
++    while (std::getline(f, ln)) {
++        const size_t eq = ln.find('=');
++        std::string k = eq == std::string::npos ? "" : ln.substr(0, eq);
++        while (!k.empty() && (k.back() == ' ' || k.back() == '\t')) k.pop_back();
++        const size_t b = k.find_first_not_of(" \t");
++        if (b != std::string::npos) k = k.substr(b);
++        if (!ln.empty() && ln[0] != '#' && k == key) {
++            if (done) continue;
++            out += key + " = " + value + "\n";
++            done = true;
++        } else out += ln + "\n";
++    }
++    if (!done) out += key + " = " + value + "\n";
++    std::ofstream(path) << out;
++}
++
+ struct FbFrontend {
+     Emu& emu;
+     const Config& cfg;
+@@ -653,6 +676,7 @@ struct FbFrontend {
+     std::atomic<bool> pause_req{false};
+     bool paused = false;  // (pm held)
+     bool menu_on = true;
++    bool fps_on = false;                 // kms.fps: the FPS counter (bmenu_fps_panel, in the panel's top-right corner)
+ 
+     int layout = LAY_SIDE;  // (Stream's order; side by side by default)
+     bool swapped = false;
+@@ -894,10 +918,13 @@ struct FbFrontend {
+     // pass), through the shadow elsewhere (16bpp conversion lives in Fb::present).
+     void present_slot(const FrameQueue::Slot& s, bool show_cursor) {
+         if (fb.bpp == 32) {
+-            compose_into32((uint32_t*)fb.back_bits(), fb.line / 4, s, show_cursor);
++            uint32_t* back = (uint32_t*)fb.back_bits();
++            compose_into32(back, fb.line / 4, s, show_cursor);
++            bmenu_fps_panel(back, fb.line / 4, fb.w, fb.h);  // (the FPS counter last: the panel's top-right corner)
+             fb.pan_to_back();
+         } else {
+             compose_into32(shadow.data(), fb.w, s, show_cursor);
++            bmenu_fps_panel(shadow.data(), fb.w, fb.w, fb.h);
+             fb.present(shadow.data());
+         }
+     }
+@@ -1067,6 +1094,14 @@ struct FbFrontend {
+         }
+     }
+ 
++    // kms.fps, saved as BananaOS saves it (<BANANADS_DATA>/bananads.conf): this game's counter and the next one's
++    void set_fps(bool on) {
++        fps_on = on;
++        const char* data = getenv("BANANADS_DATA");
++        set_conf_key(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", "kms.fps", on ? "on" : "off");
++        Log(LogLevel::Info, "[fbdev] FPS counter %s\n", on ? "on" : "off");
++    }
++
+     // --- bmenu host (our own menu, one panel: the bottom panel's page is presented full-screen)
+     static int mh_canvas(void* c, int panel, uint32_t** px, int* pitch, int* w, int* h) {
+         auto* f = (FbFrontend*)c;
+@@ -1179,6 +1214,13 @@ struct FbFrontend {
+     static void mh_lan_set(void* c, int mode, int max_players, const char* addr) {
+         apply_lan(((FbFrontend*)c)->emu, mode, max_players, addr);
+     }
++    // the emulator's own row on this panel: the FPS counter (kms.fps, as BananaOS's; Party's menu asks for it on open)
++    static int mh_opt_count(void*) { return 1; }
++    static const char* mh_opt_label(void*, int) { return "FPS counter"; }
++    static int mh_opt_values(void*, int) { return 2; }
++    static const char* mh_opt_value_name(void*, int, int v) { return v ? "On" : "Off"; }
++    static int mh_opt_get(void* c, int) { return ((FbFrontend*)c)->fps_on ? 1 : 0; }
++    static void mh_opt_set(void* c, int, int v) { ((FbFrontend*)c)->set_fps(v != 0); }
+     static void mh_sound_load(void*, int, const int16_t*, int, int, int) {}
+     static void mh_sound_play(void*, int) {}
+     static void mh_boost(void*, int ms) { cpugov_boost(ms); }
+@@ -1389,6 +1431,7 @@ struct FbFrontend {
+         cursor_button = cfg.str("fbdev.cursor_button", "a");
+         layout = layout_parse(cfg.str("fbdev.layout", "side"));
+         menu_on = cfg.flag("fbdev.menu_on", true);
++        fps_on = cfg.flag("kms.fps", false);
+         stats_every = cfg.num("fbdev.stats", 0);
+         // an explicit layout from the command line/config wins over the remembered swap
+         if (!fb.open(cfg.str("fbdev.device", "/dev/fb0"))) return 1;
+@@ -1446,6 +1489,12 @@ struct FbFrontend {
+             h.log = mh_log;
+             h.lan_get = mh_lan_get;
+             h.lan_set = mh_lan_set;
++            h.opt_count = mh_opt_count;
++            h.opt_label = mh_opt_label;
++            h.opt_values = mh_opt_values;
++            h.opt_value_name = mh_opt_value_name;
++            h.opt_get = mh_opt_get;
++            h.opt_set = mh_opt_set;
+             bmenu_init(&h);
+             std::string pfd = cfg.str("party.fd", "");
+             if (pfd.empty() && getenv("PIXELADO_PARTY_FD")) pfd = getenv("PIXELADO_PARTY_FD");
+@@ -1471,6 +1520,9 @@ struct FbFrontend {
+         bool prev_swap = false, prev_layout = false, prev_combo = false;
+         long shown = 0, shown_mark = 0;
+         long long since = now_us();
++        // the FPS counter (kms.fps): the frames emulated a second and the game's own 3D frames, twice a second
++        long fps_mark = 0, swaps_mark = 0;
++        long long fps_since = since;
+         // [diag]: every ~10 s and on exit, the presented rate and the sound thread's counters in one line
+         long shown_diag = 0, emu_diag = 0, drop_diag = 0, late_diag = 0;
+         unsigned long glate_diag = 0;
+@@ -1583,6 +1635,16 @@ struct FbFrontend {
+                 since = t;
+             }
+             if (now_us() - diag_since >= 10000000) emit_diag(false);
++            if (const long long ft = now_us(); ft - fps_since >= 500000) {
++                const long fm = (long)feed.frames.load(), fg = (long)emu.swaps3d();
++                if (fps_on) {
++                    bmenu_fps((int)((fm - fps_mark) * 10000000LL / (ft - fps_since)), 0);  // (no fast-forward on fbdev yet)
++                    bmenu_fps_game(fg > swaps_mark ? (int)((fg - swaps_mark) * 10000000LL / (ft - fps_since)) : -1);
++                } else bmenu_fps(-1, 0);
++                fps_mark = fm;
++                swaps_mark = fg;
++                fps_since = ft;
++            }
+         }
+         const bool signalled = g_quit.load();
+         run = false;
