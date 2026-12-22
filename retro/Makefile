@@ -28,7 +28,7 @@ EVDEV ?= 0
 endif
 
 SRC := src/main.c src/core.c src/video.c src/audio.c src/input.c src/link.c src/card.c src/system.c src/log.c \
-       ../common/src/line.c ../common/src/partyctl.c ../common/src/roomctl.c ../common/src/hud.c
+       ../common/src/line.c ../common/src/partyctl.c ../common/src/roomctl.c ../common/src/hud.c ../common/src/toast.c
 HDR := $(wildcard src/*.h include/*.h ../common/include/pixelado/*.h)
 # (CFLAGS and LDFLAGS are the caller's, added after ours)
 CFLAGS ?=
@@ -78,6 +78,7 @@ $(OUT)/pixelado-core-fake: $(SRC) $(HDR) tests/fake_core.c
 test: $(OUT)/pixelado-core-fake
 	sh tests/loopback.sh $(OUT)/pixelado-core-fake
 	sh tests/scale.sh $(OUT)/pixelado-core-fake
+	sh tests/toast.sh $(OUT)/pixelado-core-fake
 	sh tests/pace.sh $(OUT)/pixelado-core-fake
 
 clean:
