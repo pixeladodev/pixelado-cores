@@ -1,0 +1,131 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the PiP inset on top of the big screen when swapped, flush in its corner
+
+With the screens swapped, the big screen was painted last and covered the
+small PiP inset. The small screen is now painted last in all four PiP
+corners, swapped or not (LayoutPlan.top_front).
+
+The inset also had a margin (W/40) and sat inside a square, so it did not
+touch the panel edges. It is now flush in its corner: it touches both
+edges of that corner exactly, the same 4:3 size as before.
+
+tests/layout_test.cpp checks the four corners flush, the draw order, and
+the big screen aspect-fit and centred.
+
+Origin: product decision (2026-12-22).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/ds_layout.cpp b/bananads/src/ds_layout.cpp
+index 73e32c9..c120b4f 100644
+--- a/bananads/src/ds_layout.cpp
++++ b/bananads/src/ds_layout.cpp
+@@ -54,14 +54,13 @@ LayoutPlan layout_plan(int lay, bool swapped, int W, int H) {
+             // the big screen is the 4:3 rect centred on the panel; the small one is a 4:3 inset of H*3/8 wide,
+             // flush in its corner (no margin: it touches both panel edges of that corner)
+             const Rect main = fit43(W, H);
+-            const int side = std::max(1, H * 3 / 8), margin = std::max(0, W / 40);
++            const int iw = std::max(1, H * 3 / 8), ih = std::max(1, iw * 3 / 4);
+             const bool right = lay == LAY_PIP_TR || lay == LAY_PIP_BR;
+             const bool at_top = lay == LAY_PIP_TL || lay == LAY_PIP_TR;
+-            const int bx = right ? W - side - margin : margin;
+-            const int by = at_top ? margin : H - side - margin;
+-            const Rect inset = place(bx, by, fit43(side, side));
++            const Rect inset{right ? W - iw : 0, at_top ? 0 : H - ih, iw, ih};
+             p.top = swapped ? inset : main;
+             p.bot = swapped ? main : inset;
++            p.top_front = swapped;  // the inset is painted last: the bottom one is the inset when not swapped
+             break;
+         }
+         default: {  // side by side (the default)
+diff --git a/bananads/src/ds_layout.h b/bananads/src/ds_layout.h
+index a3f224a..a4b386f 100644
+--- a/bananads/src/ds_layout.h
++++ b/bananads/src/ds_layout.h
+@@ -24,11 +24,13 @@ extern const char* const kLayoutNames[LAY_COUNT];
+ // one: they set swapped (and leave it alone otherwise). Anything unknown is side by side.
+ int layout_parse(const std::string& s, bool& swapped);
+ 
+-// where the two DS screens go on a W x H panel for a layout and swap state; top_shown/bot_shown say whether a screen
+-// is drawn at all.
++// where the two DS screens go on a W x H panel for a layout and swap state. top_shown/bot_shown say whether a screen
++// is drawn at all; top_front says the top screen is painted after the bottom one (the small PiP inset is always
++// painted last, so it is on top of the big screen whichever of the two it is).
+ struct LayoutPlan {
+     Rect top, bot;
+     bool top_shown = true, bot_shown = true;
++    bool top_front = false;
+ };
+ LayoutPlan layout_plan(int lay, bool swapped, int W, int H);
+ 
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 855eace..3a151a8 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -932,8 +932,14 @@ struct FbFrontend {
+             }
+             fill_span(y, cur, fb.w);
+         }
+-        if (top_shown) scale_into(dst, pitch, top, s.top.data(), sw, sh, lut_top);
+-        if (bot_shown) scale_into(dst, pitch, bot, s.bot.data(), sw, sh, lut_bot);
++        // the later one is painted over the earlier: a PiP inset is always the last, so it is on top of the big screen
++        if (lp.top_front) {
++            if (bot_shown) scale_into(dst, pitch, bot, s.bot.data(), sw, sh, lut_bot);
++            if (top_shown) scale_into(dst, pitch, top, s.top.data(), sw, sh, lut_top);
++        } else {
++            if (top_shown) scale_into(dst, pitch, top, s.top.data(), sw, sh, lut_top);
++            if (bot_shown) scale_into(dst, pitch, bot, s.bot.data(), sw, sh, lut_bot);
++        }
+         if (show_stylus) {
+             // the crosshair goes where the bottom screen is drawn; in a layout that shows only the top screen it is
+             // drawn over the top screen's rect, so the cursor is still seen (the touch coordinates do not depend on
+diff --git a/bananads/tests/layout_test.cpp b/bananads/tests/layout_test.cpp
+index 97bfe17..5b5b453 100644
+--- a/bananads/tests/layout_test.cpp
++++ b/bananads/tests/layout_test.cpp
+@@ -51,6 +51,7 @@ int main() {
+         const LayoutPlan u = layout_plan(LAY_SINGLE, false, W, H);
+         CHECK(u.top_shown && !u.bot_shown);
+         CHECK(same(u.top, fit43_for_test(W, H)));
++        CHECK(!u.top_front);
+         const LayoutPlan s = layout_plan(LAY_SINGLE, true, W, H);
+         CHECK(!s.top_shown && s.bot_shown);
+         CHECK(same(s.bot, fit43_for_test(W, H)));
+@@ -60,12 +61,37 @@ int main() {
+         CHECK(inside(u2.top, W2, H2));
+     }
+ 
++    // PiP: the inset is flush in its corner (touches both panel edges of that corner) in all four modes
++    struct Corner { int lay; bool right, bottom; };
++    const Corner corners[4] = {{LAY_PIP_TL, false, false}, {LAY_PIP_TR, true, false},
++                               {LAY_PIP_BL, false, true}, {LAY_PIP_BR, true, true}};
++    for (const Corner& c : corners) {
++        for (int sw = 0; sw < 2; sw++) {
++            const LayoutPlan p = layout_plan(c.lay, sw != 0, W, H);
++            const Rect inset = sw ? p.top : p.bot;
++            const Rect big = sw ? p.bot : p.top;
++            CHECK(p.top_shown && p.bot_shown);
++            CHECK(inside(inset, W, H) && inside(big, W, H));
++            CHECK(c.right ? inset.x + inset.w == W : inset.x == 0);
++            CHECK(c.bottom ? inset.y + inset.h == H : inset.y == 0);
++            CHECK(inset.h == inset.w * 3 / 4);  // 4:3
++            CHECK(inset.w == H * 3 / 8);
++            // the big screen is the 4:3 aspect-fit rect, centred on the panel
++            CHECK(same(big, fit43_for_test(W, H)));
++            // the small screen is painted last in every corner, swapped or not
++            CHECK(p.top_front == (sw != 0));
++            const Rect& last = p.top_front ? p.top : p.bot;
++            CHECK(same(last, inset));
++        }
++    }
++
+     // stacked and side: the two screens are on the panel, the swap exchanges them, nothing painted over the other
+     {
+         const LayoutPlan st = layout_plan(LAY_STACKED, false, W, H);
+         const LayoutPlan sts = layout_plan(LAY_STACKED, true, W, H);
+         CHECK(st.top.y < st.bot.y && sts.top.y > sts.bot.y);
+         CHECK(same(st.top, sts.bot) && same(st.bot, sts.top));
++        CHECK(!st.top_front);
+         const LayoutPlan sd = layout_plan(LAY_SIDE, false, W, H);
+         const LayoutPlan sds = layout_plan(LAY_SIDE, true, W, H);
+         CHECK(sd.top.x < sd.bot.x && sds.top.x > sds.bot.x);

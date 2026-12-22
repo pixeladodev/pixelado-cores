@@ -1,0 +1,277 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: buttons and stylus changed live from Party's in-game menu
+
+Party's in-game menu changes the DS buttons and the stylus while a game
+runs: CMD op=set key=ds.buttons value=l2=..,r2=..,l3=..,r3=.. and key=
+ds.stylus value=left|right|off. The words go to the core as text
+(PartyHost::opt_set_text), not as the numbers op=set carries; a frontend
+without them ignores them.
+
+The fbdev frontend re-applies the button jobs with the same parser as
+PIXELADO_DS_BUTTONS, merged over the set it has (ds_buttons_merge: the
+entries Party sends replace, the others stay), and changes the stylus
+stick at once. KMS does the same through its pad table and a global
+stylus stick. The fast-forward rule in a room is unchanged.
+
+tests/ds_buttons_test.cpp checks the merge: a full value, a partial one
+and an unknown word.
+
+Origin: product decision (2026-12-22).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/ds_buttons.cpp b/bananads/src/ds_buttons.cpp
+index 176ecca..1272f67 100644
+--- a/bananads/src/ds_buttons.cpp
++++ b/bananads/src/ds_buttons.cpp
+@@ -56,6 +56,13 @@ std::string trim(const std::string& s) {
+ 
+ }  // namespace
+ 
++DsButtons ds_buttons_merge(const DsButtons& base, const DsButtons& over) {
++    DsButtons out = base;
++    for (int i = 0; i < DSB_COUNT; i++)
++        if (over.act[i] != DSB_DEFAULT) out.act[i] = over.act[i];
++    return out;
++}
++
+ DsButtons ds_buttons_fbdev_defaults() {
+     DsButtons out;
+     out.act[DSB_L2] = DSB_SWAP;
+diff --git a/bananads/src/ds_buttons.h b/bananads/src/ds_buttons.h
+index 2c26e53..9fd8946 100644
+--- a/bananads/src/ds_buttons.h
++++ b/bananads/src/ds_buttons.h
+@@ -19,6 +19,10 @@ struct DsButtons {
+ // invalid for that button (l only on L2, r only on R2) or repeated keeps the last valid value, or leaves it default
+ DsButtons ds_buttons_parse(const char* env);
+ 
++// the buttons as a set at runtime (Party's CMD op=set key=ds.buttons, in the in-game menu): every entry of over that is
++// not default replaces base's, the others keep base's
++DsButtons ds_buttons_merge(const DsButtons& base, const DsButtons& over);
++
+ // the fbdev/muOS defaults for the four buttons when no PIXELADO_DS_BUTTONS entry or setting says otherwise (product
+ // decision, 2026-12-22): l2=swap, r2=touch, l3=blow, r3=cycle. KMS keeps its own.
+ DsButtons ds_buttons_fbdev_defaults();
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 6d87d54..b7d795a 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -639,7 +639,8 @@ struct FbFrontend {
+             default: return BTN_THUMBR;
+         }
+     }
+-    void apply_ds_buttons() {
++    DsButtons ds_env;  // PIXELADO_DS_BUTTONS as it came, then as Party changed it in its in-game menu (ds.buttons)
++    void apply_ds_buttons(const DsButtons& db) {
+         const auto from_name = [](const std::string& b) -> int {
+             if (b == "l2") return DSB_L2;
+             if (b == "r2") return DSB_R2;
+@@ -674,7 +675,6 @@ struct FbFrontend {
+         set_cfg(menu_how, BJ_MENU);
+         set_cfg(swap_how, BJ_SWAP);
+         set_cfg(layout_how, BJ_CYCLE);
+-        const DsButtons db = ds_buttons_parse(getenv("PIXELADO_DS_BUTTONS"));
+         for (int i = 0; i < DSB_COUNT; i++) {
+             if (db.act[i] == DSB_DEFAULT) continue;
+             btn_job[i] = job_of(db.act[i]);
+@@ -1318,6 +1318,19 @@ struct FbFrontend {
+                 *bri = std::clamp(param * 100 / 255, 5, 100);
+             }
+         }
++        // Party's in-game menu sends the DS buttons and the stylus as they change (CMD op=set key=ds.buttons|ds.stylus,
++        // value a word); the same parsers as the environment, applied at once. A word the core does not know changes nothing.
++        void opt_set_text(const std::string& key, const std::string& value) override {
++            if (key == "ds.buttons") {
++                f->ds_env = ds_buttons_merge(f->ds_env, ds_buttons_parse(value.c_str()));
++                f->apply_ds_buttons(f->ds_env);
++                Log(LogLevel::Info, "[fbdev] DS buttons from Party's menu: %s\n", value.c_str());
++            } else if (key == "ds.stylus") {
++                f->stylus_stick = stylus_stick_parse(value.c_str(), f->stylus_stick);
++                f->stylus_on = f->stylus_stick != StylusStick::Off;
++                Log(LogLevel::Info, "[fbdev] stylus from Party's menu: %s\n", stylus_stick_name(f->stylus_stick));
++            }
++        }
+         void opt_set(const std::string& key, int v) override {
+             if (key == "screen.layout") {
+                 if (v >= 0 && v < LAY_COUNT) {
+@@ -1524,7 +1537,8 @@ struct FbFrontend {
+         stylus_stick = stylus_stick_parse(getenv("PIXELADO_DS_STYLUS"), StylusStick::Left);
+         stylus_on = stylus_stick != StylusStick::Off;
+         Log(LogLevel::Info, "[fbdev] stylus: %s\n", stylus_stick_name(stylus_stick));
+-        apply_ds_buttons();
++        ds_env = ds_buttons_parse(getenv("PIXELADO_DS_BUTTONS"));
++        apply_ds_buttons(ds_env);
+         menu_on = cfg.flag("fbdev.menu_on", true);
+         fps_on = cfg.flag("kms.fps", false);
+         hud_on = cfg.flag("kms.hud", false);
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index bcb6f6a..addadbe 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -1742,6 +1742,9 @@ static const struct { const char* name; int code, kb, def; } pad_buttons[P_COUNT
+     {"down", BTN_DPAD_DOWN, KEY_DOWN, 7}, {"left", BTN_DPAD_LEFT, KEY_LEFT, 5}, {"right", BTN_DPAD_RIGHT, KEY_RIGHT, 4},
+     {"l2", BTN_TL2, 0, PAD_SWAP}, {"r2", BTN_TR2, 0, PAD_FF}, {"l3", BTN_THUMBL, 0, PAD_BLOW}, {"r3", BTN_THUMBR, 0, PAD_NONE}};  // (the RG DS Plus has no R3)
+ static int g_pad[P_COUNT];  // each button's job (pad_init)
++static DsButtons g_ds_env;  // PIXELADO_DS_BUTTONS, then as Party's in-game menu changes it (ds.buttons)
++static StylusStick g_kms_stylus = StylusStick::Off;  // PIXELADO_DS_STYLUS, then Party's in-game menu (ds.stylus)
++static void pad_ds_apply(const DsButtons& db);
+ static int pad_index(int code) {
+     for (int i = 0; i < P_COUNT; i++)
+         if (code == pad_buttons[i].code || (pad_buttons[i].kb && code == pad_buttons[i].kb)) return i;
+@@ -1766,7 +1769,11 @@ static void pad_init(const Config& cfg) {
+      * missing or invalid entry leaves that button as it was. KMS has no screen layouts to cycle (the two panels are
+      * normal or swapped), so "cycle" is treated as none here; L3's own default (blow) and the rest keep working
+      * when the variable is off */
+-    const DsButtons db = ds_buttons_parse(getenv("PIXELADO_DS_BUTTONS"));
++    g_ds_env = ds_buttons_parse(getenv("PIXELADO_DS_BUTTONS"));
++    pad_ds_apply(g_ds_env);
++}
++// L2, R2, L3 and R3 as a DS button set (the environment at start, Party's in-game menu after)
++static void pad_ds_apply(const DsButtons& db) {
+     static const int idx[DSB_COUNT] = {P_L2, P_R2, P_L3, P_R3};
+     for (int i = 0; i < DSB_COUNT; i++) {
+         int t = -1;
+@@ -2458,6 +2465,17 @@ struct KmsParty : PartyHost {
+         if (key == "hud") { set_hud(v != 0); return; }
+         bmenu_ext_set(key.c_str(), v);
+     }
++    // Party's in-game menu: the DS buttons and the stylus as words (CMD op=set key=ds.buttons|ds.stylus), applied at once
++    void opt_set_text(const std::string& key, const std::string& value) override {
++        if (key == "ds.buttons") {
++            g_ds_env = ds_buttons_merge(g_ds_env, ds_buttons_parse(value.c_str()));
++            pad_ds_apply(g_ds_env);
++            Log(LogLevel::Info, "[kms] DS buttons from Party's menu: %s\n", value.c_str());
++        } else if (key == "ds.stylus") {
++            g_kms_stylus = stylus_stick_parse(value.c_str(), g_kms_stylus);
++            Log(LogLevel::Info, "[kms] stylus from Party's menu: %s\n", stylus_stick_name(g_kms_stylus));
++        }
++    }
+     int hud_get() override { return g_opts.hud ? 1 : 0; }
+     int opts_tick(int* vol, int* bri) override { return bmenu_ext_tick(vol, bri); }
+     void opts_close() override { bmenu_ext_close(); }
+@@ -2603,8 +2621,8 @@ int run_kms(Emu& emu, const Config& cfg) {
+         dp.hw ? "the display plane" : "the CPU");
+     start_mark("display open");
+     std::vector<InputDev> devs = open_inputs(touch);
+-    const StylusStick kms_stylus = stylus_stick_parse(getenv("PIXELADO_DS_STYLUS"), StylusStick::Off);
+-    Log(LogLevel::Info, "[kms] stylus: %s\n", stylus_stick_name(kms_stylus));
++    g_kms_stylus = stylus_stick_parse(getenv("PIXELADO_DS_STYLUS"), StylusStick::Off);
++    Log(LogLevel::Info, "[kms] stylus: %s\n", stylus_stick_name(g_kms_stylus));
+     start_mark("inputs");
+ 
+     // power.cpu_latency_us: hold the cores out of idle states slower to leave than this while the game runs (PM QoS,
+@@ -3181,7 +3199,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+     long long menu_quiet_until = 0;
+     uint32_t stick_keys = 0;    // the d-pad directions the left stick holds
+     uint32_t pad_down = 0;      // the pad's buttons held (P_*), each doing its input.<button> job
+-    const bool stylus_on = kms_stylus != StylusStick::Off;
++    bool stylus_on = g_kms_stylus != StylusStick::Off;  // (Party's in-game menu can change it: see the stylus block)
+     StylusState stylus{};
+     float lstick_ax = 0, lstick_ay = 0, rstick_ax = 0, rstick_ay = 0;  // normalized -1..1 raw stick axes
+     long long stylus_last_ms = now_us() / 1000;
+@@ -3516,7 +3534,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                             lstick_ay = std::clamp((float)d.ly / (float)d.lhalf, -1.0f, 1.0f);
+                         }
+                         // when the left stick is the virtual stylus's stick it stops driving the D-pad
+-                        stick_keys = kms_stylus == StylusStick::Left ? 0 : stick_dpad(d.lx, d.ly, d.lhalf);
++                        stick_keys = g_kms_stylus == StylusStick::Left ? 0 : stick_dpad(d.lx, d.ly, d.lhalf);
+                         continue;
+                     }
+                     if (x.type == EV_ABS && d.rhalf > 0 && (x.code == ABS_RX || x.code == ABS_RY)) {
+@@ -3593,9 +3611,10 @@ int run_kms(Emu& emu, const Config& cfg) {
+             const long long nowms = now_us() / 1000;
+             const double dt = std::clamp((double)(nowms - stylus_last_ms) / 1000.0, 0.0, 0.25);
+             stylus_last_ms = nowms;
++            stylus_on = g_kms_stylus != StylusStick::Off;
+             if (stylus_on) {
+-                const float ax = kms_stylus == StylusStick::Left ? lstick_ax : rstick_ax;
+-                const float ay = kms_stylus == StylusStick::Left ? lstick_ay : rstick_ay;
++                const float ax = g_kms_stylus == StylusStick::Left ? lstick_ax : rstick_ax;
++                const float ay = g_kms_stylus == StylusStick::Left ? lstick_ay : rstick_ay;
+                 stylus_step(stylus, ax, ay, dt, nowms);
+             }
+             bool touch_btn = false;
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index 95cdc1b..e4cb9af 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -97,6 +97,13 @@ struct Line {
+         return *e ? def : v;
+     }
+ };
++// a CMD op=set: the word settings (ds.buttons, ds.stylus) go as text, the rest as numbers
++void set_opt(PartyHost& h, const Line& l) {
++    const std::string key = l.str("key");
++    if (key == "ds.buttons" || key == "ds.stylus") h.opt_set_text(key, l.str("value"));
++    else h.opt_set(key, (int)l.num("value", 0));
++}
++
+ Line parse(const std::string& s) {
+     Line l;
+     size_t i = 0;
+@@ -439,7 +446,7 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+             } else if (l.verb == "CMD") {
+                 const std::string op = l.str("op");
+                 if (op == "set") {
+-                    h.opt_set(l.str("key"), (int)l.num("value", 0));
++                    set_opt(h, l);
+                     send_raw("OK op=set key=" + esc(l.str("key")));
+                 } else if (op == "lan") {
+                     h.lan_set((int)l.num("mode", 0), (int)l.num("players", 0), l.str("addr"));
+@@ -609,7 +616,7 @@ PartyLive party_live_poll(PartyHost& h) {
+         } else if (l.verb == "CMD") {
+             const std::string op = l.str("op");
+             if (op == "set") {
+-                h.opt_set(l.str("key"), (int)l.num("value", 0));
++                set_opt(h, l);
+                 send_raw("OK op=set key=" + esc(l.str("key")));
+             } else if (op == "lan") {
+                 h.lan_set((int)l.num("mode", 0), (int)l.num("players", 0), l.str("addr"));
+@@ -718,7 +725,7 @@ bool party_poll(PartyHost& h) {
+         } else if (l.verb == "CMD") {
+             const std::string op = l.str("op");
+             if (op == "set") {
+-                h.opt_set(l.str("key"), (int)l.num("value", 0));
++                set_opt(h, l);
+                 send_raw("OK op=set key=" + esc(l.str("key")));
+             } else if (op == "lan") {
+                 h.lan_set((int)l.num("mode", 0), (int)l.num("players", 0), l.str("addr"));
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 085dbba..b11cf62 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -42,6 +42,9 @@ struct PartyHost {
+     // Pixelado's HUD (key=hud, Party's HUD row): as the menu opens, 1 on, 0 off, -1 when the frontend has none
+     virtual int hud_get() { return -1; }
+     virtual void opt_set(const std::string& key, int v) = 0;
++    // the settings that are words, not numbers (CMD op=set key=ds.buttons value=l2=..,r2=.. and key=ds.stylus
++    // value=left|right|off, from Party's in-game menu); a frontend that has none ignores them
++    virtual void opt_set_text(const std::string& key, const std::string& value) { (void)key; (void)value; }
+     virtual int opts_tick(int* vol, int* bri) = 0;
+     virtual void opts_close() = 0;
+     // the screen layout's index in the frontend's own list (Stream's Pantallas order), or -1 when the
+diff --git a/bananads/tests/ds_buttons_test.cpp b/bananads/tests/ds_buttons_test.cpp
+index cd82cff..6c55f89 100644
+--- a/bananads/tests/ds_buttons_test.cpp
++++ b/bananads/tests/ds_buttons_test.cpp
+@@ -63,6 +63,19 @@ int main() {
+         CHECK(d.act[DSB_L3] == DSB_BLOW);
+         CHECK(d.act[DSB_R3] == DSB_CYCLE);
+     }
++    // the runtime set (CMD op=set key=ds.buttons): a full value replaces all four, a partial one keeps the rest
++    {
++        const DsButtons base = ds_buttons_fbdev_defaults();
++        const DsButtons full = ds_buttons_parse("l2=menu,r2=ff,l3=none,r3=swap");
++        const DsButtons m = ds_buttons_merge(base, full);
++        CHECK(m.act[DSB_L2] == DSB_MENU && m.act[DSB_R2] == DSB_FF && m.act[DSB_L3] == DSB_NONE && m.act[DSB_R3] == DSB_SWAP);
++        const DsButtons part = ds_buttons_parse("r2=touch");
++        const DsButtons p = ds_buttons_merge(base, part);
++        CHECK(p.act[DSB_R2] == DSB_TOUCH && p.act[DSB_L2] == DSB_SWAP && p.act[DSB_L3] == DSB_BLOW && p.act[DSB_R3] == DSB_CYCLE);
++        // a value the core does not know leaves base as it is
++        const DsButtons bad = ds_buttons_parse("l2=bogus");
++        CHECK(ds_buttons_merge(base, bad).act[DSB_L2] == DSB_SWAP);
++    }
+     if (fails) { std::fprintf(stderr, "ds_buttons: %d failure(s)\n", fails); return 1; }
+     std::printf("ds_buttons: all passed\n");
+     return 0;

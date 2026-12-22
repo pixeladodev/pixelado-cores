@@ -1,0 +1,164 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: muOS button defaults L2 swap, R2 touch, L3 blow, R3 cycle
+
+The fbdev (muOS) defaults for the DS buttons were L2 swap, R2 none, L3
+touch, R3 cycle. They are now L2 swap, R2 touch, L3 blow, R3 cycle, from
+ds_buttons_fbdev_defaults() (ds_buttons.cpp), which the frontend reads.
+A PIXELADO_DS_BUTTONS entry or the fbdev.menu/swap/layout_button settings
+still override them. KMS keeps its own defaults.
+
+The in-game menu's hint for the swap and cycle buttons now shows L2 swap
+and R3 cycle. tests/ds_buttons_test.cpp checks the four defaults.
+
+Origin: product decision (2026-12-22).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/ds_buttons.cpp b/bananads/src/ds_buttons.cpp
+index 0a08aeb..176ecca 100644
+--- a/bananads/src/ds_buttons.cpp
++++ b/bananads/src/ds_buttons.cpp
+@@ -56,6 +56,15 @@ std::string trim(const std::string& s) {
+ 
+ }  // namespace
+ 
++DsButtons ds_buttons_fbdev_defaults() {
++    DsButtons out;
++    out.act[DSB_L2] = DSB_SWAP;
++    out.act[DSB_R2] = DSB_TOUCH;
++    out.act[DSB_L3] = DSB_BLOW;
++    out.act[DSB_R3] = DSB_CYCLE;
++    return out;
++}
++
+ DsButtons ds_buttons_parse(const char* env) {
+     DsButtons out;
+     if (!env || !*env) return out;
+diff --git a/bananads/src/ds_buttons.h b/bananads/src/ds_buttons.h
+index 576d205..2c26e53 100644
+--- a/bananads/src/ds_buttons.h
++++ b/bananads/src/ds_buttons.h
+@@ -19,6 +19,10 @@ struct DsButtons {
+ // invalid for that button (l only on L2, r only on R2) or repeated keeps the last valid value, or leaves it default
+ DsButtons ds_buttons_parse(const char* env);
+ 
++// the fbdev/muOS defaults for the four buttons when no PIXELADO_DS_BUTTONS entry or setting says otherwise (product
++// decision, 2026-12-22): l2=swap, r2=touch, l3=blow, r3=cycle. KMS keeps its own.
++DsButtons ds_buttons_fbdev_defaults();
++
+ const char* ds_buttons_name(DsButtonId id);
+ const char* ds_buttons_action_name(DsButtonAction a);
+ 
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 3a151a8..6d87d54 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -15,8 +15,9 @@
+ // fbdev.layout_button (l2 | r2 | l3 | r3 | none: cycle the layout; default r3), fbdev.ff_speed (2 | 3 | max),
+ // fbdev.stats (log every N presented frames), kms.fps (the FPS counter in the panel's top-right
+ // corner: BananaOS's key and menu row, the same setting; Party's menu has the row too).
+-// PIXELADO_DS_BUTTONS (PA-EMU-012) chooses L2, R2, L3 and R3 (touch included); its defaults here are L2 swap,
+-// R2 none, L3 touch, R3 cycle. PIXELADO_DS_STYLUS=left|right|off selects the virtual stylus's stick (default left).
++// PIXELADO_DS_BUTTONS (PA-EMU-012) chooses L2, R2, L3 and R3 (touch included); its defaults here (muOS, product
++// decision 2026-12-22) are L2 swap, R2 touch, L3 blow, R3 cycle. PIXELADO_DS_STYLUS=left|right|off selects the
++// virtual stylus's stick (default left).
+ #include <algorithm>
+ #include <atomic>
+ #include <cerrno>
+@@ -618,9 +619,9 @@ struct FbFrontend {
+     std::string menu_how = "startselect";
+     std::string swap_how = "l2";
+     std::string layout_how = "r3";
+-    // L2, R2, L3, R3 jobs (PIXELADO_DS_BUTTONS, PA-EMU-012). The default is the frontend's own: L3 cycles the layouts,
+-    // R3 swaps the screens, L2/R2 do nothing (and fbdev.menu/swap/layout_button can move them); a valid entry in
+-    // PIXELADO_DS_BUTTONS overrides that button.
++    // L2, R2, L3, R3 jobs (PIXELADO_DS_BUTTONS, PA-EMU-012). The default is the frontend's own (ds_buttons.h, the
++    // muOS defaults): L2 swaps the screens, R2 touches, L3 blows, R3 cycles the layouts (and fbdev.menu/swap/
++    // layout_button can move menu, swap and layout to another button); a valid entry in PIXELADO_DS_BUTTONS overrides.
+     enum ButtonJob { BJ_NONE, BJ_CYCLE, BJ_SWAP, BJ_MENU, BJ_L, BJ_R, BJ_FF, BJ_BLOW, BJ_TOUCH };
+     ButtonJob btn_job[DSB_COUNT] = {BJ_NONE, BJ_NONE, BJ_NONE, BJ_NONE};
+     std::atomic<int> ff_speed{0};         // fast-forward: 0 off, else the speed (2 or 3; 99: as fast as it goes)
+@@ -646,12 +647,23 @@ struct FbFrontend {
+             if (b == "r3") return DSB_R3;
+             return -1;
+         };
+-        // The muOS/fbdev defaults (PA-EMU-012, 2026-12-22): L2 swaps the screens, L3 presses the touch, R3 cycles the
+-        // layouts; R2 nothing. fbdev.menu/swap/layout_button can move menu, swap and layout to another button.
+-        btn_job[DSB_L2] = BJ_SWAP;
+-        btn_job[DSB_R2] = BJ_NONE;
+-        btn_job[DSB_L3] = BJ_TOUCH;
+-        btn_job[DSB_R3] = BJ_CYCLE;
++        const auto job_of = [](DsButtonAction a) -> ButtonJob {
++            switch (a) {
++                case DSB_CYCLE: return BJ_CYCLE;
++                case DSB_SWAP: return BJ_SWAP;
++                case DSB_FF: return BJ_FF;
++                case DSB_BLOW: return BJ_BLOW;
++                case DSB_TOUCH: return BJ_TOUCH;
++                case DSB_MENU: return BJ_MENU;
++                case DSB_L: return BJ_L;
++                case DSB_R: return BJ_R;
++                default: return BJ_NONE;
++            }
++        };
++        // The muOS/fbdev defaults (ds_buttons.h, product decision 2026-12-22). fbdev.menu/swap/layout_button can move
++        // menu, swap and layout to another button.
++        const DsButtons defs = ds_buttons_fbdev_defaults();
++        for (int i = 0; i < DSB_COUNT; i++) btn_job[i] = job_of(defs.act[i]);
+         const auto set_cfg = [&](const std::string& how, ButtonJob job) {
+             const int i = from_name(how);
+             if (i < 0) return;
+@@ -664,21 +676,10 @@ struct FbFrontend {
+         set_cfg(layout_how, BJ_CYCLE);
+         const DsButtons db = ds_buttons_parse(getenv("PIXELADO_DS_BUTTONS"));
+         for (int i = 0; i < DSB_COUNT; i++) {
+-            switch (db.act[i]) {
+-                case DSB_CYCLE: btn_job[i] = BJ_CYCLE; break;
+-                case DSB_SWAP: btn_job[i] = BJ_SWAP; break;
+-                case DSB_FF: btn_job[i] = BJ_FF; break;
+-                case DSB_BLOW: btn_job[i] = BJ_BLOW; break;
+-                case DSB_TOUCH: btn_job[i] = BJ_TOUCH; break;
+-                case DSB_MENU: btn_job[i] = BJ_MENU; break;
+-                case DSB_L: btn_job[i] = BJ_L; break;
+-                case DSB_R: btn_job[i] = BJ_R; break;
+-                case DSB_NONE: btn_job[i] = BJ_NONE; break;
+-                default: break;
+-            }
+-            if (db.act[i] != DSB_DEFAULT)
+-                Log(LogLevel::Info, "[fbdev] %s: %s (PIXELADO_DS_BUTTONS)\n", ds_buttons_name((DsButtonId)i),
+-                    ds_buttons_action_name(db.act[i]));
++            if (db.act[i] == DSB_DEFAULT) continue;
++            btn_job[i] = job_of(db.act[i]);
++            Log(LogLevel::Info, "[fbdev] %s: %s (PIXELADO_DS_BUTTONS)\n", ds_buttons_name((DsButtonId)i),
++                ds_buttons_action_name(db.act[i]));
+         }
+     }
+     bool btn_down(int i) const { return input.down(btn_code(i)); }
+@@ -1234,7 +1235,7 @@ struct FbFrontend {
+     }
+     static int mh_hotkey(void*, int i, const char** keys, const char** what) {
+         static const char* const items[][2] = {
+-            {"Start+Select", "In-game menu"}, {"R3", "Swap screens"}, {"L3", "Cycle screen layout"},
++            {"Start+Select", "In-game menu"}, {"L2", "Swap screens"}, {"R3", "Cycle screen layout"},
+             {"PIXELADO_DS_STYLUS stick + touch button", "Virtual stylus (touch)"}, {"Start+Select held 3 s (in Party's menu)", "Quit game (via Party)"}};
+         if (i < 0 || i >= 5) return 0;
+         *keys = items[i][0];
+diff --git a/bananads/tests/ds_buttons_test.cpp b/bananads/tests/ds_buttons_test.cpp
+index 7c0e836..cd82cff 100644
+--- a/bananads/tests/ds_buttons_test.cpp
++++ b/bananads/tests/ds_buttons_test.cpp
+@@ -55,6 +55,14 @@ int main() {
+         CHECK(ds_buttons_parse("l2=none,l2=cycle").act[DSB_L2] == DSB_CYCLE);
+         CHECK(ds_buttons_parse("l2=none,l2=bad").act[DSB_L2] == DSB_NONE);
+     }
++    // the muOS/fbdev defaults (product decision 2026-12-22): L2 swap, R2 touch, L3 blow, R3 cycle
++    {
++        const DsButtons d = ds_buttons_fbdev_defaults();
++        CHECK(d.act[DSB_L2] == DSB_SWAP);
++        CHECK(d.act[DSB_R2] == DSB_TOUCH);
++        CHECK(d.act[DSB_L3] == DSB_BLOW);
++        CHECK(d.act[DSB_R3] == DSB_CYCLE);
++    }
+     if (fails) { std::fprintf(stderr, "ds_buttons: %d failure(s)\n", fails); return 1; }
+     std::printf("ds_buttons: all passed\n");
+     return 0;

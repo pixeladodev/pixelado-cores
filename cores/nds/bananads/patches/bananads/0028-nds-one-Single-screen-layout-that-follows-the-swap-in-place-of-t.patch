@@ -1,0 +1,401 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: one Single screen layout that follows the swap, in place of top and bottom
+
+The fbdev layouts top and bottom are replaced by one layout, single: the
+full panel shows one DS screen, aspect-fit as top and bottom did. Which
+screen follows the swap state (not swapped: top; swapped: bottom), so the
+swap button switches between them. The cycle is single, stacked, side,
+then the four PiP corners.
+
+Saved values still parse: top is single with the top screen, bottom is
+single with the bottom screen. The layout geometry moves out of
+frontend_fbdev.cpp into ds_layout.cpp, so tests/layout_test.cpp checks it
+without a display. The stylus cursor keeps its behaviour in single: it is
+drawn over the visible screen and touches still map to the bottom screen.
+
+Origin: product decision (2026-12-22).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 7e79be9..9312864 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -245,6 +245,7 @@ add_executable(bananads
+     src/roomctl.cpp
+     src/partyctl.cpp
+     src/ds_buttons.cpp
++    src/ds_layout.cpp
+     src/stylus.cpp
+     src/pixelado/hud.c
+     src/pixelado/toast.c
+@@ -321,6 +322,12 @@ add_executable(bananads-stylus-test tests/stylus_test.cpp src/stylus.cpp)
+ target_include_directories(bananads-stylus-test PRIVATE src)
+ add_test(NAME stylus COMMAND bananads-stylus-test)
+ 
++# The fbdev screen layouts: single (the swap picks the screen), stacked, side, PiP flush in its corner and drawn last
++# (tests/layout_test.cpp, src/ds_layout.cpp)
++add_executable(bananads-layout-test tests/layout_test.cpp src/ds_layout.cpp)
++target_include_directories(bananads-layout-test PRIVATE src)
++add_test(NAME layout COMMAND bananads-layout-test)
++
+ # PIXELADO_DS_BUTTONS (tests/ds_buttons_test.cpp, PA-EMU-012)
+ add_executable(bananads-ds-buttons-test tests/ds_buttons_test.cpp src/ds_buttons.cpp)
+ target_include_directories(bananads-ds-buttons-test PRIVATE src)
+diff --git a/bananads/src/ds_layout.cpp b/bananads/src/ds_layout.cpp
+new file mode 100644
+index 0000000..73e32c9
+--- /dev/null
++++ b/bananads/src/ds_layout.cpp
+@@ -0,0 +1,81 @@
++// See ds_layout.h.
++#include "ds_layout.h"
++
++#include <algorithm>
++
++namespace bananads {
++
++const char* const kLayoutNames[LAY_COUNT] = {
++    "single", "stacked", "side", "pip-tl", "pip-tr", "pip-bl", "pip-br"};
++
++namespace {
++
++Rect fit43(int cw, int ch) {  // the largest 4:3 rect inside cw x ch, centred in it
++    int w = cw, h = w * 3 / 4;
++    if (h > ch) { h = ch; w = h * 4 / 3; }
++    return {(cw - w) / 2, (ch - h) / 2, w, h};
++}
++Rect place(int ox, int oy, Rect r) { return {ox + r.x, oy + r.y, r.w, r.h}; }
++
++}  // namespace
++
++int layout_parse(const std::string& s, bool& swapped) {
++    if (s == "top") { swapped = false; return LAY_SINGLE; }     // (the old single layout, top screen)
++    if (s == "bottom") { swapped = true; return LAY_SINGLE; }   // (the old single layout, bottom screen)
++    for (int i = 0; i < LAY_COUNT; i++)
++        if (s == kLayoutNames[i]) return i;
++    if (s == "stack") return LAY_STACKED;  // (the names this frontend used first)
++    if (s == "hybrid") return LAY_PIP_BR;
++    return LAY_SIDE;
++}
++
++// Stream's geometry (panel_layout.cpp) for side, stacked and the PiP insets. The swap exchanges the two screens
++// (in single: which one is shown).
++LayoutPlan layout_plan(int lay, bool swapped, int W, int H) {
++    LayoutPlan p;
++    switch (lay) {
++        case LAY_SINGLE: {
++            const Rect full = fit43(W, H);
++            if (swapped) { p.bot = full; p.top_shown = false; }
++            else { p.top = full; p.bot_shown = false; }
++            break;
++        }
++        case LAY_STACKED: {
++            const int gap = std::max(1, H / 80);
++            const int half_h = std::max(1, (H - gap) / 2);
++            const int y0 = (H - (2 * half_h + gap)) / 2;
++            const Rect first = place(0, y0, fit43(W, half_h));
++            const Rect second = place(0, y0 + half_h + gap, fit43(W, half_h));
++            p.top = swapped ? second : first;
++            p.bot = swapped ? first : second;
++            break;
++        }
++        case LAY_PIP_TL: case LAY_PIP_TR: case LAY_PIP_BL: case LAY_PIP_BR: {
++            // the big screen is the 4:3 rect centred on the panel; the small one is a 4:3 inset of H*3/8 wide,
++            // flush in its corner (no margin: it touches both panel edges of that corner)
++            const Rect main = fit43(W, H);
++            const int side = std::max(1, H * 3 / 8), margin = std::max(0, W / 40);
++            const bool right = lay == LAY_PIP_TR || lay == LAY_PIP_BR;
++            const bool at_top = lay == LAY_PIP_TL || lay == LAY_PIP_TR;
++            const int bx = right ? W - side - margin : margin;
++            const int by = at_top ? margin : H - side - margin;
++            const Rect inset = place(bx, by, fit43(side, side));
++            p.top = swapped ? inset : main;
++            p.bot = swapped ? main : inset;
++            break;
++        }
++        default: {  // side by side (the default)
++            const int gap = std::max(1, W / 80);
++            const int half_w = std::max(1, (W - gap) / 2);
++            const int x0 = (W - (2 * half_w + gap)) / 2;
++            const Rect first = place(x0, 0, fit43(half_w, H));
++            const Rect second = place(x0 + half_w + gap, 0, fit43(half_w, H));
++            p.top = swapped ? second : first;
++            p.bot = swapped ? first : second;
++            break;
++        }
++    }
++    return p;
++}
++
++}  // namespace bananads
+diff --git a/bananads/src/ds_layout.h b/bananads/src/ds_layout.h
+new file mode 100644
+index 0000000..a3f224a
+--- /dev/null
++++ b/bananads/src/ds_layout.h
+@@ -0,0 +1,35 @@
++// The fbdev frontend's screen layouts: where each DS screen goes on the panel (frontend_fbdev.cpp). Kept apart from
++// the frontend so tests/layout_test.cpp can check the geometry without a display.
++//
++// The layouts, in the cycle order (L3/R3 cycle, Party's menu lists them the same way):
++// single (one screen, full panel: the top screen, or the bottom one when the screens are swapped), stacked, side,
++// then the four PiP corners. In a PiP layout the small screen is drawn on top of the big one, flush in its corner.
++#pragma once
++
++#include <string>
++
++namespace bananads {
++
++struct Rect {
++    int x = 0, y = 0, w = 0, h = 0;
++};
++
++enum Layout {
++    LAY_SINGLE = 0, LAY_STACKED, LAY_SIDE,
++    LAY_PIP_TL, LAY_PIP_TR, LAY_PIP_BL, LAY_PIP_BR, LAY_COUNT
++};
++extern const char* const kLayoutNames[LAY_COUNT];
++
++// the layout a setting names (fbdev.layout). "top" is single with the top screen, "bottom" is single with the bottom
++// one: they set swapped (and leave it alone otherwise). Anything unknown is side by side.
++int layout_parse(const std::string& s, bool& swapped);
++
++// where the two DS screens go on a W x H panel for a layout and swap state; top_shown/bot_shown say whether a screen
++// is drawn at all.
++struct LayoutPlan {
++    Rect top, bot;
++    bool top_shown = true, bot_shown = true;
++};
++LayoutPlan layout_plan(int lay, bool swapped, int W, int H);
++
++}  // namespace bananads
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 02d2379..855eace 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -8,8 +8,8 @@
+ // its presenter; this thread reads the pad, composes and presents. There is no DRM master to drop for
+ // Pixelado Party's menu: dropping it here means not presenting while Party has the screen (partyctl).
+ //
+-// Settings (bananads.conf / --set): fbdev.device (/dev/fb0), fbdev.layout (top | bottom |
+-// stacked | side | pip-tl | pip-tr | pip-bl | pip-br, Stream's names and order),
++// Settings (bananads.conf / --set): fbdev.device (/dev/fb0), fbdev.layout (single | stacked | side | pip-tl |
++// pip-tr | pip-bl | pip-br; top and bottom are single with the top or bottom screen, the old names),
+ // fbdev.menu (startselect | l2 | r2 | l3 | r3 | mode: the button that opens the in-game menu; startselect on
+ // Start+Select and MODE too), fbdev.swap (l2 | r2 | l3 | r3 | none: swap the screens; default l2),
+ // fbdev.layout_button (l2 | r2 | l3 | r3 | none: cycle the layout; default r3), fbdev.ff_speed (2 | 3 | max),
+@@ -55,6 +55,7 @@
+ #include "menu.h"
+ #include "partyctl.h"
+ #include "ds_buttons.h"
++#include "ds_layout.h"
+ #include "ffspeed.h"
+ #include "lan_transport.h"
+ #include "stylus.h"
+@@ -386,83 +387,7 @@ struct Input {
+     }
+ };
+ 
+-// --- layouts: where each DS screen goes on the panel -------------------------------------------
+-struct Rect { int x = 0, y = 0, w = 0, h = 0; };
+-Rect fit43(int cw, int ch) {  // the largest 4:3 rect inside cw x ch, centred in it
+-    int w = cw, h = w * 3 / 4;
+-    if (h > ch) { h = ch; w = h * 4 / 3; }
+-    return {(cw - w) / 2, (ch - h) / 2, w, h};
+-}
+-Rect place(int ox, int oy, Rect r) { return {ox + r.x, oy + r.y, r.w, r.h}; }
+-
+-// The layouts, in the order Pixelado Stream offers them in Emulator > Screens
+-// (remote/libs/ui-screens ui_emulation.cpp): top, bottom, stacked, side, then the
+-// four PiP corners. The ids are the same strings Stream stores.
+-enum Layout {
+-    LAY_TOP, LAY_BOTTOM, LAY_STACKED, LAY_SIDE,
+-    LAY_PIP_TL, LAY_PIP_TR, LAY_PIP_BL, LAY_PIP_BR, LAY_COUNT
+-};
+-const char* const kLayoutNames[LAY_COUNT] = {
+-    "top", "bottom", "stacked", "side", "pip-tl", "pip-tr", "pip-bl", "pip-br"};
+-int layout_parse(const std::string& s) {
+-    for (int i = 0; i < LAY_COUNT; i++)
+-        if (s == kLayoutNames[i]) return i;
+-    if (s == "stack") return LAY_STACKED;  // (the names this frontend used first)
+-    if (s == "single") return LAY_TOP;
+-    if (s == "hybrid") return LAY_PIP_BR;
+-    return LAY_SIDE;
+-}
+-
+-// Rects for the top and bottom screens, Stream's geometry (panel_layout.cpp):
+-// equal holes with a gap for side/stacked, the upper screen whole with the lower
+-// in a corner inset (a share of the height, inside a margin) for PiP. The swap
+-// button exchanges the screens in side/stacked/PiP; top/bottom only is explicit.
+-void layout_rects(int lay, bool swapped, int W, int H, Rect& top, Rect& bot,
+-                  bool& top_shown, bool& bot_shown) {
+-    top_shown = bot_shown = true;
+-    switch (lay) {
+-        case LAY_TOP:
+-            top = fit43(W, H);
+-            bot_shown = false;
+-            break;
+-        case LAY_BOTTOM:
+-            bot = fit43(W, H);
+-            top_shown = false;
+-            break;
+-        case LAY_STACKED: {
+-            const int gap = std::max(1, H / 80);
+-            const int half_h = std::max(1, (H - gap) / 2);
+-            const int y0 = (H - (2 * half_h + gap)) / 2;
+-            const Rect first = place(0, y0, fit43(W, half_h));
+-            const Rect second = place(0, y0 + half_h + gap, fit43(W, half_h));
+-            top = swapped ? second : first;
+-            bot = swapped ? first : second;
+-            break;
+-        }
+-        case LAY_PIP_TL: case LAY_PIP_TR: case LAY_PIP_BL: case LAY_PIP_BR: {
+-            const Rect main = fit43(W, H);
+-            const int side = std::max(1, H * 3 / 8), margin = std::max(0, W / 40);
+-            const bool right = lay == LAY_PIP_TR || lay == LAY_PIP_BR;
+-            const bool at_top = lay == LAY_PIP_TL || lay == LAY_PIP_TR;
+-            const int bx = right ? W - side - margin : margin;
+-            const int by = at_top ? margin : H - side - margin;
+-            const Rect inset = place(bx, by, fit43(side, side));
+-            top = swapped ? inset : main;
+-            bot = swapped ? main : inset;
+-            break;
+-        }
+-        default: {  // side by side (the default)
+-            const int gap = std::max(1, W / 80);
+-            const int half_w = std::max(1, (W - gap) / 2);
+-            const int x0 = (W - (2 * half_w + gap)) / 2;
+-            const Rect first = place(x0, 0, fit43(half_w, H));
+-            const Rect second = place(x0 + half_w + gap, 0, fit43(half_w, H));
+-            top = swapped ? second : first;
+-            bot = swapped ? first : second;
+-            break;
+-        }
+-    }
+-}
++// --- layouts: ds_layout.h (the geometry, the names and their order)
+ 
+ // the nearest-neighbour mapping of one scaled screen, rebuilt only when its size changes: the
+ // per-row source row and source column of every output pixel (the same fixed-point map the
+@@ -981,9 +906,10 @@ struct FbFrontend {
+     int last_slot = -1;  // the slot the presenter last took (its pictures stay put while the menu pauses the emu)
+     void compose_into32(uint32_t* dst, int pitch, const FrameQueue::Slot& s, bool show_stylus) {
+         const int sw = 256 * emu.scale(), sh = 192 * emu.scale();
+-        Rect top, bot;
+-        bool top_shown = true, bot_shown = true;
+-        layout_rects(layout, swapped, fb.w, fb.h, top, bot, top_shown, bot_shown);
++        const LayoutPlan lp = layout_plan(layout, swapped, fb.w, fb.h);
++        const Rect& top = lp.top;
++        const Rect& bot = lp.bot;
++        const bool top_shown = lp.top_shown, bot_shown = lp.bot_shown;
+         // only what the screens do not cover is cleared (the bars above/below and the gaps between
+         // them): a full-panel fill every flip was ~45% of the clear work for nothing
+         const int y0 = std::min(top_shown ? top.y : fb.h, bot_shown ? bot.y : fb.h);
+@@ -1034,10 +960,8 @@ struct FbFrontend {
+         }
+     }
+     Rect bottom_rect() const {
+-        Rect top, bot;
+-        bool top_shown = true, bot_shown = true;
+-        layout_rects(layout, swapped, fb.w, fb.h, top, bot, top_shown, bot_shown);
+-        return bot_shown ? bot : top;
++        const LayoutPlan lp = layout_plan(layout, swapped, fb.w, fb.h);
++        return lp.bot_shown ? lp.bot : lp.top;
+     }
+ 
+ 
+@@ -1587,7 +1511,7 @@ struct FbFrontend {
+         menu_how = cfg.str("fbdev.menu", "startselect");
+         swap_how = cfg.str("fbdev.swap", "l2");
+         layout_how = cfg.str("fbdev.layout_button", "r3");
+-        layout = layout_parse(cfg.str("fbdev.layout", "side"));
++        layout = layout_parse(cfg.str("fbdev.layout", "side"), swapped);
+         ff_default = ff_speed_of(cfg.str("fbdev.ff_speed", "2"));
+         room_session = !cfg.str("room.gid", "").empty();
+         stylus_stick = stylus_stick_parse(getenv("PIXELADO_DS_STYLUS"), StylusStick::Left);
+diff --git a/bananads/tests/layout_test.cpp b/bananads/tests/layout_test.cpp
+new file mode 100644
+index 0000000..97bfe17
+--- /dev/null
++++ b/bananads/tests/layout_test.cpp
+@@ -0,0 +1,79 @@
++// The fbdev frontend's screen layouts (ds_layout.h): single, stacked, side and the PiP corners, the swap and the
++// draw order, without a display.
++#include "ds_layout.h"
++
++#include <cstdio>
++#include <string>
++
++using namespace bananads;
++static int fails;
++#define CHECK(c) do { if (!(c)) { fails++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++static bool same(const Rect& a, const Rect& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
++static bool inside(const Rect& r, int W, int H) { return r.x >= 0 && r.y >= 0 && r.x + r.w <= W && r.y + r.h <= H; }
++// the largest 4:3 rect in W x H, centred: written again here so the test does not use the code it checks
++static Rect fit43_for_test(int cw, int ch) {
++    int w = cw, h = w * 3 / 4;
++    if (h > ch) { h = ch; w = h * 4 / 3; }
++    return {(cw - w) / 2, (ch - h) / 2, w, h};
++}
++
++int main() {
++    const int W = 640, H = 480;   // the H700 panel
++    const int W2 = 1280, H2 = 720;  // a 16:9 panel, for the aspect fit
++
++    // the order of the cycle: single, stacked, side, then the four PiP corners
++    CHECK(LAY_SINGLE == 0 && LAY_STACKED == 1 && LAY_SIDE == 2 && LAY_PIP_TL == 3 && LAY_PIP_BR == 6 && LAY_COUNT == 7);
++    CHECK(std::string(kLayoutNames[LAY_SINGLE]) == "single");
++    CHECK(std::string(kLayoutNames[LAY_PIP_BR]) == "pip-br");
++
++    // parsing: the old top and bottom names are single with the top or the bottom screen
++    {
++        bool sw = false;
++        CHECK(layout_parse("top", sw) == LAY_SINGLE && sw == false);
++        sw = true;
++        CHECK(layout_parse("top", sw) == LAY_SINGLE && sw == false);
++        sw = false;
++        CHECK(layout_parse("bottom", sw) == LAY_SINGLE && sw == true);
++        sw = true;
++        CHECK(layout_parse("single", sw) == LAY_SINGLE && sw == true);  // (single leaves the swap alone)
++        sw = false;
++        CHECK(layout_parse("stack", sw) == LAY_STACKED && sw == false);
++        CHECK(layout_parse("stacked", sw) == LAY_STACKED);
++        CHECK(layout_parse("side", sw) == LAY_SIDE);
++        CHECK(layout_parse("pip-tr", sw) == LAY_PIP_TR);
++        CHECK(layout_parse("hybrid", sw) == LAY_PIP_BR);
++        CHECK(layout_parse("nonsense", sw) == LAY_SIDE && sw == false);
++    }
++
++    // single: one screen, the aspect-fit full panel; the swap picks which one
++    {
++        const LayoutPlan u = layout_plan(LAY_SINGLE, false, W, H);
++        CHECK(u.top_shown && !u.bot_shown);
++        CHECK(same(u.top, fit43_for_test(W, H)));
++        const LayoutPlan s = layout_plan(LAY_SINGLE, true, W, H);
++        CHECK(!s.top_shown && s.bot_shown);
++        CHECK(same(s.bot, fit43_for_test(W, H)));
++        // the stylus cursor follows the visible screen: the bottom rect is the one shown
++        const LayoutPlan u2 = layout_plan(LAY_SINGLE, false, W2, H2);
++        CHECK(same(u2.top, fit43_for_test(W2, H2)) && u2.top.w == 960 && u2.top.h == 720 && u2.top.x == 160);
++        CHECK(inside(u2.top, W2, H2));
++    }
++
++    // stacked and side: the two screens are on the panel, the swap exchanges them, nothing painted over the other
++    {
++        const LayoutPlan st = layout_plan(LAY_STACKED, false, W, H);
++        const LayoutPlan sts = layout_plan(LAY_STACKED, true, W, H);
++        CHECK(st.top.y < st.bot.y && sts.top.y > sts.bot.y);
++        CHECK(same(st.top, sts.bot) && same(st.bot, sts.top));
++        const LayoutPlan sd = layout_plan(LAY_SIDE, false, W, H);
++        const LayoutPlan sds = layout_plan(LAY_SIDE, true, W, H);
++        CHECK(sd.top.x < sd.bot.x && sds.top.x > sds.bot.x);
++        CHECK(same(sd.top, sds.bot) && same(sd.bot, sds.top));
++        CHECK(inside(sd.top, W, H) && inside(sd.bot, W, H) && inside(st.top, W, H) && inside(st.bot, W, H));
++    }
++
++    if (fails) { std::fprintf(stderr, "layout: %d failure(s)\n", fails); return 1; }
++    std::printf("layout: all passed\n");
++    return 0;
++}
