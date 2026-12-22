@@ -1,0 +1,331 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the core's data and config in Party's own folder, no OS file read or written
+
+BANANADS_DATA is set by the app (Party: its userdata/ds). Without it the core uses the working directory,
+never /data/bananads or /storage/.config/bananads.
+
+- The settings file, kms.hud, kms.fps, the shader choice (kms.shader) and the swapped-screens list are saved
+  only in BANANADS_DATA. /data/banana/superdrastic.conf is no longer written.
+- Cheats come from the app's folder only (cheats.dir); no RetroArch or system cheats fallback.
+- Screenshots go to BANANADS_DATA/screenshots, not /data/screenshots.
+- The DS MAC comes from the persisted ds-mac-id in BANANADS_DATA, never /etc/machine-id. The app copies the
+  old identity once on migration.
+- Direct Link's state directory defaults to /run/pixelado-core/wifi-link, not /run/banana/wifi-link.
+- muOS's brightness setting is no longer persisted (see the next patch); the level applies to the panel.
+- docs/SETTINGS.md and docs/LAN.md say where the data lives; the firmware language row is in the next patch.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/docs/LAN.md b/bananads/docs/LAN.md
+index 9e0dd68..8f0a90c 100644
+--- a/bananads/docs/LAN.md
++++ b/bananads/docs/LAN.md
+@@ -116,7 +116,7 @@ own screens) ends its session and waits; with others in it, after 30 s off. A UD
+   (`Emu::runahead_ok`), and a frame run ahead sends and takes in nothing on the LAN.
+ - `wfcsettings.bin` (Nintendo WFC's settings) is saved, atomically, in desktop melonDS's layout, so the WFC ID
+   isn't registered again after every restart.
+-- Each console's DS MAC is BananaDS's own (00:09:BF plus the FNV-1a of `/etc/machine-id`), in the generated firmware
++- Each console's DS MAC is BananaDS's own (00:09:BF plus the FNV-1a of `ds-mac-id` in `BANANADS_DATA`; Party migrates the old BananaOS identity once), in the generated firmware
+   and in the user's firmware (`boot=firmware`) alike, so two handhelds don't clash and every BananaDS on a console is
+   the same DS to a game's WFC ID.
+ 
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index 8604e1a..ff924aa 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -1,7 +1,8 @@
+ # BananaDS settings
+ 
+-In `bananads.conf` (`key = value`, `#` for comments), found in `$BANANADS_DATA`. That is
+-`/storage/.config/bananads` when it exists, the current directory otherwise; `--config` names another file. Every
++In `bananads.conf` (`key = value`, `#` for comments), found in `$BANANADS_DATA`. That is the current directory
++when the app does not set it (Pixelado Party sets it to its own `userdata/ds`; PARTY-035: no OS config folder is
++read); `--config` names another file. Every
+ key can also come from the environment as `BANANADS_<KEY>` (dots become underscores, upper case:
+ `BANANADS_WIFI_DNS=altwfc`), which wins over the file, and from `--set key=value`, which wins over both.
+ 
+@@ -112,7 +113,7 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `resume.on_quit` | `on` | save the resume state when the game is quit (`SIGUSR1` to the kms frontend saves it either way) |
+ | `resume.on_start` | `on` | load it when the game starts |
+ | `firmware.nickname` | `BananaDS` | the DS's user name (10 characters at most; games and WFC show it) |
+-| `firmware.language` | the firmware's | 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish |
++| `firmware.language` | the firmware's | 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 Chinese, 7 Korean (`-1` leaves the firmware's own language; only 0-7 apply) |
+ | `console` | `auto` | the console: `auto` a DSi for a game only a DSi plays (unit code 3 in its header: DSiWare, DSi-only cartridges), a DS for the rest (DSi-enhanced games play as on a DS); `ds`; `dsi` |
+ | `bios` | `/data/bios` (`$BANANADS_BIOS`) | the folder of the BIOS files below (none is needed for a DS game) |
+ | `dsi.bios9`, `dsi.bios7` | `<bios>/dsi_bios9.bin`, `<bios>/dsi_bios7.bin` | the DSi's own BIOS (64 KB each, both or neither): with them a DSi game runs on them, else on melonDS's free DSi BIOS. Found in any case (a dump's `DSI_bios9.bin`), under the other names dumps and emulators use (`bios9i.bin`, `biosdsi9.rom`; the same for 7), in `<bios>` or a folder inside it (`<bios>/DSi BIOS/`). Without the user's NAND, the DSi's region and languages are the game's own (its game code's last letter) |
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 0416be0..481ac5e 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -986,7 +986,7 @@ static bool wifi_on_wfc(NDS* nds) {
+ void Emu::lan_conf_set(const char* value) {
+     if (!value || !value[0]) return;
+     const char* data = getenv("BANANADS_DATA");
+-    const std::string path = std::string(data && *data ? data : "/data/bananads") + "/bananads.conf";
++    const std::string path = std::string(data && *data ? data : ".") + "/bananads.conf";
+     std::ifstream in(path);
+     std::string out, line;
+     bool done = false;
+@@ -2124,7 +2124,7 @@ bool Emu::load_rom(const std::string& path) {
+ #endif
+ 
+     auto& hdr = args.Firmware.GetHeader();
+-    // the DS's MAC (wifi_mac(): from /etc/machine-id, one per handheld; in the user's firmware too), and the Nintendo
++    // the DS's MAC (wifi_mac(): from the persisted ds-mac-id, one per handheld; in the user's firmware too), and the Nintendo
+     // WFC settings the game saved last time (wifi.wfc_settings, melonDS's wfcsettings.bin): without them the game
+     // makes a new WFC ID (a new friend code) at the first connection of every session
+     {
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 8fbced3..8c2d482 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -1078,36 +1078,24 @@ struct FbFrontend {
+         return false;
+     }
+ 
+-    // muOS' user brightness setting (MUOS_CONF_GLOBAL/settings/general/brightness), written the way
+-    // its SET_VAR_DIRECT does (tmp file + rename, no newline); a no-op where muOS is not (BananaOS).
+-    void persist_brightness(int param) {
+-        if (param < 1 || param > 255) return;  // (no valid level: write nothing)
+-        const char* dir = "/opt/muos/config/settings/general";
+-        struct stat st {};
+-        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+-        char tmp[256];
+-        snprintf(tmp, sizeof tmp, "%s/brightness.tmp.%d", dir, (int)getpid());
+-        if (write_text_file(tmp, std::to_string(param))) {
+-            char dst[256];
+-            snprintf(dst, sizeof dst, "%s/brightness", dir);
+-            if (rename(tmp, dst) != 0) unlink(tmp);
+-            else Log(LogLevel::Info, "[fbdev] brightness %d persisted to muOS settings\n", param);
+-        }
+-    }
++    // (PARTY-035) muOS's settings/general/brightness is the OS's file and is never written: the level set here
++    // applies to the panel at once (dispdbg / sysfs above).
+ 
++    static std::string data_dir() {
++        const char* data = getenv("BANANADS_DATA");
++        return data && *data ? data : ".";
++    }
+     // kms.hud (Party's HUD row, key=hud): Pixelado's HUD in the corner in place of the counter, saved as kms.hud
+     void set_hud(bool on) {
+         hud_on = on;
+         bmenu_hud(on);
+-        const char* data = getenv("BANANADS_DATA");
+-        set_conf_key(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", "kms.hud", on ? "on" : "off");
++        set_conf_key(data_dir() + "/bananads.conf", "kms.hud", on ? "on" : "off");
+         Log(LogLevel::Info, "[fbdev] HUD %s\n", on ? "on" : "off");
+     }
+-    // kms.fps, saved as BananaOS saves it (<BANANADS_DATA>/bananads.conf): this game's counter and the next one's
++    // kms.fps, saved as kms.fps in Party's own DS config: this game's counter and the next one's
+     void set_fps(bool on) {
+         fps_on = on;
+-        const char* data = getenv("BANANADS_DATA");
+-        set_conf_key(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", "kms.fps", on ? "on" : "off");
++        set_conf_key(data_dir() + "/bananads.conf", "kms.fps", on ? "on" : "off");
+         Log(LogLevel::Info, "[fbdev] FPS counter %s\n", on ? "on" : "off");
+     }
+ 
+@@ -1318,19 +1306,15 @@ struct FbFrontend {
+             return r;
+         }
+         void opts_close() override {
+-            // The brightness persists like the volume: written to muOS's own user setting
+-            // (settings/general/brightness, the same file its SET_VAR writes, tmp+rename) so muOS
+-            // reapplies the new level itself from then on. Nothing of muOS' is patched: this is the
+-            // file its own settings write. The volume stays where the player left it, unless it was
+-            // left at 0: then the level from before the menu comes back (0% persisted in the mixer
+-            // would mute every later app).
++            // The volume stays where the player left it, unless it was left at 0: then the level from before the
++            // menu comes back (0% persisted in the mixer would mute every later app). (PARTY-035) the brightness
++            // set here applies to the panel at once; muOS's own brightness setting is the OS's file and is never
++            // written.
+             if (f->vol_pct == 0 && f->vol_saved_pct > 0) {
+                 f->vol_pct = f->vol_saved_pct;
+                 f->mixer_write_pct(f->vol_pct);
+                 bmenu_ext_set("volume", f->vol_pct);
+             }
+-            if (f->bri_cur_param >= 0 && f->bri_cur_param != f->bri_saved_param)
+-                f->persist_brightness(f->bri_cur_param);
+             f->bri_cur_param = -1;
+             f->bri_saved_param = -1;
+             bmenu_ext_close();
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 004aed0..67c685a 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -1742,12 +1742,14 @@ static std::vector<InputDev> open_inputs(const std::string& touch_name) {
+     return devs;
+ }
+ 
+-// ---- F + SELECT: the DS's screens on the other panels, remembered for each game in <BANANADS_DATA>/swapped.txt (one
+-// game's file name a line) ----
+-static std::string swap_file() {
++// Party's own data folder (BANANADS_DATA, set by the app; no OS default, PARTY-035)
++static const char* kms_data_dir() {
+     const char* data = getenv("BANANADS_DATA");
+-    return std::string(data && *data ? data : "/data/bananads") + "/swapped.txt";
++    return data && *data ? data : ".";
+ }
++// ---- F + SELECT: the DS's screens on the other panels, remembered for each game in <BANANADS_DATA>/swapped.txt (one
++// game's file name a line) ----
++static std::string swap_file() { return std::string(kms_data_dir()) + "/swapped.txt"; }
+ static std::string rom_base(const std::string& rom) { return rom.substr(rom.rfind('/') + 1); }
+ static bool swap_remembered(const std::string& rom) {
+     std::ifstream f(swap_file());
+@@ -2092,7 +2094,7 @@ static void opts_init(const Config& cfg, Display& dp) {
+     MenuOpts& o = g_opts;
+     o.shaders = {"none"};
+     const char* dir = getenv("DSFLIP_SHADER_DIR");
+-    std::string d = dir && *dir ? dir : "/usr/lib/superdrastic/shaders";
++    std::string d = dir && *dir ? dir : std::string(kms_data_dir()) + "/shaders";
+     glob_t g;
+     if (glob((d + "/*.frag").c_str(), 0, nullptr, &g) == 0)
+         for (size_t i = 0; i < g.gl_pathc; i++) {
+@@ -2124,8 +2126,7 @@ static void live_opt(const char* key, const std::string& v) {
+     if (getenv(env.c_str())) setenv(env.c_str(), v.c_str(), 1);
+ }
+ static void save_opt(const char* key, const std::string& v) {
+-    const char* data = getenv("BANANADS_DATA");
+-    set_kv(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", key, v, " = ");
++    set_kv(std::string(kms_data_dir()) + "/bananads.conf", key, v, " = ");
+     live_opt(key, v);
+ }
+ // Pixelado's HUD (Party's HUD row, key=hud): saved as kms.hud, for this game and the next ones
+@@ -2167,9 +2168,9 @@ static void mh_opt_set(void* c, int i, int v) {
+             h->dp->shader_req = g_opts.shaders[v];
+             h->dp->shader_req_set = true;
+         }
+-        // the same choice as Settings > Nintendo DS > Shader (both emulators read it from there)
+-        set_kv("/data/banana/superdrastic.conf", "DSFLIP_SHADER", g_opts.shaders[v], "=");
+-        live_opt("kms.shader", g_opts.shaders[v]);  // (this process: the next game opens with it)
++        /* (PARTY-035) BananaOS's /data/banana/superdrastic.conf is the OS app's and is never written; the choice
++         * stays in Party's own DS config (kms.shader), for this game and the next ones */
++        live_opt("kms.shader", g_opts.shaders[v]);
+     } else if (i == 2) {
+         g_opts.fps = v != 0;
+         save_opt("kms.fps", v ? "on" : "off");
+@@ -2361,10 +2362,11 @@ int run_kms(Emu& emu, const Config& cfg) {
+     // a parse) read on a thread of their own while the panels open: ~50 ms on the game's way to its first picture
+     // otherwise. Taken (joined) where the menu gets them, before the emulator's thread starts.
+     std::thread cheats_load([&emu, &cfg] {
+-        const char* data = getenv("BANANADS_DATA");
+-        g_cheats.load(emu.game(), cfg.str("cheats.dir", std::string(data && *data ? data : "/data/bananads") + "/cheats"),
+-                      {cfg.str("cheats.retroarch_dir", "/data/retroarch/retroarch/cheats/Nintendo - Nintendo DS"),
+-                       cfg.str("cheats.system_dir", "/usr/share/libretro/cheats/Nintendo - Nintendo DS")});
++        /* Party's own cheats folder only: no RetroArch or OS collection fallback (PARTY-035) */
++        std::vector<std::string> cht_dirs;
++        if (!cfg.str("cheats.retroarch_dir", "").empty()) cht_dirs.push_back(cfg.str("cheats.retroarch_dir", ""));
++        if (!cfg.str("cheats.system_dir", "").empty()) cht_dirs.push_back(cfg.str("cheats.system_dir", ""));
++        g_cheats.load(emu.game(), cfg.str("cheats.dir", std::string(kms_data_dir()) + "/cheats"), cht_dirs);
+     });
+     struct CheatsJoin {
+         std::thread& t;
+@@ -2474,7 +2476,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+     Alsa* snd = alsa_start(emu, cfg);
+     start_mark("alsa");
+ #endif
+-    dp.shot_dir = cfg.str("screenshot.dir", "/data/screenshots");  // F + L2's PNGs (RetroArch's go there too)
++    dp.shot_dir = cfg.str("screenshot.dir", std::string(kms_data_dir()) + "/screenshots");  // F + L2's PNGs, Party's own folder
+     dp.shot_game = emu.game();
+     GovFeed feed;
+     feed.scale = emu.scale();
+diff --git a/bananads/src/main.cpp b/bananads/src/main.cpp
+index 2b19c5b..42b11f3 100644
+--- a/bananads/src/main.cpp
++++ b/bananads/src/main.cpp
+@@ -1,6 +1,6 @@
+ // bananads [options] <game.nds>
+-//   --config <file>     settings file (default: $BANANADS_DATA/bananads.conf, BANANADS_DATA defaults to
+-//                       /storage/.config/bananads when that exists, else the current directory)
++//   --config <file>     settings file (default: $BANANADS_DATA/bananads.conf, BANANADS_DATA defaults to the
++//                       current directory; Party's app sets it to its own userdata/ds)
+ //   --set key=value     one setting, over the file and the environment's BANANADS_* (repeatable)
+ //   --frontend <name>   kms (the handheld's panels: the default without a display server), sdl (a desktop window),
+ //                       headless (benchmark/tests)
+@@ -99,10 +99,7 @@ int main(int argc, char** argv) {
+         return 2;
+     }
+ 
+-    if (!getenv("BANANADS_DATA")) {
+-        struct stat st;
+-        setenv("BANANADS_DATA", stat("/storage/.config/bananads", &st) == 0 ? "/storage/.config/bananads" : ".", 0);
+-    }
++    if (!getenv("BANANADS_DATA")) setenv("BANANADS_DATA", ".", 0);  // (PARTY-035: no OS config folder)
+     if (conf.empty()) conf = std::string(getenv("BANANADS_DATA")) + "/bananads.conf";
+     cfg.load_file(conf);
+     for (auto& s : sets)
+diff --git a/bananads/src/wifi.cpp b/bananads/src/wifi.cpp
+index 788347d..6238433 100644
+--- a/bananads/src/wifi.cpp
++++ b/bananads/src/wifi.cpp
+@@ -49,13 +49,12 @@ std::array<uint8_t, 6> wifi_mac_from_id(const std::string& id) {
+ }
+ 
+ std::array<uint8_t, 6> wifi_mac() {
+-    // One stable source, in order:
+-    //  1. /etc/machine-id (BananaOS: unchanged behaviour, existing identities keep working).
+-    //  2. The id persisted in our own data folder (ds-mac-id), once created it always wins, so the
++    // One stable source, in order (PARTY-035: no /etc/machine-id read; the app migrates the old identity once):
++    //  1. The id persisted in our own data folder (ds-mac-id), once created it always wins, so the
+     //     MAC can never drift between boots (a wlan that is absent or renamed at first boot used to
+     //     move the identity to the random fallback and back).
+-    //  3. This handheld's wireless MAC (muOS has no machine-id), persisted into ds-mac-id at once.
+-    //  4. A random id persisted the same way. Only if the folder is unwritable do we fall back to a
++    //  2. This handheld's wireless MAC, persisted into ds-mac-id at once.
++    //  3. A random id persisted the same way. Only if the folder is unwritable do we fall back to a
+     //     per-boot derivation, with a warning: never write into the working directory.
+     const char* data_env = getenv("BANANADS_DATA");
+     const bool have_data_dir = data_env && *data_env && strcmp(data_env, ".") != 0;
+@@ -67,12 +66,6 @@ std::array<uint8_t, 6> wifi_mac() {
+         std::getline(f, id);
+         return id;
+     };
+-    {
+-        std::ifstream f("/etc/machine-id");
+-        std::string id;
+-        std::getline(f, id);
+-        if (!id.empty()) return wifi_mac_from_id(id);
+-    }
+     if (std::string id = persisted_id(); !id.empty()) return wifi_mac_from_id(id);
+     std::string seed;
+     for (const char* dev : {"wlan0", "wlan1"}) {
+@@ -303,7 +296,7 @@ static uint64_t mono_ms() {
+ DirectLink::DirectLink(std::string script, int channel) : script_(std::move(script)), channel_(channel) {
+     const char* d = getenv("BANANA_LINK_DIR");
+     const char* r = getenv("BANANA_LINK_RUN");
+-    dir_ = d && *d ? d : std::string(r && *r ? r : "/run/banana") + "/wifi-link";
++    dir_ = d && *d ? d : std::string(r && *r ? r : "/run/pixelado-core") + "/wifi-link";
+     thr_ = std::thread([this] { worker(); });
+ }
+ 
+diff --git a/bananads/src/wifi.h b/bananads/src/wifi.h
+index 524e45f..22a6621 100644
+--- a/bananads/src/wifi.h
++++ b/bananads/src/wifi.h
+@@ -12,7 +12,7 @@
+ //   system   the handheld's own resolver (melonDS's default: no WFC revival)
+ // WfcDns forwards the DS's DNS queries to that server and hands the answers back as if from slirp's DNS.
+ //
+-// Each handheld gets its own MAC (Nintendo's 00:09:BF prefix, the rest from /etc/machine-id): WFC servers tell
++// Each handheld gets its own MAC (Nintendo's 00:09:BF prefix, the rest from the persisted ds-mac-id): WFC servers tell
+ // players apart by MAC, and DraStic's firmware gives every device 00:01:02:03:04:05.
+ #pragma once
+ #include <array>
+@@ -39,7 +39,7 @@ uint32_t wfc_dns_address(const std::string& name);
+ 
+ // 00:09:BF:xx:yy:zz from the given machine id (a hex string); a fixed fallback when it is empty.
+ std::array<uint8_t, 6> wifi_mac_from_id(const std::string& machine_id);
+-std::array<uint8_t, 6> wifi_mac();  // from /etc/machine-id
++std::array<uint8_t, 6> wifi_mac();  // from ds-mac-id (or the handheld's wlan MAC once)
+ 
+ std::string format_mac(const std::array<uint8_t, 6>& m);  // "00:09:bf:12:34:56"
+ // the file replaced whole or not at all: path.tmp written, fsynced, renamed over path, the folder fsynced
+@@ -123,7 +123,7 @@ private:
+     void worker();
+     void set(const Status& s);
+     std::string script_;
+-    std::string dir_;  // the script's state dir (BANANA_LINK_DIR, as the script has it: /run/banana/wifi-link)
++    std::string dir_;  // the script's state dir (BANANA_LINK_DIR; default /run/pixelado-core/wifi-link)
+     int channel_ = 0;
+     mutable std::mutex mu_;
+     std::condition_variable cv_;
