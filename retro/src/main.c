@@ -82,6 +82,14 @@ static px_card g_card_shown;
 static int g_card_valid;
 static char g_pause_line[64];
 static int g_paused_ui;
+static int g_live;   /* the live menu: Party has the screen while the game keeps running (PA-GAME-016) */
+
+/* an active room session: the room's host/guest link is up (a solo game keeps the paused menu) */
+static int session_active(void)
+{
+    const int st = px_link_state();
+    return g_role != 0 && (st == PX_LINK_LISTENING || st == PX_LINK_CONNECTED);
+}
 
 static void on_signal(int s) { (void)s; g_stop = 1; }
 
@@ -497,7 +505,7 @@ int main(int argc, char **argv)
     fps = px_core_fps();
 
     if (party_fd && *party_fd) {
-        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen", g_title, 0, gid))
+        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen,live-menu", g_title, 0, gid))
             px_log("[party] on Party's channel (fd %s)", party_fd);
         else
             px_log("[party] fd %s is no channel: our own pause", party_fd);
@@ -544,12 +552,51 @@ int main(int argc, char **argv)
         px_link_service(1);
         room_track();
         if (px_room_poll()) { rc = RC_END; break; }
+        if (g_live) {
+            const int lr = px_party_live_poll(&g_host);
+            if (lr == PX_PARTY_LIVE_GIVEN) {
+                g_live = 0;
+                px_input_neutral(0);
+                px_input_regain();
+                px_audio_duck(1.0f);
+                px_log("[menu] live menu closed (frame %lld)", g_frame);
+            } else if (lr == PX_PARTY_LIVE_QUIT) {
+                g_live = 0;
+                px_input_neutral(0);
+                px_audio_duck(1.0f);
+                rc = px_room_ended() ? RC_END : RC_QUIT;
+                break;
+            } else if (lr == PX_PARTY_LIVE_LOST) {
+                g_live = 0;
+                px_input_neutral(0);
+                px_input_regain();
+                px_audio_duck(1.0f);
+                px_log("[menu] live menu failed (frame %lld): our own pause", g_frame);
+                if (pause_group(1)) {
+                    rc = px_room_ended() ? RC_END : RC_QUIT;
+                    break;
+                }
+                next = px_now_us();
+                continue;
+            }
+        } else if (px_party_up()) {
+            px_party_poll(&g_host);   /* (the channel read every frame; nothing waits to be read) */
+        }
         px_input_poll(g_frame);
         if (px_input_quit()) { rc = RC_QUIT; break; }
         if (frames >= 0 && g_frame >= frames) break;
         menu = px_input_menu();
         others = px_link_holders(names, sizeof names);
-        if (menu || others) {
+        if (!g_live && menu && session_active() && px_party_up()) {
+            if (px_party_live_begin(&g_host)) {
+                g_live = 1;
+                px_input_neutral(1);
+                px_audio_duck(0.35f);
+                px_log("[menu] live menu: Party has the screen, the game goes on (frame %lld)", g_frame);
+                menu = 0;
+            }
+        }
+        if (!g_live && (menu || others)) {
             if (pause_group(menu)) {
                 rc = px_room_ended() ? RC_END : RC_QUIT;
                 break;

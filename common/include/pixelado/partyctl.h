@@ -80,6 +80,26 @@ typedef enum px_party_menu_result {
  * screen). Blocks the caller while Party has the screen. */
 px_party_menu_result px_party_menu(const px_party_host *h, int ours);
 
+/* the channel between handovers: reads what Party sent without blocking (answering PING, doing SOUND and any CMD),
+ * so nothing is left unread while a game runs. Call it once a frame: 1 the channel is up; 0 there is none or Party
+ * closed it */
+int px_party_poll(const px_party_host *h);
+
+/* The live menu (caps=live-menu, PA-GAME-016): in an active room session the player's menu does not pause the game.
+ * Party draws its menu while the core keeps running behind it with neutral input and its audio ducked; no HOLD of
+ * the group is asked for. live_begin writes the frame, says OPT/LAN and sends SCREEN state=released reason=menu
+ * live=1, returning at once (1: live; 0: no channel, no frame, or Party gone). Call live_poll once a frame; it never
+ * blocks:
+ *   0 still live (Party has the screen; keep emulating with neutral input and the audio ducked)
+ *   1 Party gave the screen back: the screen is back, repainted and SCREEN state=taken sent; restore input and audio
+ *   2 the player quit in Party's menu: Party keeps the screen; the core quits
+ *  -1 Party failed or went away: the screen was taken back and repainted; restore input and audio, then open the
+ *     core's own menu (the blocking pause) */
+enum { PX_PARTY_LIVE_STILL = 0, PX_PARTY_LIVE_GIVEN = 1, PX_PARTY_LIVE_QUIT = 2, PX_PARTY_LIVE_LOST = -1 };
+int px_party_live_begin(const px_party_host *h);
+int px_party_live_poll(const px_party_host *h);
+int px_party_live_active(void);
+
 /* the PXF1 frame (exposed for tests): header size and the fourcc of its pixels */
 #define PX_PXF1_HEADER 128
 #define PX_FOURCC_XR24 0x34325258u

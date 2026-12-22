@@ -42,6 +42,7 @@
 #endif
 
 static int g_kms;                 /* 1: kms, 0: null */
+static int g_ceded;               /* Party has the screen: no present until it gives it back */
 #ifdef PX_HAVE_FBDEV
 static int g_fbdev;               /* 1: fbdev (muOS) */
 #endif
@@ -735,6 +736,7 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
         px_log("[video] the game is %dx%d, shown %dx%d at %d,%d (%s)", w, h, g_ow, g_oh, g_ox, g_oy, g_scale_fit ? "fit" : "integer");
     }
     for (y = 0; y < h; y++) memcpy(g_frame + (size_t)y * (size_t)w, src + (size_t)y * (size_t)pitch, (size_t)w * 2);
+    if (g_ceded) return;   /* (the live menu: the game keeps its frames, Party's menu is on the panels) */
     if (pr.up) {   /* muOS (and the null test): hand the frame over and go on; the presenter drops it if it is behind */
         pr_lock();
         if (pr.slot) {
@@ -770,6 +772,7 @@ px_canvas *px_video_card(void) { return &g_card; }
 
 void px_video_card_commit(void)
 {
+    if (g_ceded) return;
 #ifdef PX_HAVE_KMS
     if (g_kms && g_npanels == 2 && cbuf.map) {
         int y;
@@ -781,6 +784,7 @@ void px_video_card_commit(void)
 
 void px_video_service(void)
 {
+    if (g_ceded) return;
 #ifdef PX_HAVE_KMS
     if (g_kms) {
         k_events(0);
@@ -822,7 +826,9 @@ int px_video_drop_master(void)
 #ifdef PX_HAVE_KMS
     if (g_kms) {
         if (k_pend >= 0) k_events(50);   /* (the last flip done first: Party copies what is on screen) */
-        return drmDropMaster(kfd) == 0;
+        if (drmDropMaster(kfd) != 0) return 0;
+        g_ceded = 1;
+        return 1;
     }
 #endif
 #ifdef PX_HAVE_FBDEV
@@ -830,27 +836,35 @@ int px_video_drop_master(void)
         pr_lock_idle();    /* Party draws on the panel while it has the screen: no present from now on */
         pr.dropped = 1;
         pr_unlock();
+        g_ceded = 1;
         return 1;
     }
 #endif
+    g_ceded = 1;
     return 1;
 }
 
 int px_video_take_master(int ms)
 {
 #ifdef PX_HAVE_KMS
-    if (g_kms) return kms_take(ms);
+    if (g_kms) {
+        if (!kms_take(ms)) return 0;
+        g_ceded = 0;
+        return 1;
+    }
 #endif
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
         pr_lock();
         pr.dropped = 0;
+        g_ceded = 0;
         pthread_cond_signal(&pr_cv);
         pr_unlock();
         return 1;
     }
 #endif
     (void)ms;
+    g_ceded = 0;
     return 1;
 }
 

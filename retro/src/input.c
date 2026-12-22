@@ -28,7 +28,7 @@
 #define J(id) (1u << RETRO_DEVICE_ID_JOYPAD_##id)
 
 static uint32_t g_pad, g_pressed_edges;
-static int g_menu_ev, g_quit_ev;
+static int g_menu_ev, g_quit_ev, g_neutral;
 
 /* ---- script ---- */
 typedef struct sev {
@@ -279,20 +279,29 @@ void px_input_poll(long long frame)
     (void)frame;
 }
 
-uint32_t px_input_pad(void) { return g_pad; }
+uint32_t px_input_pad(void) { return g_neutral ? 0 : g_pad; }
 
 int px_input_menu(void)
 {
     const int e = g_menu_ev;
     g_menu_ev = 0;
-    return e;
+    return g_neutral ? 0 : e;
 }
 
 int px_input_quit(void)
 {
     const int e = g_quit_ev;
     g_quit_ev = 0;
-    return e;
+    return g_neutral ? 0 : e;
+}
+
+void px_input_neutral(int on)
+{
+    g_neutral = on ? 1 : 0;
+    if (g_neutral) {
+        g_menu_ev = g_quit_ev = 0;
+        g_pressed_edges = 0;
+    }
 }
 
 int px_input_menu_held_ms(void)
@@ -329,5 +338,5 @@ int px_input_any_pressed(uint32_t mask)
 {
     const uint32_t e = g_pressed_edges & mask;
     g_pressed_edges &= ~mask;
-    return e != 0;
+    return g_neutral ? 0 : e != 0;
 }

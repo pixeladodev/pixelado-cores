@@ -80,7 +80,8 @@ void px_audio_close(void);
 void px_audio_write(const int16_t *stereo, size_t frames);
 int px_audio_fill_ms(void);       /* how much is queued, -1: unknown */
 void px_audio_pause(int on);      /* paused: nothing written, the device kept */
-void px_audio_sfx(const int16_t *stereo, size_t frames, int rate);   /* a menu sound, while paused */
+void px_audio_duck(float gain);   /* the game's sound at this gain (0..1, default 1): lowered under the live menu */
+void px_audio_sfx(const int16_t *stereo, size_t frames, int rate);   /* a menu sound, mixed over the game or paused */
 int px_audio_rate(void);
 
 /* ---- input ---- */
@@ -92,6 +93,7 @@ int px_input_menu(void);               /* 1 once: a menu button let go (pressed 
 int px_input_quit(void);               /* 1 once: F + Start */
 int px_input_menu_held_ms(void);       /* a menu button held now, ms */
 void px_input_regain(void);            /* the screen came back: keys down ignored until let go, menu keys quiet 250 ms */
+void px_input_neutral(int on);         /* the game sees no buttons (the live menu: Party has the screen) */
 int px_input_any_pressed(uint32_t mask);   /* 1 once per press of one of these pad bits (the own pause card) */
 
 /* ---- link.c: the libretro netpacket interface over TCP between the handhelds ---- */

@@ -40,14 +40,14 @@ Lines of `VERB key=value ...`, one per `\n`, values with the bytes under 0x21, `
 
 | Message | Direction | What |
 |---|---|---|
-| `HELLO role=engine engine=<sys> proto=1 pid= caps=pause-own,screen resume= gid= title=` | core → Party | who it is, the game's name |
+| `HELLO role=engine engine=<sys> proto=1 pid= caps=pause-own,screen,live-menu resume= gid= title=` | core → Party | who it is, the game's name (an old core has no `live-menu` cap) |
 | `OPT key=volume\|brightness type=int value= min= max=`, `OPT key=fps type=bool value=`, `OPT key=screen.scale type=enum value=0\|1 choices=integer,fit` (the retro cores), `OPTS_END` | core → Party | the settings Party's menu shows |
 | `LAN have= mode= state= np= max= lock= addr= msg= ...`, `LANP name= host= me= ping= hold=`, `LAN_END` | core → Party | the multiplayer session, for the menu's card and its multiplayer page |
 | `HOLD n= names=` | core → Party | who holds the group's pause (names separated by `\n`) |
-| `SCREEN state=released reason=menu\|hold seq=` (+ the frame's fd) | core → Party | the screen let go of |
+| `SCREEN state=released reason=menu\|hold [live=1] seq=` (+ the frame's fd) | core → Party | the screen let go of; `live=1` (with `reason=menu`) is the live menu below |
 | `SCREEN state=taken\|failed\|give\|want` | both | the handover (below) |
 | `CMD op=set key= value=`, `CMD op=lan mode= players= addr=`, `CMD op=quit`, `CMD op=resume` | Party → core | what the player chose; answered `OK op=…` or `ERR op=… msg=…` |
-| `HOLD state=on\|off` | Party → core | the player opened (or closed) Party's menu while Party already had the screen |
+| `HOLD state=on\|off` | Party → core | the player opened (or closed) Party's menu while Party already had the screen (never in a live menu) |
 | `SOUND id=move\|select\|back` | Party → core | the menu's sounds, on the core's audio device |
 | `PING t=` / `PONG t=` | both | every 2 s while Party has the screen |
 
@@ -68,6 +68,20 @@ Lines of `VERB key=value ...`, one per `\n`, values with the bytes under 0x21, `
 
 On Android there is no DRM: the core draws into a `Surface` Party lends it, from a process of its own, with the same
 lines over a socket.
+
+## The live menu (PA-GAME-016)
+
+In an active room session (the room's host/guest link is up, or the DS core's local wireless session is on) the
+player's own menu does not pause the game. The core offers `caps=live-menu`, writes the frame and sends
+`SCREEN state=released reason=menu live=1` **without** a `HOLD` line; Party takes the screen and draws its menu as
+usual. The core keeps emulating at its own rate with neutral input (the game sees no buttons) and its audio ducked,
+and its network link keeps running. `px_party_live_poll()` (or the C++ `party_live_poll()`) is called once a frame
+and never blocks: Party's `CMD`/`SOUND`/`PING` are done as in the paused menu. When Party closes the menu it sends
+`SCREEN state=give`; the core takes the screen back, repaints, answers `SCREEN state=taken`, and restores input and
+audio. A quit from Party's menu is `CMD op=quit`; `SCREEN failed` or a silent Party falls back to the core's own
+paused menu. A core without `caps=live-menu` (or a solo game) keeps the paused handover and the group's pause above.
+`px_party_poll()` reads the channel without blocking between handovers, so `SOUND`, `PING` and future lines are
+never left unread while a game runs.
 
 ## The group's pause
 

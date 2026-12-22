@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Two cores as Pixelado Party runs them, each with a scripted Party (its channel on a socketpair, as --party-fd) and a
-scripted room (its local socket, as --room-ctl): the host opens its menu, the guest's Party gets the screen with
-reason=hold and the host's name, then the screen back when the host closes it; the host quits from Party's menu
-(CMD op=quit) and the room ends the guest's game (END, exit code 10). The fake core: no emulator, no display.
+scripted room (its local socket, as --room-ctl): in the room session the host's menu is live (the game keeps running,
+no HOLD, the screen released with live=1) so the guest's Party never gets a wait screen; Party gives the screen back
+and the host quits from its menu (CMD op=quit); the room ends the guest's game (END, exit code 10). The fake core: no
+emulator, no display.
     python3 tests/party_room.py build/pixelado-core-fake
 """
 import array
@@ -89,10 +90,13 @@ def frame_ok(fd):
 
 def host_party(p):
     hello = p.wait_for("HELLO")
-    p.events.append("hello %s" % (hello or {}).get("engine"))
+    p.events.append("hello %s" % (hello or {}).get("engine", "").split(",")[0])
     rel = p.wait_for("SCREEN", "released")
     p.events.append("released %s" % (rel or {}).get("reason"))
+    p.events.append("live %s" % (rel or {}).get("live"))
     p.events.append("frame %s" % (bool(p.fds) and frame_ok(p.fds[0])))
+    lan = [s for s in p.lines if s.startswith("LANP ")]
+    p.events.append("lanp %d" % len(lan))
     p.send("SCREEN state=taken")
     p.send("CMD op=set key=fps value=1")
     ok = p.wait_for("OK")
@@ -104,9 +108,10 @@ def host_party(p):
     p.send("SCREEN state=give")
     tk = p.wait_for("SCREEN", "taken")
     p.events.append("taken %s" % (tk is not None))
-    # the second menu: quit from it
+    # the second menu: live too; quit from it
     rel = p.wait_for("SCREEN", "released")
     p.events.append("released2 %s" % (rel or {}).get("reason"))
+    p.events.append("live2 %s" % (rel or {}).get("live"))
     p.send("SCREEN state=taken")
     p.send("CMD op=quit")
     ok = p.wait_for("OK")
@@ -115,19 +120,13 @@ def host_party(p):
 
 def guest_party(p):
     p.wait_for("HELLO")
-    rel = p.wait_for("SCREEN", "released")
+    # the host's live menu never holds the group: no screen release here, and no HOLD line
+    rel = p.wait_for("SCREEN", "released", timeout=6)
     p.events.append("released %s" % (rel or {}).get("reason"))
-    p.send("SCREEN state=taken")
-    # the HOLD line with the host's name came before the release
     holds = [s for s in p.lines if s.startswith("HOLD ")]
     p.events.append("hold %s" % (holds[-1] if holds else None))
     lan = [s for s in p.lines if s.startswith("LANP ")]
     p.events.append("lanp %d" % len(lan))
-    want = p.wait_for("SCREEN", "want", timeout=10)
-    p.events.append("want %s" % (want is not None))
-    p.send("SCREEN state=give")
-    tk = p.wait_for("SCREEN", "taken")
-    p.events.append("taken %s" % (tk is not None))
 
 
 class Room(threading.Thread):
@@ -180,7 +179,9 @@ def main():
         rom = os.path.join(t, "game.bin")
         open(rom, "w").close()
         with open(os.path.join(t, "host.script"), "w") as f:
-            f.write("100 menu\n260 menu\n")
+            # A during the live menu (frames 120-129: the game must not see it), then A after give (frames 220-229:
+            # the game must see it again), then the second menu
+            f.write("100 menu\n120 a\n130 -\n220 a\n230 -\n260 menu\n")
         common = ["--video", "null", "--audio", "null", "--room-port", str(port), "--frames", "2000"]
         hp, hparty, hroom = start(common + ["--room", "host", "--room-players", "2", "--nickname", "Ana",
                                             "--input", "script:" + os.path.join(t, "host.script"),
@@ -201,18 +202,28 @@ def main():
         print("--- host party", hparty.events, "\n--- guest party", gparty.events)
         print("--- host room", hroom.lines, "\n--- guest room", groom.lines)
         print("---")
-        check("host: HELLO engine=fake", "hello fake" in hparty.events)
-        check("host: its menu released the screen (reason=menu)", "released menu" in hparty.events)
+        check("host: HELLO engine=fake", any(e.startswith("hello fake") for e in hparty.events))
+        check("host: its menu released the screen (reason=menu, live=1)",
+              "released menu" in hparty.events and "live 1" in hparty.events)
         check("host: the PXF1 frame came with it", "frame True" in hparty.events)
         check("host: CMD op=set answered", "ok set" in hparty.events)
         check("host: CMD op=set key=screen.scale answered", "scale screen.scale" in hparty.events)
         check("host: the screen taken back after give", "taken True" in hparty.events)
+        check("host: the second menu was live too", "released2 menu" in hparty.events and "live2 1" in hparty.events)
         check("host: quit from Party's menu, exit 0", "ok quit" in hparty.events and hrc == 0)
-        check("guest: released with reason=hold", "released hold" in gparty.events)
-        check("guest: HOLD names the host", any(e.startswith("hold HOLD n=1 names=Ana") for e in gparty.events))
-        check("guest: LAN lines with both players", "lanp 2" in gparty.events)
-        check("guest: SCREEN want once the host closed its menu", "want True" in gparty.events)
-        check("guest: the screen taken back", "taken True" in gparty.events)
+        hlog = open(os.path.join(t, "host.log")).read()
+        glog = open(os.path.join(t, "guest.log")).read()
+        check("host: its menu was live (the game went on behind it)", "[menu] live menu" in hlog)
+        check("host: LAN lines with both players", "lanp 2" in hparty.events)
+        check("guest: the host's live menu never released its screen", "released None" in gparty.events)
+        check("guest: no HOLD line came", "hold None" in gparty.events)
+        check("guest: its game kept going while the host had the menu", "[menu] live menu" in hlog and "[pause]" not in glog)
+        # input neutral while Party has the screen, real again after give
+        give = [int(x.split("(frame ")[1].rstrip(")")) for x in hlog.splitlines() if "[menu] live menu closed (frame " in x]
+        a_on = [int(x.rsplit("fake: a=1 at ", 1)[1]) for x in hlog.splitlines() if "[core] fake: a=1 at " in x]
+        check("live menu: input is neutral while Party has the screen",
+              len(give) == 1 and not any(f < give[0] for f in a_on))
+        check("live menu: give brings real input back", len(give) == 1 and any(f >= give[0] for f in a_on))
         check("guest: END from the room, exit 10", grc == 10)
         check("rooms: HELLO engine=gba-style, SESSION listening / connected",
               any(l.startswith("SESSION state=listening") for l in hroom.lines)

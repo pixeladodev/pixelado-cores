@@ -1,0 +1,448 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the live menu keeps the game and its network running behind Party's menu (PARTY-048)
+
+In an active local wireless session (emu.mp_active) the player's own menu no longer pauses the emulator: the
+core offers caps=live-menu, sends SCREEN state=released reason=menu live=1 with no HOLD, keeps running with
+neutral input and its sound ducked (alsa_duck 0.35, menu sounds mixed over it by alsa_ui_*), and takes the
+screen back on SCREEN state=give. The live poll never blocks, drains the engine's own input while Party has the
+screen and falls back to the paused menu when Party fails or is silent. fbdev wires the menu sounds to its ALSA
+output now that they play over a running game. party_poll handles CMD/SOUND/PING between handovers. Solo play
+keeps the paused menu.
+
+Product decision (2026-12-22): PA-GAME-016.
+---
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 8c2d482..2bb692b 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -695,6 +695,9 @@ struct FbFrontend {
+     bool quit = false, nosave = false;   // the menu asked to quit
+     bool party_channel = false;
+     bool gov_started = false;             // cpugov_start ran (fbdev.cpugov=on)          // Party handed us party.fd: watch it (and our parent) in the loop below
++#ifdef BANANADS_ALSA
++    Alsa* snd = nullptr;
++#endif
+     int vol_pct = 50;                    // the menu's volume as last set/read here
+     int vol_saved_pct = 50;              // the volume when Party's menu opened (restored if left at 0)
+     int bri_saved_param = -1;            // the backlight level at menu open (raw)
+@@ -1218,8 +1221,20 @@ struct FbFrontend {
+     static const char* mh_opt_value_name(void*, int, int v) { return v ? "On" : "Off"; }
+     static int mh_opt_get(void* c, int) { return ((FbFrontend*)c)->fps_on ? 1 : 0; }
+     static void mh_opt_set(void* c, int, int v) { ((FbFrontend*)c)->set_fps(v != 0); }
+-    static void mh_sound_load(void*, int, const int16_t*, int, int, int) {}
+-    static void mh_sound_play(void*, int) {}
++    static void mh_sound_load(void* c, int id, const int16_t* pcm, int frames, int rate, int ch) {
++#ifdef BANANADS_ALSA
++        alsa_ui_load(((FbFrontend*)c)->snd, id, pcm, frames, rate, ch);
++#else
++        (void)c, (void)id, (void)pcm, (void)frames, (void)rate, (void)ch;
++#endif
++    }
++    static void mh_sound_play(void* c, int id) {
++#ifdef BANANADS_ALSA
++        alsa_ui_play(((FbFrontend*)c)->snd, id);
++#else
++        (void)c, (void)id;
++#endif
++    }
+     static void mh_boost(void*, int ms) { cpugov_boost(ms); }
+     static void mh_log(void*, const char* line) { Log(LogLevel::Info, "%s", line); }
+     static void mh_blow(void* c, int ms) { ((FbFrontend*)c)->emu.mic().blow(ms); }
+@@ -1332,6 +1347,51 @@ struct FbFrontend {
+     // the menu (ours, or another player's holding the room): Party's menu when Party runs us,
+     // our own (bmenu) otherwise or when Party does not answer.
+     void open_menu(int start) {
++        // Live menu (PA-GAME-016): in an active local wireless session our menu does not pause the game. Party draws
++        // the menu while the emulator keeps running behind it with neutral input and its sound ducked; no hold of
++        // the room is sent. Solo play (or Party gone) keeps the paused menu below.
++        if (start >= 0 && emu.mp_active() && party_up()) {
++            quit = false;
++            nosave = false;
++            in_keys = 0;
++            in_touch = -1;
++            Party ph_live(this);
++            if (party_live_begin(ph_live)) {
++                Log(LogLevel::Info, "[fbdev] live menu: Party has the screen, the game goes on\n");
++#ifdef BANANADS_ALSA
++                alsa_duck(snd, 0.35f);
++#endif
++                PartyLive lr = PartyLive::Still;
++                for (;;) {
++                    lr = party_live_poll(ph_live);
++                    if (lr != PartyLive::Still || !run.load()) break;
++                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
++                }
++#ifdef BANANADS_ALSA
++                alsa_duck(snd, 1.0f);
++#endif
++                if (lr != PartyLive::Lost) {
++                    if (lr == PartyLive::Given) {
++                        const int i = queue.take(0);
++                        if (i >= 0) { last_slot = i; present_slot(queue.slots[i], false); queue.done(i); }
++                        else if (last_slot >= 0) present_slot(queue.slots[last_slot], false);
++                        else fb.present(shadow.data());
++                    }
++                    in_keys = 0;
++                    in_touch = -1;
++                    menu_prev_keys = 0;
++                    if (quit) {
++                        if (nosave) g_save = false;
++                        g_quit = true;
++                    }
++                    return;
++                }
++                Log(LogLevel::Info, "[fbdev] live menu failed: our own paused menu\n");
++                start = 0;
++                quit = false;
++                nosave = false;
++            }
++        }
+         if (start >= 0) emu.room_hold_set(true);
+         if (!pause_game()) {
+             emu.room_hold_set(false);
+@@ -1455,7 +1515,7 @@ struct FbFrontend {
+         if (gov_started) cpugov_start(cfg, &feed);
+         else Log(LogLevel::Info, "[fbdev] cpugov off (the launcher owns the governor; fbdev.cpugov=on to enable)\n");
+ #ifdef BANANADS_ALSA
+-        Alsa* snd = alsa_start(emu, cfg);
++        snd = alsa_start(emu, cfg);
+ #endif
+         // the in-game menu (ours when Party is not there) and Party's channel
+         {
+@@ -1509,6 +1569,7 @@ struct FbFrontend {
+             cursor_button.c_str());
+ 
+         std::thread emu_thread([this] { emu_loop(); });
++        Party party_poll_host(this);
+ 
+         std::vector<pollfd> pfd;
+         for (auto& d : input.devs) pfd.push_back({d.fd, POLLIN, 0});
+@@ -1561,6 +1622,7 @@ struct FbFrontend {
+                 }
+             }
+             (void)ready;
++            if (party_channel && party_up()) party_poll(party_poll_host);
+             input.read_all();
+             const long long now = now_ms();
+             const double dt = std::min(100.0, std::max(0.0, (double)(now - last_loop) / 1000.0));
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 67c685a..fd78900 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -3050,6 +3050,62 @@ int run_kms(Emu& emu, const Config& cfg) {
+     };
+     // start >= 0: our menu (its page); -1: another player's menu holds the room (the wait screen, from which ours opens)
+     auto open_menu = [&](int start) {
++        // Live menu (PA-GAME-016): in an active local wireless session our menu does not pause the game. Party draws
++        // the menu while the emulator keeps running behind it with neutral input and its sound ducked; no hold of
++        // the room is sent. Solo play (or Party gone) keeps the paused menu below.
++        if (start >= 0 && emu.mp_active() && party_up()) {
++            mh.quit = false;
++            mh.nosave = false;
++            dp.icon_plane_menu(true);
++            KmsParty kp_live(&mh);
++            in_keys = 0;
++            in_touch = -1;
++            if (party_live_begin(kp_live)) {
++                Log(LogLevel::Info, "[kms] live menu: Party has the screen, the game goes on\n");
++#ifdef BANANADS_ALSA
++                alsa_duck(snd, 0.35f);
++#endif
++                PartyLive lr = PartyLive::Still;
++                for (;;) {
++                    lr = party_live_poll(kp_live);
++                    if (lr != PartyLive::Still || !run.load()) break;
++                    usleep(10000);
++                }
++#ifdef BANANADS_ALSA
++                alsa_duck(snd, 1.0f);
++#endif
++                if (lr != PartyLive::Lost) {
++                    if (lr == PartyLive::Given) dp.show_game();
++                    dp.icon_plane_menu(false);
++                    keys = 0;
++                    stick_keys = 0;
++                    pad_down = 0;
++                    hot = false;
++                    home_down = false;
++                    menu_down = false;
++                    menu_quiet_until = now_us() + 250000;
++                    in_keys = 0;
++                    in_touch = -1;
++                    if (mh.quit) {
++                        if (mh.nosave) g_nosave = true;
++                        g_quit = true;
++                    }
++                    if (ff_held) {
++                        ff_held = false;
++                        g_ff = 0;
++                    }
++                    {
++                        Lock l(dp.mu);
++                        dp.last_flip = 0;
++                    }
++                    return;
++                }
++                Log(LogLevel::Info, "[kms] live menu failed: our own paused menu\n");
++                start = 0;
++                mh.quit = false;
++                mh.nosave = false;
++            }
++        }
+         if (start >= 0) emu.room_hold_set(true);   // (the room told as the emulator's thread pauses)
+         if (!pause_game()) {
+             emu.room_hold_set(false);
+@@ -3175,6 +3231,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+     long fps_mark = 0, swaps_mark = 0;
+     long long fps_since = since;
+     bmenu_fps(-1, 0);
++    KmsParty party_poll_host(&mh);
+     while (run.load()) {
+         pfd.clear();
+         pfd.push_back({dp.fd, POLLIN, 0});
+@@ -3188,6 +3245,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+         }
+         if (poll(pfd.data(), pfd.size(), timeout) < 0 && errno != EINTR) break;
+         if (g_quit) break;
++        if (party_up()) party_poll(party_poll_host);
+         if (pfd[1].revents & POLLIN) {
+             uint64_t v;
+             ssize_t r = read(g_wake, &v, sizeof v);
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index 77556a4..76e5776 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -39,6 +39,11 @@ size_t g_msize = 0;
+ uint8_t* g_map = nullptr;
+ bool g_msent = false;
+ uint64_t g_seq = 0;
++bool g_live = false;
++long long g_lv_t0 = 0, g_lv_heard = 0, g_lv_ticked = 0, g_lv_lan_at = 0;
++bool g_lv_taken = false;
++int g_lv_vol = 50, g_lv_bri = 80, g_lv_fps = -1, g_lv_hud = -1;
++std::string g_lv_lan;
+ 
+ long long now_ms() {
+     timespec t;
+@@ -302,7 +307,7 @@ bool party_open(int fd, const std::string& title, int resume, const std::string&
+     g_dead = false;
+     g_rx.clear();
+     char b[160];
+-    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen resume=%d", (int)getpid(), resume);
++    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu resume=%d", (int)getpid(), resume);
+     return send_raw(std::string(b) + (gid.empty() ? "" : " gid=" + esc(gid)) + " title=" + esc(title));
+ }
+ 
+@@ -493,4 +498,185 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+     return out;
+ }
+ 
++bool party_live_active() { return g_live; }
++
++bool party_live_begin(PartyHost& h) {
++    if (g_live || !party_up()) return false;
++    {   // what Party said while it didn't have the screen: dropped
++        std::vector<Line> stale;
++        read_lines(0, stale);
++    }
++    bool fresh = false;
++    if (!write_frame(h, &fresh)) {
++        hlog(h, "[party] no frame for Party (live): our own menu\n");
++        return false;
++    }
++    int vol = 50, bri = 80, fps = -1;
++    h.opts_open(&vol, &bri, &fps);
++    int hud = h.hud_get();
++    std::string lan = lan_lines(h);
++    if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
++    send_opts(vol, bri, fps, h.layout(), hud);
++    send_raw(lan);
++    // no HOLD line: a live menu never holds the room (PA-GAME-016)
++    char b[128];
++    snprintf(b, sizeof b, "SCREEN state=released reason=menu live=1 seq=%llu", (unsigned long long)g_seq);
++    if (!send_raw(b, fresh ? g_mfd : -1)) {
++        h.take_master(RETAKE_MS);
++        hlog(h, "[party] Party is gone: our own menu\n");
++        return false;
++    }
++    if (fresh) g_msent = true;
++    g_live = true;
++    g_lv_t0 = g_lv_heard = g_lv_ticked = g_lv_lan_at = now_ms();
++    g_lv_taken = false;
++    g_lv_vol = vol;
++    g_lv_bri = bri;
++    g_lv_fps = fps;
++    g_lv_hud = hud;
++    g_lv_lan = lan;
++    hlog(h, "[party] live menu: the screen to Party, the game goes on\n");
++    return true;
++}
++
++PartyLive party_live_poll(PartyHost& h) {
++    if (!g_live) return PartyLive::Given;
++    std::vector<Line> in;
++    const bool alive = read_lines(0, in);
++    const long long t = now_ms();
++    if (!in.empty()) g_lv_heard = t;
++    bool give = false, failed = false, quitting = false;
++    for (const Line& l : in) {
++        if (l.verb == "SCREEN") {
++            const std::string st = l.str("state");
++            if (st == "taken") g_lv_taken = true;
++            else if (st == "failed") {
++                hlog(h, "[party] Party couldn't take the screen (%s): our own menu\n", l.str("reason", "?").c_str());
++                failed = true;
++            } else if (st == "give") give = true;
++        } else if (l.verb == "CMD") {
++            const std::string op = l.str("op");
++            if (op == "set") {
++                h.opt_set(l.str("key"), (int)l.num("value", 0));
++                send_raw("OK op=set key=" + esc(l.str("key")));
++            } else if (op == "lan") {
++                h.lan_set((int)l.num("mode", 0), (int)l.num("players", 0), l.str("addr"));
++                send_raw("OK op=lan");
++                g_lv_lan_at = 0;
++            } else if (op == "quit") {
++                hlog(h, "[party] quit from Party's menu (live)\n");
++                send_raw("OK op=quit");
++                quitting = true;
++            } else if (op == "resume") {
++                send_raw("OK op=resume");
++            } else
++                send_raw("ERR op=" + esc(op) + " msg=unknown");
++        } else if (l.verb == "SOUND") {
++            const std::string id = l.str("id");
++            h.sound(id == "select" ? 1 : id == "back" ? 2 : 0);
++        } else if (l.verb == "PING") {
++            send_raw("PONG t=" + esc(l.str("t")));
++        } else if (l.verb == "HOLD") {
++            // (a live menu never holds the room: ignored, PA-GAME-016)
++        }
++    }
++    if (quitting) {
++        h.opts_close();
++        g_live = false;
++        h.quit();
++        return PartyLive::Quit;
++    }
++    const auto lost = [&]() {
++        // (as in the blocking menu's fallback: tell Party explicitly, give it a moment to stop presenting, take back)
++        send_raw("SCREEN state=failed reason=revoked");
++        std::vector<Line> stale;
++        read_lines(120, stale);
++        h.opts_close();
++        if (!h.take_master(RETAKE_MS))
++            hlog(h, "[party] DRM master not back in %d ms (%s); trying anyway\n", RETAKE_MS, strerror(errno));
++        h.repaint();
++        g_live = false;
++        return PartyLive::Lost;
++    };
++    if (give) {
++        h.opts_close();
++        if (!h.take_master(RETAKE_MS))
++            hlog(h, "[party] DRM master not back in %d ms (%s); trying anyway\n", RETAKE_MS, strerror(errno));
++        h.repaint();
++        send_raw("SCREEN state=taken");
++        g_live = false;
++        hlog(h, "[party] the screen is back (live menu closed)\n");
++        return PartyLive::Given;
++    }
++    if (h.stopping()) {   // (SIGTERM, END: the frontend quits; the kernel hands the screen on when we exit)
++        h.opts_close();
++        g_live = false;
++        return PartyLive::Quit;
++    }
++    if (failed || !alive) {
++        if (!alive) hlog(h, "[party] Party went away with the screen: taken back\n");
++        return lost();
++    }
++    if (!g_lv_taken && t - g_lv_t0 > TAKE_MS) {
++        hlog(h, "[party] Party didn't take the screen in %d ms (live): our own menu\n", TAKE_MS);
++        return lost();
++    }
++    if (g_lv_taken && t - g_lv_heard > SILENT_MS) {
++        hlog(h, "[party] nothing from Party in %d s (live): the screen taken back\n", SILENT_MS / 1000);
++        return lost();
++    }
++    if (t - g_lv_lan_at >= 500) {
++        g_lv_lan_at = t;
++        std::string l2 = lan_lines(h);
++        if (l2 != g_lv_lan) {
++            g_lv_lan = l2;
++            send_raw(l2);
++        }
++    }
++    if (t - g_lv_ticked >= 500) {
++        g_lv_ticked = t;
++        int v = g_lv_vol, br = g_lv_bri;
++        if (h.opts_tick(&v, &br) && (v != g_lv_vol || br != g_lv_bri)) {
++            g_lv_vol = v;
++            g_lv_bri = br;
++            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, h.layout(), g_lv_hud);
++        }
++    }
++    // read and throw away the engine's own input: Party reads the same devices while it has the screen, and a key
++    // pressed in Party's menu must not reach the game (or fill the device's queue) when the screen comes back
++    h.menu_held_ms();
++    return PartyLive::Still;
++}
++
++bool party_poll(PartyHost& h) {
++    if (g_fd < 0 || g_dead) return false;
++    if (g_live) return true;   // (party_live_poll is the reader while the live menu is open)
++    std::vector<Line> in;
++    if (!read_lines(0, in)) return false;
++    for (const Line& l : in) {
++        if (l.verb == "PING") {
++            send_raw("PONG t=" + esc(l.str("t")));
++        } else if (l.verb == "SOUND") {
++            const std::string id = l.str("id");
++            h.sound(id == "select" ? 1 : id == "back" ? 2 : 0);
++        } else if (l.verb == "CMD") {
++            const std::string op = l.str("op");
++            if (op == "set") {
++                h.opt_set(l.str("key"), (int)l.num("value", 0));
++                send_raw("OK op=set key=" + esc(l.str("key")));
++            } else if (op == "lan") {
++                h.lan_set((int)l.num("mode", 0), (int)l.num("players", 0), l.str("addr"));
++                send_raw("OK op=lan");
++            } else if (op == "quit") {
++                send_raw("OK op=quit");
++                h.quit();
++            } else if (op == "resume") {
++                send_raw("OK op=resume");
++            } else
++                send_raw("ERR op=" + esc(op) + " msg=unknown");
++        }
++    }
++    return !g_dead;
++}
++
+ }  // namespace bananads
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 3bb38fc..034caaa 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -73,4 +73,22 @@ enum class PartyMenu {
+ // Blocks the caller (the presenter's thread) while Party has the screen.
+ PartyMenu party_menu(PartyHost& h, bool ours);
+ 
++// The channel between handovers: reads what Party sent without blocking (answering PING, doing SOUND and any CMD).
++// Call it while a game runs and Party has no screen. false: there is no channel, or Party closed it.
++bool party_poll(PartyHost& h);
++
++// The live menu (caps=live-menu, PA-GAME-016): an active room session's menu does not pause the game. Party draws its
++// menu while the game keeps running behind it with neutral input and its audio ducked; no hold of the room is asked
++// for. live_begin writes the frame, says OPT/LAN and sends SCREEN state=released reason=menu live=1, returning at
++// once (false: no channel, no frame, or Party gone). live_poll returns at once:
++//   Still  Party has the screen; the game keeps running (neutral input, audio ducked)
++//   Given  Party gave the screen back: the screen is back, repainted and SCREEN state=taken sent
++//   Quit   the player quit in Party's menu: Party keeps the screen; the frontend quits
++//   Lost   Party failed or went away: the screen was taken back (SCREEN state=failed reason=revoked sent if it was
++//          still there) and repainted; the frontend opens its own paused menu
++enum class PartyLive { Still, Given, Quit, Lost };
++bool party_live_begin(PartyHost& h);
++PartyLive party_live_poll(PartyHost& h);
++bool party_live_active();
++
+ }  // namespace bananads

@@ -466,3 +466,218 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
     hlog(h, "[party] the screen is back (%s)\n", out == PX_PARTY_DONE ? "Party's menu closed" : "our own menu next");
     return out;
 }
+
+/* ---- the live menu (caps=live-menu): Party has the screen while the game keeps running behind it ---- */
+static int g_live;
+static long long g_lv_t0, g_lv_heard, g_lv_ticked, g_lv_lan_at;
+static int g_lv_taken, g_lv_vol, g_lv_bri, g_lv_fps, g_lv_scale, g_lv_hud;
+static char g_lv_lan[2048];
+
+int px_party_live_active(void) { return g_live; }
+
+int px_party_live_begin(const px_party_host *h)
+{
+    static px_line in[32];
+    char lan[2048] = "", b[128];
+    int fresh = 0, vol = 50, bri = 80, fps = -1, scale = -1, hud = -1, nin;
+    if (g_live) return 0;
+    if (!px_party_up()) return 0;
+    read_lines(0, in, 32, &nin);   /* (what Party said with no screen: dropped) */
+    if (!write_frame(h, &fresh)) {
+        hlog(h, "[party] no frame for Party (live): our own menu\n");
+        return 0;
+    }
+    if (h->opts_open) h->opts_open(h->ctx, &vol, &bri, &fps, &scale);
+    if (h->hud_get) hud = h->hud_get(h->ctx);
+    if (h->lan_lines) h->lan_lines(h->ctx, lan, sizeof lan);
+    if (h->drop_master && !h->drop_master(h->ctx))
+        hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+    send_opts(vol, bri, fps, scale, hud);
+    send_block(lan);
+    /* no HOLD line: a live menu never holds the group (PA-GAME-016) */
+    snprintf(b, sizeof b, "SCREEN state=released reason=menu live=1 seq=%llu", (unsigned long long)g_seq);
+    if (!send_raw(b, fresh ? g_mfd : -1)) {
+        if (h->take_master) h->take_master(h->ctx, RETAKE_MS);
+        hlog(h, "[party] Party is gone: our own menu\n");
+        return 0;
+    }
+    if (fresh) g_msent = 1;
+    g_live = 1;
+    g_lv_t0 = g_lv_heard = g_lv_ticked = g_lv_lan_at = now_ms();
+    g_lv_taken = 0;
+    g_lv_vol = vol;
+    g_lv_bri = bri;
+    g_lv_fps = fps;
+    g_lv_scale = scale;
+    g_lv_hud = hud;
+    snprintf(g_lv_lan, sizeof g_lv_lan, "%s", lan);
+    hlog(h, "[party] live menu: the screen to Party, the game goes on\n");
+    return 1;
+}
+
+int px_party_live_poll(const px_party_host *h)
+{
+    static px_line in[32];
+    char lan[2048] = "";
+    int nin, i, alive, quit = 0, give = 0, failed = 0;
+    long long t;
+    if (!g_live) return PX_PARTY_LIVE_GIVEN;
+    alive = read_lines(0, in, 32, &nin);
+    t = now_ms();
+    if (nin) g_lv_heard = t;
+    for (i = 0; i < nin; i++) {
+        const px_line *l = &in[i];
+        if (!strcmp(l->verb, "SCREEN")) {
+            const char *st = px_line_str(l, "state", "");
+            if (!strcmp(st, "taken")) g_lv_taken = 1;
+            else if (!strcmp(st, "failed")) {
+                hlog(h, "[party] Party couldn't take the screen (%s): our own menu\n", px_line_str(l, "reason", "?"));
+                failed = 1;
+            } else if (!strcmp(st, "give")) give = 1;
+        } else if (!strcmp(l->verb, "CMD")) {
+            const char *op = px_line_str(l, "op", "");
+            char e[64];
+            if (!strcmp(op, "set")) {
+                const char *val = px_line_str(l, "value", "0");
+                const int num = !strcmp(val, "fit") ? 1 : !strcmp(val, "integer") ? 0 : (int)px_line_num(l, "value", 0);
+                if (h->opt_set) h->opt_set(h->ctx, px_line_str(l, "key", ""), num);
+                px_line_esc(e, sizeof e, px_line_str(l, "key", ""));
+                sendf("OK op=set key=%s", e);
+            } else if (!strcmp(op, "lan")) {
+                if (h->lan_set && h->lan_set(h->ctx, (int)px_line_num(l, "mode", 0),
+                                             (int)px_line_num(l, "players", 0), px_line_str(l, "addr", ""))) {
+                    send_raw("OK op=lan", -1);
+                    g_lv_lan_at = 0;
+                } else
+                    send_raw("ERR op=lan msg=unsupported", -1);
+            } else if (!strcmp(op, "quit")) {
+                hlog(h, "[party] quit from Party's menu (live)\n");
+                send_raw("OK op=quit", -1);
+                quit = 1;
+            } else if (!strcmp(op, "resume")) {
+                send_raw("OK op=resume", -1);
+            } else {
+                px_line_esc(e, sizeof e, op);
+                sendf("ERR op=%s msg=unknown", e);
+            }
+        } else if (!strcmp(l->verb, "SOUND")) {
+            const char *id = px_line_str(l, "id", "");
+            if (h->sound) h->sound(h->ctx, !strcmp(id, "select") ? 1 : !strcmp(id, "back") ? 2 : 0);
+        } else if (!strcmp(l->verb, "PING")) {
+            char e[64];
+            px_line_esc(e, sizeof e, px_line_str(l, "t", ""));
+            sendf("PONG t=%s", e);
+        } else if (!strcmp(l->verb, "HOLD")) {
+            /* (a live menu never holds the group: ignored, PA-GAME-016) */
+        }
+    }
+    if (quit) {
+        if (h->opts_close) h->opts_close(h->ctx);
+        g_live = 0;
+        if (h->quit) h->quit(h->ctx);
+        return PX_PARTY_LIVE_QUIT;
+    }
+    if (give) {
+        if (h->opts_close) h->opts_close(h->ctx);
+        if (h->take_master && !h->take_master(h->ctx, RETAKE_MS))
+            hlog(h, "[party] DRM master not back in %d ms (%s); trying anyway\n", RETAKE_MS, strerror(errno));
+        if (h->repaint) h->repaint(h->ctx);
+        send_raw("SCREEN state=taken", -1);
+        g_live = 0;
+        hlog(h, "[party] the screen is back (live menu closed)\n");
+        return PX_PARTY_LIVE_GIVEN;
+    }
+    if (h->stopping && h->stopping(h->ctx)) {   /* (SIGTERM, END: the core quits; the kernel hands the screen on) */
+        if (h->opts_close) h->opts_close(h->ctx);
+        g_live = 0;
+        return PX_PARTY_LIVE_QUIT;
+    }
+    if (failed || !alive) {
+        if (!alive) hlog(h, "[party] Party went away with the screen: taken back\n");
+        if (h->opts_close) h->opts_close(h->ctx);
+        if (h->take_master && !h->take_master(h->ctx, RETAKE_MS))
+            hlog(h, "[party] DRM master not back in %d ms (%s); trying anyway\n", RETAKE_MS, strerror(errno));
+        if (h->repaint) h->repaint(h->ctx);
+        g_live = 0;
+        return PX_PARTY_LIVE_LOST;
+    }
+    if (!g_lv_taken && t - g_lv_t0 > TAKE_MS) {
+        hlog(h, "[party] Party didn't take the screen in %d ms (live): our own menu\n", TAKE_MS);
+        if (h->opts_close) h->opts_close(h->ctx);
+        if (h->take_master) h->take_master(h->ctx, RETAKE_MS);
+        if (h->repaint) h->repaint(h->ctx);
+        g_live = 0;
+        return PX_PARTY_LIVE_LOST;
+    }
+    if (g_lv_taken && t - g_lv_heard > SILENT_MS) {
+        hlog(h, "[party] nothing from Party in %d s (live): the screen taken back\n", SILENT_MS / 1000);
+        if (h->opts_close) h->opts_close(h->ctx);
+        if (h->take_master) h->take_master(h->ctx, RETAKE_MS);
+        if (h->repaint) h->repaint(h->ctx);
+        g_live = 0;
+        return PX_PARTY_LIVE_LOST;
+    }
+    if (h->lan_lines && t - g_lv_lan_at >= 500) {
+        g_lv_lan_at = t;
+        lan[0] = 0;
+        if (h->lan_lines(h->ctx, lan, sizeof lan) && strcmp(lan, g_lv_lan)) {
+            snprintf(g_lv_lan, sizeof g_lv_lan, "%s", lan);
+            send_block(g_lv_lan);
+        }
+    }
+    if (t - g_lv_ticked >= 500) {
+        int v = g_lv_vol, br = g_lv_bri;
+        g_lv_ticked = t;
+        if (h->opts_tick && h->opts_tick(h->ctx, &v, &br) && (v != g_lv_vol || br != g_lv_bri)) {
+            g_lv_vol = v;
+            g_lv_bri = br;
+            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, g_lv_scale, g_lv_hud);
+        }
+    }
+    return PX_PARTY_LIVE_STILL;
+}
+
+int px_party_poll(const px_party_host *h)
+{
+    static px_line in[32];
+    int nin, i;
+    if (g_fd < 0 || g_dead) return 0;
+    if (g_live) return 1;   /* (px_party_live_poll is the reader while the live menu is open) */
+    if (!read_lines(0, in, 32, &nin)) return 0;
+    for (i = 0; i < nin; i++) {
+        const px_line *l = &in[i];
+        if (!strcmp(l->verb, "PING")) {
+            char e[64];
+            px_line_esc(e, sizeof e, px_line_str(l, "t", ""));
+            sendf("PONG t=%s", e);
+        } else if (!strcmp(l->verb, "SOUND")) {
+            const char *id = px_line_str(l, "id", "");
+            if (h && h->sound) h->sound(h->ctx, !strcmp(id, "select") ? 1 : !strcmp(id, "back") ? 2 : 0);
+        } else if (!strcmp(l->verb, "CMD")) {
+            const char *op = px_line_str(l, "op", "");
+            char e[64];
+            if (!strcmp(op, "set")) {
+                const char *val = px_line_str(l, "value", "0");
+                const int num = !strcmp(val, "fit") ? 1 : !strcmp(val, "integer") ? 0 : (int)px_line_num(l, "value", 0);
+                if (h && h->opt_set) h->opt_set(h->ctx, px_line_str(l, "key", ""), num);
+                px_line_esc(e, sizeof e, px_line_str(l, "key", ""));
+                sendf("OK op=set key=%s", e);
+            } else if (!strcmp(op, "lan")) {
+                if (h && h->lan_set && h->lan_set(h->ctx, (int)px_line_num(l, "mode", 0),
+                                                 (int)px_line_num(l, "players", 0), px_line_str(l, "addr", "")))
+                    send_raw("OK op=lan", -1);
+                else
+                    send_raw("ERR op=lan msg=unsupported", -1);
+            } else if (!strcmp(op, "quit")) {
+                send_raw("OK op=quit", -1);
+                if (h && h->quit) h->quit(h->ctx);
+            } else if (!strcmp(op, "resume")) {
+                send_raw("OK op=resume", -1);
+            } else {
+                px_line_esc(e, sizeof e, op);
+                sendf("ERR op=%s msg=unknown", e);
+            }
+        }
+    }
+    return !g_dead;
+}
