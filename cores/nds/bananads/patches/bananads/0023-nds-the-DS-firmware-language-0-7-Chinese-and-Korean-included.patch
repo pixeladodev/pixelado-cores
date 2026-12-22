@@ -1,0 +1,53 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the DS firmware language 0-7, Chinese and Korean included
+
+firmware.language accepts 0 Japanese, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 Chinese and 7 Korean
+(melonDS's Firmware::Language). -1 keeps the firmware's own language, the default. The language is written to
+both user-data slots of the generated firmware and to the DSi settings, as before.
+
+Party sets it from its own DS language setting (PARTY-052); "Same as BananaDS" reads BananaDS's own
+firmware.language, read only.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 481ac5e..90a16de 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1643,14 +1643,14 @@ static std::u16string nick_ucs2(const std::string& s) {
+ }
+ 
+ // The DSi's settings as its menu keeps them (shared1/TWLCFG0.dat; at 0x02000400 for a game a DSi starts): English
+-// (or firmware.language), the nickname, the touch screen's calibration as melonDS writes it
++// (or firmware.language, 0..7), the nickname, the touch screen's calibration as melonDS writes it
+ static DSi_NAND::DSiFirmwareSystemSettings dsi_settings(const Config& cfg) {
+     DSi_NAND::DSiFirmwareSystemSettings t{};
+     t.Version = 1;
+     t.ConfigFlags = 0x0100000F;  // (the settings were made, the EULA agreed to, wireless on)
+     t.CountryCode = 49;          // (the USA; only the menu reads it)
+     long lang = cfg.num("firmware.language", 1);
+-    if (lang < 0 || lang > 5) lang = 1;
++    if (lang < 0 || lang > 7) lang = 1;
+     t.Language = static_cast<Firmware::Language>(lang);
+     t.RTCYear = 26;
+     t.EULAVersion = 1;
+@@ -2148,7 +2148,7 @@ bool Emu::load_rom(const std::string& path) {
+         if (color >= 0 && color <= 15) user.FavoriteColor = (u8)color;
+         // the system's DS language (Settings > Nintendo DS > DS language: firmware.language), the same as direct boot
+         const long plang = cfg_.num("firmware.language", -1);
+-        if (plang >= 0 && plang <= 5) user.Settings = (u16)((user.Settings & ~7) | plang);
++        if (plang >= 0 && plang <= 7) user.Settings = (u16)((user.Settings & ~7) | plang);
+         user.UpdateChecksum();
+         // both slots alike (the DS menu reads the one its own rule picks; the changed slot's checksum is valid again
+         // here, so which one is the effective one no longer depends on the one that was changed)
+@@ -2166,8 +2166,8 @@ bool Emu::load_rom(const std::string& path) {
+         const long color = cfg_.num("firmware.color", -1);   // (0-15: the DS's favourite colours)
+         if (color >= 0 && color <= 15) user.FavoriteColor = (u8)color;
+     }
+-    long lang = cfg_.num("firmware.language", -1);  // 0 ja, 1 en, 2 fr, 3 de, 4 it, 5 es
+-    if (lang >= 0 && lang <= 5) user.Settings = (u16)((user.Settings & ~7) | lang);
++    long lang = cfg_.num("firmware.language", -1);  // 0 ja, 1 en, 2 fr, 3 de, 4 it, 5 es, 6 zh, 7 ko
++    if (lang >= 0 && lang <= 7) user.Settings = (u16)((user.Settings & ~7) | lang);
+     if (cfg_.flag("firmware.profile", false)) {
+         // Pixelado Party's profile in both of the generated firmware's user-data slots: a game that reads the settings
+         // through the SPI (and picks the slot by its own rule) finds the same ones as the RAM that direct boot fills.

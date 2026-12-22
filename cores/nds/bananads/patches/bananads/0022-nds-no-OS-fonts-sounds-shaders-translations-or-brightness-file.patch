@@ -1,0 +1,341 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: no OS fonts, sounds, shaders, translations or brightness file
+
+The menu, the shader and the translations read only what the app ships with the core.
+
+- Fonts come from BANANADS_MENU_FONT (and the CJK one from BANANADS_MENU_FONT_CJK) only; the ROCKNIX theme and
+  /usr/share fallbacks are gone.
+- Menu clicks: BANANADS_MENU_SOUNDS_ON (the app's resolved UI sounds choice, PARTY-052) first, then the "sounds"
+  line of BANANA_SETTINGS. The core never reads /data/banana/settings.conf.
+- The UI language is BANANA_LANGUAGE (English by default); translations come from BANANA_LANG_DIR only, and the
+  missing-translation report goes to BANANA_LANG_MISSING when that is set, not /run/banana.
+- Shaders: DSFLIP_SHADER_DIR, then shaders/ beside the shared object. The libdrastouch built-ins are not read
+  from /usr/lib and /storage/.config/drastic is not searched.
+- The brightness level is no longer written to /data/banana/backlight or muOS's settings/general/brightness;
+  backlight() applies it to the panels at once.
+- The cheats hint in the menu points to the app's own cheats folder.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/lang.c b/bananads/src/lang.c
+index 7fd4468..e87d14b 100644
+--- a/bananads/src/lang.c
++++ b/bananads/src/lang.c
+@@ -117,8 +117,7 @@ static int by_fixed(const void *a, const void *b) {
+     return fa != fb ? fb - fa : *(const int *)a - *(const int *)b;   /* (stable: the file's order among equals) */
+ }
+ 
+-int banana_setting(const char *key, char *out, int n) {
+-    const char *path = getenv("BANANA_SETTINGS"); if (!path || !*path) path = "/data/banana/settings.conf";
++static int banana_setting_in(const char *path, const char *key, char *out, int n) {
+     FILE *f = fopen(path, "r"); if (!f) return 0;
+     char l[256]; size_t kl = strlen(key); int found = 0;
+     while (fgets(l, sizeof l, f)) {                  /* "key = value"; the last such line counts, as banana-ui reads it */
+@@ -134,16 +133,30 @@ int banana_setting(const char *key, char *out, int n) {
+     return found;
+ }
+ 
++int banana_setting(const char *key, char *out, int n) {
++    /* Party's core reads only the settings file its app hands it (BANANA_SETTINGS): never the OS file by default
++     * (PARTY-035). */
++    const char *path = getenv("BANANA_SETTINGS");
++    if (!path || !*path) return 0;
++    return banana_setting_in(path, key, out, n);
++}
++
+ int banana_menu_sounds(void) {
++    /* PARTY-052: the app resolves its UI sounds choice (system, on or off; "system" reads the OS's own setting in
++     * the app) and hands the answer over here as BANANADS_MENU_SOUNDS_ON. The core reads no OS file (PARTY-035).
++     * Without that variable: the "sounds" line of the settings file the app gives (BANANA_SETTINGS), off or on. */
++    const char *e = getenv("BANANADS_MENU_SOUNDS_ON");
++    if (e && *e) return !strcmp(e, "0") || !strcmp(e, "off") ? 0 : 1;
+     char v[16];
+-    return !(banana_setting("sounds", v, sizeof v) && !strcmp(v, "off"));   /* (banana-ui: on unless "off") */
++    return !(banana_setting("sounds", v, sizeof v) && !strcmp(v, "off"));
+ }
+ 
+ static void setting(char *out, size_t n) {
++    /* The core's menu language: only an explicit BANANA_LANGUAGE (Party's UI language is its own setting); no OS
++     * settings.conf read (BANANA_SETTINGS is Party's own file and its "language" is the app's, not the core menu's). */
+     const char *e = getenv("BANANA_LANGUAGE");
+     if (e && *e) { snprintf(out, n, "%s", e); return; }
+     snprintf(out, n, "en");
+-    banana_setting("language", out, (int)n);
+ }
+ 
+ int lang_init(const char *part) {
+@@ -154,12 +167,15 @@ int lang_init(const char *part) {
+     done = 1;
+     active = 0;
+     if (!strcmp(c, "en")) { pthread_mutex_unlock(&mu); return 0; }
+-    const char *dir = getenv("BANANA_LANG_DIR"); if (!dir || !*dir) dir = "/usr/share/banana/lang";
++    /* Translation files are only where the app puts them (BANANA_LANG_DIR): no /usr/share/banana fallback, no
++     * /run/banana report file (PARTY-035), unless the test environment asks for one. */
++    const char *dir = getenv("BANANA_LANG_DIR"); if (!dir || !*dir) { pthread_mutex_unlock(&mu); return 0; }
+     char path[256]; snprintf(path, sizeof path, "%s/%s.tsv", dir, c);
+     FILE *f = fopen(path, "r");
+     if (!f) { pthread_mutex_unlock(&mu); return 0; }
+     snprintf(code, sizeof code, "%s", c); snprintf(name, sizeof name, "%s", c);
+-    snprintf(missing_path, sizeof missing_path, "/run/banana/lang-missing-%s.txt", part);
++    const char *mp = getenv("BANANA_LANG_MISSING");
++    if (mp && *mp) snprintf(missing_path, sizeof missing_path, "%s-%s.txt", mp, part);
+     char *l = 0; size_t cap = 0; ssize_t len;
+     while ((len = getline(&l, &cap, f)) >= 0) {
+         while (len && (l[len - 1] == '\n' || l[len - 1] == '\r')) l[--len] = 0;
+diff --git a/bananads/src/lang.h b/bananads/src/lang.h
+index 8e2bd2f..b3bfe90 100644
+--- a/bananads/src/lang.h
++++ b/bananads/src/lang.h
+@@ -1,9 +1,9 @@
+-/* lang.h: the in-game menu's language, as BananaLinux's menu has it (banana-ui's ui/src/lang.cpp, ported to C so the
+- * three behave the same). The translations are /usr/share/banana/lang/<code>.tsv (part, context, English,
+- * translation), the language is settings.conf's "language" (absent or "en": English). The code keeps its English
+- * strings; every text the menu lays out is looked up as it is, and a line with a placeholder ({name}, %d, %s...)
++/* lang.h: the in-game menu's language (banana-ui's ui/src/lang.cpp, ported to C). The translations are
++ * <BANANA_LANG_DIR>/<code>.tsv (part, context, English, translation); the language is BANANA_LANGUAGE (the app or a
++ * test asking for one), English otherwise. Party's core reads no OS language file (PARTY-035). The code keeps its
++ * English strings; every text the menu lays out is looked up as it is, and a line with a placeholder ({name}, %d, %s...)
+  * matches the text the code filled in, the translation getting the same values. Lines with no translation stay
+- * English and are listed in /run/banana/lang-missing-<part>.txt for the translator's next round. */
++ * English and are listed in <BANANA_LANG_MISSING>-<part>.txt when that environment variable is set. */
+ #ifndef BANANA_LANG_H
+ #define BANANA_LANG_H
+ 
+@@ -12,8 +12,8 @@
+ #pragma GCC visibility push(hidden)
+ #endif
+ 
+-/* load the language for one part of the file ("bananads", "superdrastic"); BANANA_LANGUAGE and BANANA_LANG_DIR
+- * override the setting and the folder (tests). 1: a language other than English is on */
++/* load the language for one part of the file ("bananads", "superdrastic"); BANANA_LANGUAGE is the language and
++ * BANANA_LANG_DIR its folder (unset: English). 1: a language other than English is on */
+ int lang_init(const char *part);
+ int lang_active(void);
+ const char *lang_name(void);        /* "简体中文" */
+@@ -29,11 +29,12 @@ void lang_keep(const char *s);
+ int lang_cjk(int cp);
+ int lang_break_between(int prev, int cp);
+ 
+-/* BananaLinux's settings (/data/banana/settings.conf, "key = value"; BANANA_SETTINGS: another file, for tests): key's
+- * value into out, 1 if the file has it (0: no file, no such line, or an empty value; out is left as it was) */
++/* Party's own settings file (BANANA_SETTINGS; no default OS path, PARTY-035): key's value into out, 1 if the file
++ * has it (0: no file, no such line, or an empty value; out is left as it was) */
+ int banana_setting(const char *key, char *out, int n);
+-/* Settings > Display & sound > Menu sounds (the "sounds" line): 0 when it is "off", else 1 (the default, as banana-ui
+- * has it). The in-game menus' clicks follow it (issue #229) */
++/* Menu sounds: BANANADS_MENU_SOUNDS_ON (the app's resolved PARTY-052 choice: 0 off, 1 on) first; else the "sounds"
++ * line of BANANA_SETTINGS: 0 when "off", else 1. The core never reads the OS's settings file. The in-game menus'
++ * clicks follow it (issue #229) */
+ int banana_menu_sounds(void);
+ 
+ #if defined(__GNUC__)
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index 99829f6..d02e067 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -458,9 +458,9 @@ static void when_text(time_t t, char *out, size_t n) {
+  * poked to store it. Before, amixer on the named control: the Plus's "PCM" doesn't exist (its amplifiers are "Left
+  * PCM"/"Right PCM", so nothing changed), and on the RG DS it set the microphone's level too and read another percent
+  * than the keys'. While the menu's settings are open the level is read again twice a second, so the keys show.
+- * The backlights: each panel its own (backlight1 the top, backlight0 the bottom); the row moves both by the same step,
+- * shows their middle, and "<top> <bottom>" in thousandths goes to /data/banana/backlight for bananad to restore at
+- * boot (before, the first backlight's raw value went there, which bananad read as thousandths). */
++ * The backlights: each panel its own (backlight1 the top, backlight0 the bottom); the row moves both by the same step
++ * and shows their middle. Party's core never writes the OS's saved-brightness files (/data/banana/backlight or muOS's
++ * settings/general/brightness): the level moved here applies at once. */
+ static const char *BLN[2] = { "backlight1", "backlight0" };   /* top, bottom */
+ static int bl_read(const char *path) { FILE *f = fopen(path, "r"); int v = -1; if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); } return v; }
+ 
+@@ -608,10 +608,7 @@ static void *worker(void *a) {       /* the volume script and the saved brightne
+                 if (system("killall -HUP bananad >/dev/null 2>&1")) {}   /* it stores the level across reboots */
+             } else mx_volume_set(v);
+         }
+-        if (b >= 0) {
+-            int t = bl_pm(0), u = bl_pm(1);
+-            FILE *f = fopen("/data/banana/backlight", "w"); if (f) { fprintf(f, "%d %d\n", t > 0 ? t : u, u > 0 ? u : t); fclose(f); }
+-        }
++        (void)b;  /* (the brightness applied at once by backlight(); no OS file is written) */
+         if (r && v < 0) vol_read = volume_get();
+     }
+     return 0;
+@@ -639,40 +636,11 @@ static int bri_set(int v) {          /* 1 if it changed */
+     bri = v; backlight(bri); bri_changed = 1; bri_set_at = now_ms();
+     return 1;
+ }
+-/* the brightness changed in this menu, into /data/banana/backlight ("<top> <bottom>" in thousandths, bananad's file)
+- * as the menu closes, on this thread: a quit from the menu follows at once */
+-static int has_sysfs_backlight(void) {
+-    return access("/sys/class/backlight/backlight0/max_brightness", F_OK) == 0 ||
+-           access("/sys/class/backlight/backlight1/max_brightness", F_OK) == 0;
+-}
++/* The brightness changed in this menu was applied to the panels at once (backlight()). Party's core owns no OS
++ * configuration file (PARTY-035): BananaOS's /data/banana/backlight and muOS's settings/general/brightness are the
++ * system's and are never written; nothing to save when the menu closes. */
+ static void bri_save_now(void) {
+-    if (!bri_changed) return;
+     bri_changed = 0;
+-    if (!has_sysfs_backlight()) {
+-        /* muOS (dispdbg): persist into muOS' own user setting, the file its SET_VAR writes.
+-         * Decided by the absence of the sysfs backlights, not by the read-back levels: bl_pm()
+-         * falls back to dispdbg there, so its values are positive and must not misroute this
+-         * into /data/banana/backlight (which then reverting on the way out undid the choice). */
+-        const int param = bri * 255 / 100;
+-        if (param < 1 || param > 255) return;
+-        const char *dir = "/opt/muos/config/settings/general";
+-        struct stat st;
+-        if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+-            char tmp[256], dst[256];
+-            snprintf(tmp, sizeof tmp, "%s/brightness.tmp.%d", dir, (int)getpid());
+-            snprintf(dst, sizeof dst, "%s/brightness", dir);
+-            FILE *f = fopen(tmp, "w");
+-            if (f) {
+-                fprintf(f, "%d", param);
+-                if (!fclose(f) && rename(tmp, dst)) unlink(tmp);
+-            }
+-        }
+-        return;
+-    }
+-    int t = bl_pm(0), u = bl_pm(1);
+-    if (t <= 0 && u <= 0) return;   /* BananaOS: no readable level, keep the saved one */
+-    FILE *f = fopen("/data/banana/backlight", "w");
+-    if (f) { fprintf(f, "%d %d\n", t > 0 ? t : u, u > 0 ? u : t); fflush(f); fsync(fileno(f)); fclose(f); }
+ }
+ 
+ /* ---------- sounds: the theme's WAVs ---------- */
+@@ -737,25 +705,19 @@ static void make_rows(void) {
+ }
+ 
+ static int fonts_ready(void) {   /* the menu's and the pop-ups' fonts, loaded once */
+-    const char *const med[] = { getenv("BANANADS_MENU_FONT"), "/usr/share/banana/rnds/fonts/PixelifySans-Medium.ttf",
+-        "/storage/.config/emulationstation/themes/rocknixds-pixel-dark/rnds/fonts/PixelifySans-Medium.ttf",
+-        "/usr/share/banana/banana/fonts/Inter-Medium.ttf",
+-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf" };
+-    const char *const reg[] = { "/usr/share/banana/rnds/fonts/PixelifySans-Regular.ttf", getenv("BANANADS_MENU_FONT"),
+-        "/storage/.config/emulationstation/themes/rocknixds-pixel-dark/rnds/fonts/PixelifySans-Regular.ttf",
+-        "/usr/share/banana/banana/fonts/Inter-Regular.ttf",
+-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans.ttf" };
++    /* Party's own font, shipped with the app (BANANADS_MENU_FONT): never an OS or theme fallback (PARTY-035) */
++    const char *const med[] = { getenv("BANANADS_MENU_FONT") };
++    const char *const reg[] = { getenv("BANANADS_MENU_FONT") };
+     static int lang_done;
+     if (!lang_done) {   /* the language (BananaLinux's settings.conf), and the pixel font for its characters */
+         lang_done = 1;
+         if (lang_init("bananads")) {
+-            const char *const cjk[] = { getenv("BANANADS_MENU_FONT_CJK"),
+-                "/usr/share/banana/rnds/fonts/fusion-pixel-12px-proportional-zh_hans.ttf" };
+-            font_load(&F_CJK, cjk, 2);
++            const char *const cjk[] = { getenv("BANANADS_MENU_FONT_CJK") };
++            font_load(&F_CJK, cjk, 1);
+             mlog("[menu] language %s, translated by %s\n", lang_name(), lang_by());
+         }
+     }
+-    return font_load(&F_MED, med, 6) && font_load(&F_REG, reg, 6);
++    return font_load(&F_MED, med, 1) && font_load(&F_REG, reg, 1);
+ }
+ static void sounds_load(void);
+ static int setup(void) {
+@@ -778,11 +740,10 @@ static void sounds_load(void) {
+     if (done) return;
+     done = 1;
+     const char *snd[SND_N] = { "scroll.wav", "select.wav", "back.wav" };
++    const char *dir = getenv("BANANADS_MENU_SOUNDS");   /* (Party's own folder; tests set it too) */
++    if (!dir || !*dir) return;   /* (PARTY-035: no OS or theme fallback) */
+     for (int k = 0; k < SND_N; k++) {
+-        char p[300]; const char *dir = getenv("BANANADS_MENU_SOUNDS");   /* (another folder: tests) */
+-        p[0] = 0; if (dir && *dir) snprintf(p, sizeof p, "%s/%s", dir, snd[k]);
+-        if (!p[0] || access(p, R_OK)) snprintf(p, sizeof p, "/usr/share/banana/rnds/sounds/%s", snd[k]);
+-        if (access(p, R_OK)) snprintf(p, sizeof p, "/storage/.config/emulationstation/themes/rocknixds-pixel-dark/rnds/sounds/%s", snd[k]);
++        char p[300]; snprintf(p, sizeof p, "%s/%s", dir, snd[k]);
+         load_wav(k, p);
+     }
+ }
+@@ -1318,8 +1279,8 @@ static void draw_bottom(void) {
+         draw_header(c, "Cheats", sub, 1);
+         if (!n) {
+             const char *l[] = { "No cheats for this game yet.", "",
+-                "In RetroArch: Online Updater > Update Cheats", "(BananaDS finds the game's file there),",
+-                "or put a melonDS .mch file in", "/data/bananads/cheats/ named after the game." };
++                "Put a melonDS .mch file for the game", "in Party's own DS cheats folder,",
++                "named after the game.", "" };
+             for (int i = 0; i < 6; i++)
+                 text(c, i ? &F_REG : &F_MED, l[i], gx0 + S(8), gy0 + S(16) + i * S(30), i ? S(17) : S(21), i ? C_BODY : C_LIGHT, gx1 - gx0 - S(16), 0);
+         } else {
+diff --git a/bananads/src/shader.c b/bananads/src/shader.c
+index a54015e..967aa63 100644
+--- a/bananads/src/shader.c
++++ b/bananads/src/shader.c
+@@ -10,9 +10,8 @@
+ // u_output_size = panel size, v_texcoord, SWIZ(); gl_FragCoord.y is flipped to count from the bottom,
+ // as it does in stock's window, so pixel masks keep stock's phase.
+ //
+-// Shader sources: ROCKNIX's built-ins are read out of /usr/lib/libdrastouch.so at runtime (they are not
+-// copied into this repo), recognised by their content. Other names load <name>.frag from DSFLIP_SHADER_DIR,
+-// /storage/.config/drastic/shaders (the files the stock path uses), or shaders/ beside libdsflip.so.
++// Shader sources: Party's core reads no OS shader files (PARTY-035): names load <name>.frag from
++// DSFLIP_SHADER_DIR (when set) or shaders/ beside the shared object.
+ //
+ // GL runs only on the presenter thread, in a surfaceless context (it renders only into imported dumb buffers).
+ // The RG DS's GPU runs ARM's libmali (mali_kbase, /dev/mali0; there is no DRM render node), so libmali's EGL in
+@@ -154,31 +153,6 @@ static char *slurp(const char *path, size_t *n) {
+     if (b) { b[len] = 0; *n = len; }
+     return b;
+ }
+-/* ROCKNIX's built-ins, recognised in libdrastouch.so by what they contain (strings are NUL-separated) */
+-static char *drastouch_source(const char *name, int vertex) {
+-    static const struct { const char *name, *has, *hasnt; } sig[] = {
+-        { "sharp-shimmerless", "pixel_tl", 0 },
+-        { "lcd1x-nds-color", "vec3(1.91)", 0 },
+-        { "lcd3x", "col_r", "1.91" },
+-        { "scanlines", "float scan", 0 },
+-        { "quilez", "15.0", 0 },
+-        { "sharp-bilinear", "region_range", "gl_FragCoord" },
+-    };
+-    const char *has = vertex ? "attribute vec2 a_position" : 0, *hasnt = 0;
+-    for (size_t i = 0; !vertex && i < sizeof sig / sizeof sig[0]; i++)
+-        if (!strcmp(name, sig[i].name)) { has = sig[i].has; hasnt = sig[i].hasnt; }
+-    if (!has) return 0;
+-    size_t n; char *d = slurp("/usr/lib/libdrastouch.so", &n); if (!d) return 0;
+-    char *r = 0;
+-    for (size_t i = 0; i < n && !r; ) {
+-        char *s = d + i; size_t l = strnlen(s, n - i);
+-        if (l > 40 && (vertex ? strstr(s, "gl_Position") : strstr(s, "gl_FragColor")) && strstr(s, has) &&
+-            (!hasnt || !strstr(s, hasnt))) r = strdup(s);
+-        i += l + 1;
+-    }
+-    free(d);
+-    return r;
+-}
+ static const char *default_vs =
+     "attribute vec2 a_position;\nattribute vec2 a_texcoord;\nvarying vec2 v_texcoord;\n"
+     "void main() {\n    gl_Position = vec4(a_position, 0.0, 1.0);\n    v_texcoord = a_texcoord;\n}\n";
+@@ -383,22 +357,22 @@ int shader_init(int fd, const char *name) {
+     up_fmt = gx && strstr(gx, "GL_EXT_texture_format_BGRA8888") ? 0x80E1 /* GL_BGRA_EXT */ : 0x1908 /* GL_RGBA */;
+     ready = 1;
+     }
+-    /* .frag files: DSFLIP_SHADER_DIR, ROCKNIX's DraStic shader folder, then shaders/ beside libdsflip.so (the
+-     * standalone package's layout) */
+-    char path[600] = "", dirs[3][512]; size_t n; int nd = 0;
++    /* .frag files: DSFLIP_SHADER_DIR (when set), then shaders/ beside the shared object (the standalone package's
++     * layout); no OS shader folders (PARTY-035) */
++    char path[600] = "", dirs[2][512]; size_t n; int nd = 0;
+     const char *sdir = getenv("DSFLIP_SHADER_DIR");
+     if (sdir && *sdir) snprintf(dirs[nd++], sizeof dirs[0], "%s", sdir);
+-    snprintf(dirs[nd++], sizeof dirs[0], "/storage/.config/drastic/shaders");
+     Dl_info di;
+-    if (dladdr((void *)shader_init, &di) && di.dli_fname && strrchr(di.dli_fname, '/'))
++    if (dladdr((void *)shader_init, &di) && di.dli_fname && strrchr(di.dli_fname, '/') && nd < 2)
+         snprintf(dirs[nd++], sizeof dirs[0], "%.*s/shaders", (int)(strrchr(di.dli_fname, '/') - di.dli_fname), di.dli_fname);
+-    char *fs = drastouch_source(name, 0), *vs = drastouch_source(name, 1);
+-    const char *from = "libdrastouch";
++    char *fs = NULL;
++    char *vs = NULL;   /* (no built-in vertex source any more: the default one is used) */
++    const char *from = "";
+     for (int i = 0; i < nd && !fs; i++) {
+         snprintf(path, sizeof path, "%s/%s.frag", dirs[i], name);
+         fs = slurp(path, &n); from = path;
+     }
+-    if (!fs) { SLOG("[shader] unknown shader \"%s\" (not built into libdrastouch, no %s.frag in the shader folders)\n", name, name); return 0; }
++    if (!fs) { SLOG("[shader] unknown shader \"%s\" (no %s.frag in the shader folders)\n", name, name); return 0; }
+     { const char *m = strstr(fs, "dsflip-viewport:"); char word[16];
+       vp_integer = 0;
+       if (m && sscanf(m + 16, "%d %d %d %d", &vp[0], &vp[1], &vp[2], &vp[3]) == 4)
