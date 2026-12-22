@@ -7,13 +7,26 @@ CFLAGS += -std=c99 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURC
 SRC := src/line.c src/partyctl.c src/roomctl.c
 OUT ?= build
 
-.PHONY: test clean
-test: $(OUT)/test_partyctl
+.PHONY: test clean hud-font
+test: $(OUT)/test_partyctl $(OUT)/test_hud
 	$(OUT)/test_partyctl
+	$(OUT)/test_hud $(HUD_OUT)
 
 $(OUT)/test_partyctl: tests/test_partyctl.c $(SRC) include/pixelado/*.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ tests/test_partyctl.c $(SRC)
+
+# the HUD's pictures (PPM) go to HUD_OUT when given (make test HUD_OUT=dir); the check alone otherwise
+HUD_OUT ?= -
+HUD_SRC := src/hud.c
+
+$(OUT)/test_hud: tests/test_hud.c $(HUD_SRC) src/hud_font.h include/pixelado/hud.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -o $@ tests/test_hud.c $(HUD_SRC)
+
+# the brand's font baked again (needs freetype: freetype-config); the table is committed
+hud-font:
+	sh tools/gen_hud_font.sh
 
 clean:
 	rm -rf $(OUT)
