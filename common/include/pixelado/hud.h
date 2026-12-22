@@ -3,12 +3,14 @@
  * system's name (NDS, GBA) and the frame rate (60 FPS). Nothing else: no latency, bitrate, quality or temperature.
  *
  * The tone is a threshold, never a guess: the frame rate is good from 55 FPS, a warning from 40, bad below (the
- * rate rounded to a whole number). A missing value is drawn as an em dash: "—" for the system, "— FPS" for the rate.
+ * rate rounded to a whole number). A missing value is drawn as an em dash: "— FPS" for the rate. For now the HUD is
+ * the rate alone: the system's name is kept in the values but not drawn.
  *
  * Geometry is in pixels of a 480p panel (1 px per design unit) and doubles on the 1024x768 class (pxhud_scale). The
  * text is Geist Pixel Square baked in hud_font.h, one module per pixel: no antialiasing, every position an integer. The
- * glyphs are 19 px tall, so a chip is 21 px: the glyphs and a 1 px night.600 frame, on an opaque night.950 plate with
- * rounded corners. Both chips sit in the top-right corner of the box, 6 px in from its edges.
+ * glyphs are 13 px tall (the 19-module design resampled): the chip is 21 px, the glyphs with 4 px of air above and
+ * below and 6 px at each side, on an opaque night.950 plate with a 1 px night.600 frame at its edge and rounded
+ * corners. The chip sits in the top-right corner of the box, 6 px in from its edges.
  *
  * The module is the picture's own pixel: a picture drawn smaller than its panel and stretched by the scaler gets the
  * HUD stretched with it. The caller passes the picture at the panel's size (muOS fbdev; retro's kms buffers) or
@@ -49,11 +51,11 @@ int pxhud_band_rows(int panel_w, int h);
 /* the tone of a frame rate (x10): PXHUD_NEUTRAL when it is missing */
 pxhud_tone pxhud_fps_tone(int fps_x10);
 
-/* both chips in the top-right corner of a whole picture: a single screen (muOS RG34XXSP, 720x480) or a panel */
+/* the rate's chip in the top-right corner of a whole picture: a single screen (muOS RG34XXSP, 720x480) or a panel */
 void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v);
 
-/* both chips in the top-right corner of a box inside the picture (the video area of a dual screen's panel); clipped to
- * the picture. The box is in the picture's pixels. */
+/* the rate's chip in the top-right corner of a box inside the picture (the video area of a dual screen's panel); clipped
+ * to the picture. The box is in the picture's pixels. */
 void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box box, const pxhud_values *v);
 
 #ifdef __cplusplus

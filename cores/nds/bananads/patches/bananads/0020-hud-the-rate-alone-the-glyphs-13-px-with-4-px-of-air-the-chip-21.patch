@@ -1,0 +1,247 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] hud: the rate alone, the glyphs 13 px with 4 px of air, the chip 21 px
+
+The HUD shows the frame rate only: the system's name is kept in the values and not drawn for now. The glyphs are the
+brand's Geist Pixel Square at 13 rows (the 19-module design resampled by gen_hud_font, hud_font.h), so the chip keeps
+its 21 px height with 4 px of air above and below and 6 px at each side, on the same plate with its 1 px frame at
+the edge. The overlay plane (0019) and the CPU path draw the same chip; the chip does not grow.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/pixelado/hud.c b/bananads/src/pixelado/hud.c
+index e0e23ad..63ac897 100644
+--- a/bananads/src/pixelado/hud.c
++++ b/bananads/src/pixelado/hud.c
+@@ -1,18 +1,19 @@
+-/* pixelado-hud: the chips, the plates and the baked text (see include/pixelado/hud.h). C99, no allocation. */
++/* pixelado-hud: the chip, its plate and the baked text (see include/pixelado/hud.h). C99, no allocation. */
+ #include "pixelado/hud.h"
+ 
+ #include "hud_font.h"
+ 
+ #include <string.h>
+ 
+-/* the design (480p units = pixels) and the brand colours, XRGB8888. The glyphs are 19 modules tall (PXHUD_FONT_ROWS),
+- * one module per pixel on a 480p panel: the chip is the glyphs and a 1 px frame each side, 21 px in all. */
+-#define CHIP_BORDER 1  /* the plate's frame */
+-#define CHIP_PAD 4     /* the run's inset on each side */
+-#define CHIP_GAP 6     /* between the two chips */
++/* the design (480p units = pixels) and the brand colours, XRGB8888. The glyphs are PXHUD_FONT_ROWS modules tall (13: the
++ * 19-module design resampled, hud_font.h), one module per pixel on a 480p panel. The chip is the glyphs with 4 px of air
++ * above and below and 6 px at each side, on an opaque plate with a 1 px frame at its edge: 21 px high. */
++#define CHIP_PADX 6    /* the run's inset on each side */
++#define CHIP_PADY 4    /* the air above and below the glyphs */
++#define CHIP_BORDER 1  /* the plate's frame, at its outer edge */
+ #define CHIP_MARGIN 6  /* from the picture's (or the video area's) top-right corner */
+ #define CHIP_RADIUS 4  /* the plate's corner */
+-#define CHIP_BOX_H (PXHUD_FONT_ROWS + 2 * CHIP_BORDER)  /* the chip's height at 1x: 21 px */
++#define CHIP_BOX_H (PXHUD_FONT_ROWS + 2 * CHIP_PADY)  /* the chip's height at 1x: 21 px */
+ #define MAX_RUN 16     /* codepoints in one run ("100 FPS" and the dashes fit) */
+ 
+ #define C_BACKDROP 0x070B17u  /* night.950 */
+@@ -59,10 +60,6 @@ static void run_push(run_t *r, uint32_t cp) {
+     if (r->n < MAX_RUN) r->cp[r->n++] = cp;
+ }
+ 
+-static void run_text(run_t *r, const char *s) {
+-    for (; *s && r->n < MAX_RUN; s++) run_push(r, (unsigned char)*s);
+-}
+-
+ static void run_int(run_t *r, int v) {   /* a non-negative integer, decimal */
+     char d[12];
+     int j = 0;
+@@ -70,25 +67,12 @@ static void run_int(run_t *r, int v) {   /* a non-negative integer, decimal */
+     while (j) run_push(r, (uint32_t)(unsigned char)d[--j]);
+ }
+ 
+-/* the system's chip: its letters if the font has them, else the dash */
+-static void run_system(run_t *r, const char *system) {
+-    int ok = system && *system;
+-    for (const char *s = system; ok && s && *s; s++) {
+-        int known = 0;
+-        for (size_t g = 0; g < sizeof PXHUD_GLYPHS / sizeof PXHUD_GLYPHS[0]; g++)
+-            if (PXHUD_GLYPHS[g].cp == (uint32_t)(unsigned char)*s && *s != ' ') known = 1;
+-        ok = known;
+-    }
+-    if (ok) run_text(r, system);
+-    else run_push(r, CP_DASH);
+-}
+-
+-/* the rate's chip: "60 FPS", or "— FPS" when missing */
++/* the rate's run: "60 FPS", or "— FPS" when missing */
+ static void run_fps(run_t *r, int fps_x10) {
+     if (fps_x10 < 0) run_push(r, CP_DASH);
+     else run_int(r, (fps_x10 + 5) / 10);
+     run_push(r, ' ');
+-    run_text(r, "FPS");
++    for (const char *s = "FPS"; *s; s++) run_push(r, (unsigned char)*s);
+ }
+ 
+ static const pxhud_glyph *glyph_of(uint32_t cp) {
+@@ -107,7 +91,7 @@ static int run_width(const run_t *r, int k) {
+     return w;
+ }
+ 
+-static int chip_width(const run_t *r, int k) { return run_width(r, k) + 2 * CHIP_PAD * k; }
++static int chip_width(const run_t *r, int k) { return run_width(r, k) + 2 * CHIP_PADX * k; }
+ 
+ /* a pixel inside a w x h rectangle with corners of radius r (relative coordinates): whole pixels, the pixel's centre
+  * against the corner's centre, doubled to stay in integers */
+@@ -133,8 +117,8 @@ static void fill(uint32_t *px, int pitch, int w, int h, int x0, int y0, int x1,
+     }
+ }
+ 
+-/* one chip: the plate (opaque, a frame of CHIP_BORDER*k), then the run in its tone, the glyphs' rows at the chip's top
+- * inset by the frame (the chip is exactly the glyphs' height plus the two frames) */
++/* one chip: the plate (opaque, a frame of CHIP_BORDER*k at its edge), then the run in its tone, its glyphs centred
++ * between the air above and below */
+ static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int cw, int k, const run_t *r, uint32_t ink) {
+     const int ch = CHIP_BOX_H * k, rad = CHIP_RADIUS * k, bd = CHIP_BORDER * k;
+     for (int j = 0; j < ch; j++) {
+@@ -147,8 +131,8 @@ static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int c
+             else if (in_rounded(i, j, cw, ch, rad)) px[(size_t)py * pitch + px_x] = C_BORDER;
+         }
+     }
+-    /* the run: its glyphs' modules, k x k pixels each, from the top of the glyphs' rows */
+-    const int tx0 = x + CHIP_PAD * k, ty0 = y + bd;
++    /* the run: its glyphs' modules, k x k pixels each, the glyphs' top at the air above them */
++    const int tx0 = x + CHIP_PADX * k, ty0 = y + CHIP_PADY * k;
+     int tx = tx0;
+     for (int i = 0; i < r->n; i++) {
+         const pxhud_glyph *g = glyph_of(r->cp[i]);
+@@ -164,25 +148,18 @@ static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int c
+     }
+ }
+ 
+-/* the two chips' runs, built once per call */
+-static void build_runs(const pxhud_values *v, run_t *sys, run_t *fps) {
+-    sys->n = 0;
+-    fps->n = 0;
+-    run_system(sys, v->system);
+-    run_fps(fps, v->fps_x10);
+-}
+-
+-/* both chips right-aligned in the box's top-right corner: the rate on the right, the system on its left */
++/* the frame rate's chip, right-aligned in the box's top-right corner, CHIP_MARGIN in from its edges. The system's name
++ * (v->system) is not drawn for now: the HUD is the rate alone. */
+ void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box box, const pxhud_values *v) {
+     if (!px || !v || w <= 0 || h <= 0 || box.w <= 0 || box.h <= 0) return;
+     const int k = pxhud_scale(box.w);
+-    run_t sys, fps;
+-    build_runs(v, &sys, &fps);
+-    const int mg = CHIP_MARGIN * k, ch_w_fps = chip_width(&fps, k), ch_w_sys = chip_width(&sys, k);
+-    const int y = box.y + mg, fx = box.x + box.w - mg - ch_w_fps, sx = fx - CHIP_GAP * k - ch_w_sys;
+-    if (sx < box.x + mg) return;   /* too narrow for both: nothing is drawn */
+-    draw_chip(px, pitch, w, h, sx, y, ch_w_sys, k, &sys, tone_ink(PXHUD_NEUTRAL));
+-    draw_chip(px, pitch, w, h, fx, y, ch_w_fps, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
++    run_t fps;
++    fps.n = 0;
++    run_fps(&fps, v->fps_x10);
++    const int mg = CHIP_MARGIN * k, cw = chip_width(&fps, k);
++    const int y = box.y + mg, fx = box.x + box.w - mg - cw;
++    if (fx < box.x + mg) return;   /* too narrow: nothing is drawn */
++    draw_chip(px, pitch, w, h, fx, y, cw, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
+ }
+ 
+ void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v) {
+diff --git a/bananads/src/pixelado/hud.h b/bananads/src/pixelado/hud.h
+index aba60f5..545316b 100644
+--- a/bananads/src/pixelado/hud.h
++++ b/bananads/src/pixelado/hud.h
+@@ -3,12 +3,14 @@
+  * system's name (NDS, GBA) and the frame rate (60 FPS). Nothing else: no latency, bitrate, quality or temperature.
+  *
+  * The tone is a threshold, never a guess: the frame rate is good from 55 FPS, a warning from 40, bad below (the
+- * rate rounded to a whole number). A missing value is drawn as an em dash: "—" for the system, "— FPS" for the rate.
++ * rate rounded to a whole number). A missing value is drawn as an em dash: "— FPS" for the rate. For now the HUD is
++ * the rate alone: the system's name is kept in the values but not drawn.
+  *
+  * Geometry is in pixels of a 480p panel (1 px per design unit) and doubles on the 1024x768 class (pxhud_scale). The
+  * text is Geist Pixel Square baked in hud_font.h, one module per pixel: no antialiasing, every position an integer. The
+- * glyphs are 19 px tall, so a chip is 21 px: the glyphs and a 1 px night.600 frame, on an opaque night.950 plate with
+- * rounded corners. Both chips sit in the top-right corner of the box, 6 px in from its edges.
++ * glyphs are 13 px tall (the 19-module design resampled): the chip is 21 px, the glyphs with 4 px of air above and
++ * below and 6 px at each side, on an opaque night.950 plate with a 1 px night.600 frame at its edge and rounded
++ * corners. The chip sits in the top-right corner of the box, 6 px in from its edges.
+  *
+  * The module is the picture's own pixel: a picture drawn smaller than its panel and stretched by the scaler gets the
+  * HUD stretched with it. The caller passes the picture at the panel's size (muOS fbdev; retro's kms buffers) or
+@@ -49,11 +51,11 @@ int pxhud_band_rows(int panel_w, int h);
+ /* the tone of a frame rate (x10): PXHUD_NEUTRAL when it is missing */
+ pxhud_tone pxhud_fps_tone(int fps_x10);
+ 
+-/* both chips in the top-right corner of a whole picture: a single screen (muOS RG34XXSP, 720x480) or a panel */
++/* the rate's chip in the top-right corner of a whole picture: a single screen (muOS RG34XXSP, 720x480) or a panel */
+ void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v);
+ 
+-/* both chips in the top-right corner of a box inside the picture (the video area of a dual screen's panel); clipped to
+- * the picture. The box is in the picture's pixels. */
++/* the rate's chip in the top-right corner of a box inside the picture (the video area of a dual screen's panel); clipped
++ * to the picture. The box is in the picture's pixels. */
+ void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box box, const pxhud_values *v);
+ 
+ #ifdef __cplusplus
+diff --git a/bananads/src/pixelado/hud_font.h b/bananads/src/pixelado/hud_font.h
+index 5886230..9b2b6dd 100644
+--- a/bananads/src/pixelado/hud_font.h
++++ b/bananads/src/pixelado/hud_font.h
+@@ -1,36 +1,37 @@
+ /* GENERATED by pixelado-cores/common/tools/gen_hud_font.sh from Geist Pixel Square (SIL OFL 1.1, the brand's
+  * copy). Do not edit: change the font or the tool, then run the script. One bit per module, bit 0 the
+- * leftmost column, row 0 the top (module row 18) and the last the baseline. */
++ * leftmost column, row 0 the top: the 19-module design resampled to 13 rows (a cell set when half its
++ * design modules are). */
+ #ifndef PXHUD_FONT_H
+ #define PXHUD_FONT_H
+ 
+ #include <stdint.h>
+ 
+-#define PXHUD_FONT_ROWS 19
++#define PXHUD_FONT_ROWS 13
+ 
+ typedef struct { uint32_t cp; uint8_t cols; uint32_t rows[PXHUD_FONT_ROWS]; } pxhud_glyph;
+ 
+ static const pxhud_glyph PXHUD_GLYPHS[] = {
+-    { 0x0030u, 15, { 0x003E0u, 0x00FF8u, 0x00C18u, 0x01C0Cu, 0x01E0Cu, 0x03606u, 0x03306u, 0x03306u, 0x03186u, 0x03186u, 0x030C6u, 0x030C6u, 0x03066u, 0x03066u, 0x0183Cu, 0x0183Cu, 0x00C18u, 0x00FF8u, 0x003E0u } },   /* 0 */
+-    { 0x0031u, 13, { 0x000C0u, 0x000C0u, 0x000C0u, 0x000FCu, 0x000FCu, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x007FCu, 0x007FCu } },   /* 1 */
+-    { 0x0032u, 17, { 0x00FC0u, 0x03FF0u, 0x03038u, 0x06018u, 0x0600Cu, 0x0600Cu, 0x06000u, 0x07000u, 0x03800u, 0x01E00u, 0x00780u, 0x001C0u, 0x000E0u, 0x00070u, 0x00030u, 0x00018u, 0x00018u, 0x07FFCu, 0x07FFCu } },   /* 2 */
+-    { 0x0033u, 16, { 0x007E0u, 0x00FF8u, 0x01C18u, 0x0180Cu, 0x0180Cu, 0x01800u, 0x01800u, 0x00C00u, 0x003C0u, 0x00FC0u, 0x01C00u, 0x01800u, 0x03000u, 0x03000u, 0x0300Cu, 0x0300Cu, 0x0181Cu, 0x01FF8u, 0x007F0u } },   /* 3 */
+-    { 0x0034u, 18, { 0x03000u, 0x03000u, 0x03800u, 0x03C00u, 0x03E00u, 0x03700u, 0x03380u, 0x031C0u, 0x030E0u, 0x03070u, 0x03038u, 0x03018u, 0x0300Cu, 0x0FFFCu, 0x0FFFCu, 0x03000u, 0x03000u, 0x03000u, 0x03000u } },   /* 4 */
+-    { 0x0035u, 15, { 0x01FF8u, 0x01FF8u, 0x00018u, 0x00018u, 0x00018u, 0x0000Cu, 0x003CCu, 0x00FECu, 0x00C1Cu, 0x0180Cu, 0x03800u, 0x03000u, 0x03000u, 0x03000u, 0x0300Cu, 0x0180Cu, 0x01C18u, 0x00FF8u, 0x007E0u } },   /* 5 */
+-    { 0x0036u, 17, { 0x00FC0u, 0x03FF0u, 0x03030u, 0x06018u, 0x06018u, 0x0000Cu, 0x0000Cu, 0x00FCCu, 0x01FECu, 0x0381Cu, 0x0300Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x03018u, 0x03838u, 0x01FF0u, 0x007C0u } },   /* 6 */
+-    { 0x0037u, 15, { 0x03FFEu, 0x03FFEu, 0x01800u, 0x01800u, 0x00C00u, 0x00E00u, 0x00700u, 0x00300u, 0x00180u, 0x00180u, 0x001C0u, 0x000C0u, 0x000C0u, 0x000E0u, 0x00060u, 0x00060u, 0x00060u, 0x00060u, 0x00060u } },   /* 7 */
+-    { 0x0038u, 17, { 0x007C0u, 0x01FF0u, 0x01830u, 0x03018u, 0x03018u, 0x03018u, 0x03018u, 0x01830u, 0x007C0u, 0x01FF0u, 0x03838u, 0x03018u, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x03018u, 0x03FF8u, 0x00FE0u } },   /* 8 */
+-    { 0x0039u, 17, { 0x007C0u, 0x01FF0u, 0x03838u, 0x03018u, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x07018u, 0x06FF8u, 0x067E0u, 0x06000u, 0x06000u, 0x0300Cu, 0x0301Cu, 0x01838u, 0x01FF0u, 0x007C0u } },   /* 9 */
+-    { 0x0046u, 15, { 0x03FFCu, 0x03FFCu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x01FFCu, 0x01FFCu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu } },   /* F */
+-    { 0x0050u, 16, { 0x007FCu, 0x01FFCu, 0x0380Cu, 0x0300Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0300Cu, 0x0380Cu, 0x01FFCu, 0x007FCu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu } },   /* P */
+-    { 0x0053u, 17, { 0x007E0u, 0x01FF8u, 0x03818u, 0x0300Cu, 0x0600Cu, 0x0600Cu, 0x0000Cu, 0x0001Cu, 0x001F8u, 0x00FE0u, 0x03F00u, 0x03800u, 0x06000u, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x03018u, 0x03FF8u, 0x00FE0u } },   /* S */
+-    { 0x004Eu, 17, { 0x0601Cu, 0x0603Cu, 0x0603Cu, 0x0606Cu, 0x0606Cu, 0x060CCu, 0x060CCu, 0x0618Cu, 0x0618Cu, 0x0630Cu, 0x0630Cu, 0x0660Cu, 0x0660Cu, 0x06C0Cu, 0x06C0Cu, 0x0700Cu, 0x0700Cu, 0x0600Cu, 0x0600Cu } },   /* N */
+-    { 0x0044u, 18, { 0x007FCu, 0x01FFCu, 0x0380Cu, 0x0300Cu, 0x0600Cu, 0x0600Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0600Cu, 0x0600Cu, 0x0300Cu, 0x0380Cu, 0x01FFCu, 0x007FCu } },   /* D */
+-    { 0x0047u, 18, { 0x01FC0u, 0x07FF0u, 0x0E038u, 0x0C018u, 0x1800Cu, 0x1800Cu, 0x00006u, 0x00006u, 0x00006u, 0x00006u, 0x1FE06u, 0x1FE06u, 0x18006u, 0x1800Cu, 0x1800Cu, 0x18018u, 0x1C038u, 0x1BFF0u, 0x19FC0u } },   /* G */
+-    { 0x0042u, 17, { 0x007FCu, 0x01FFCu, 0x0180Cu, 0x0300Cu, 0x0300Cu, 0x0300Cu, 0x0180Cu, 0x0180Cu, 0x007FCu, 0x01FFCu, 0x0380Cu, 0x0700Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0700Cu, 0x0380Cu, 0x01FFCu, 0x007FCu } },   /* B */
+-    { 0x0041u, 16, { 0x00180u, 0x00180u, 0x003C0u, 0x003C0u, 0x00660u, 0x00660u, 0x00660u, 0x00C30u, 0x00C30u, 0x00C30u, 0x01818u, 0x01FF8u, 0x01FF8u, 0x0300Cu, 0x0300Cu, 0x0300Cu, 0x06006u, 0x06006u, 0x06006u } },   /* A */
+-    { 0x0020u, 10, { 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* space */
+-    { 0x2014u, 18, { 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x1FFFEu, 0x1FFFEu, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* em dash */
++    { 0x0030u, 10, { 0x00078u, 0x000FCu, 0x00184u, 0x001C6u, 0x00342u, 0x00362u, 0x00322u, 0x00332u, 0x00312u, 0x0031Au, 0x0018Eu, 0x0008Cu, 0x000FCu } },   /* 0 */
++    { 0x0031u, 9, { 0x00030u, 0x00030u, 0x0003Cu, 0x0003Cu, 0x00030u, 0x00030u, 0x00030u, 0x00030u, 0x00030u, 0x00030u, 0x00030u, 0x00030u, 0x000FCu } },   /* 1 */
++    { 0x0032u, 12, { 0x001F0u, 0x003F8u, 0x0060Cu, 0x00604u, 0x00604u, 0x00600u, 0x00380u, 0x000E0u, 0x00070u, 0x00018u, 0x00008u, 0x0000Cu, 0x007FCu } },   /* 2 */
++    { 0x0033u, 11, { 0x000F0u, 0x001FCu, 0x0018Cu, 0x00104u, 0x00100u, 0x00180u, 0x000F0u, 0x00180u, 0x00300u, 0x00300u, 0x00304u, 0x0010Cu, 0x001F8u } },   /* 3 */
++    { 0x0034u, 12, { 0x00300u, 0x00300u, 0x00380u, 0x003C0u, 0x00360u, 0x00330u, 0x00318u, 0x0030Cu, 0x00304u, 0x007FEu, 0x007FCu, 0x00300u, 0x00300u } },   /* 4 */
++    { 0x0035u, 10, { 0x001FCu, 0x001FCu, 0x0000Cu, 0x0000Cu, 0x00076u, 0x000FEu, 0x00186u, 0x00380u, 0x00300u, 0x00300u, 0x00106u, 0x0018Cu, 0x000FCu } },   /* 5 */
++    { 0x0036u, 12, { 0x001F0u, 0x003F8u, 0x00608u, 0x0060Cu, 0x00004u, 0x001F4u, 0x003FCu, 0x00204u, 0x00604u, 0x00604u, 0x0060Cu, 0x0031Cu, 0x001F8u } },   /* 6 */
++    { 0x0037u, 10, { 0x003FEu, 0x003FEu, 0x00180u, 0x00080u, 0x000C0u, 0x00060u, 0x00020u, 0x00030u, 0x00030u, 0x00038u, 0x00018u, 0x00018u, 0x00018u } },   /* 7 */
++    { 0x0038u, 12, { 0x000F0u, 0x003F8u, 0x00308u, 0x0020Cu, 0x0020Cu, 0x00318u, 0x001F8u, 0x0031Cu, 0x0060Cu, 0x00604u, 0x00604u, 0x0020Cu, 0x003F8u } },   /* 8 */
++    { 0x0039u, 12, { 0x000F0u, 0x003F8u, 0x0030Cu, 0x00604u, 0x00604u, 0x00604u, 0x0060Cu, 0x007FCu, 0x006F0u, 0x00600u, 0x0020Cu, 0x0031Cu, 0x001F8u } },   /* 9 */
++    { 0x0046u, 10, { 0x003FEu, 0x003FEu, 0x00006u, 0x00006u, 0x00006u, 0x00006u, 0x001FEu, 0x001FEu, 0x00006u, 0x00006u, 0x00006u, 0x00006u, 0x00006u } },   /* F */
++    { 0x0050u, 11, { 0x000FCu, 0x001FCu, 0x00304u, 0x00604u, 0x00604u, 0x00304u, 0x003FCu, 0x000FCu, 0x00004u, 0x00004u, 0x00004u, 0x00004u, 0x00004u } },   /* P */
++    { 0x0053u, 12, { 0x000F0u, 0x003FCu, 0x0030Cu, 0x00604u, 0x00404u, 0x0000Cu, 0x001F8u, 0x003C0u, 0x00700u, 0x00604u, 0x00604u, 0x0020Cu, 0x003F8u } },   /* S */
++    { 0x004Eu, 12, { 0x0060Cu, 0x0061Cu, 0x0061Cu, 0x00614u, 0x00634u, 0x00664u, 0x00664u, 0x006C4u, 0x00684u, 0x00784u, 0x00704u, 0x00604u, 0x00604u } },   /* N */
++    { 0x0044u, 12, { 0x000FEu, 0x001FEu, 0x00306u, 0x00206u, 0x00606u, 0x00606u, 0x00606u, 0x00606u, 0x00606u, 0x00206u, 0x00306u, 0x00386u, 0x001FEu } },   /* D */
++    { 0x0047u, 12, { 0x001F0u, 0x003F8u, 0x0060Cu, 0x00C06u, 0x00406u, 0x00002u, 0x00002u, 0x00FC2u, 0x00FC2u, 0x00C06u, 0x00C04u, 0x00E0Cu, 0x00DF8u } },   /* G */
++    { 0x0042u, 12, { 0x000FCu, 0x003FCu, 0x00304u, 0x00204u, 0x00304u, 0x00304u, 0x001FCu, 0x00304u, 0x00604u, 0x00604u, 0x00604u, 0x00304u, 0x001FCu } },   /* B */
++    { 0x0041u, 11, { 0x00060u, 0x00060u, 0x00070u, 0x000D0u, 0x000D0u, 0x00198u, 0x00198u, 0x0010Cu, 0x001FCu, 0x00304u, 0x00304u, 0x00606u, 0x00606u } },   /* A */
++    { 0x0020u, 7, { 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* space */
++    { 0x2014u, 12, { 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00FFEu, 0x007FEu, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* em dash */
+ };
+ 
+ #endif /* PXHUD_FONT_H */
