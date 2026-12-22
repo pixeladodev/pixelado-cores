@@ -1,0 +1,231 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] hud: the HUD on the top panel at 1 px modules, off where the panels scale a DS-sized picture
+
+The HUD was drawn over the bottom panel's buffer. On the hw path (VOP2 scales the frame) that buffer is the DS
+screen's 256x192 picture, which the plane stretches 2.5x on a 640x480 panel: a 30 px chip became ~75 px, and
+pxhud_scale saw 256 and gave 1 px modules. Panel-sized pictures (the CPU path, muOS fbdev) are not stretched.
+
+The HUD now sits in the top-right corner of the top panel's picture (out[0]). Its geometry is the 480p design
+of common/src/hud.c: 19 px glyphs, a 1 px frame, a 21 px chip, 6 px from the edges. On the hw path the HUD is off
+and the FPS counter stays (g_hud_drawable, set after the panels open), so no giant chips are drawn: a plane of the
+panel's own size is the way to draw it there.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index cf9c9f3..65410a6 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -1055,10 +1055,10 @@ struct Display {
+         const bool comp0 = out[0] == &cbuf[0] || out[0] == &cbuf[1];
+         return comp0 ? out[1] : out[0];
+     }
+-    // Pixelado's HUD (kms.hud): the bottom panel's game picture, its top band (menu.c's bmenu_hud_band), over the picture as
+-    // it goes to the screen. Never over the companion's pictures (cbuf: banana-ui's, copied in only where they changed).
++    // Pixelado's HUD (kms.hud): the top panel's picture, its top-right corner (menu.c's bmenu_hud_band), over the picture
++    // as it goes to the screen. Never over the companion's pictures (cbuf: banana-ui's, copied in only where they changed).
+     void hud_band(const Buf* const* out) {
+-        const Buf* b = out[1];
++        const Buf* b = out[0];
+         if (!bmenu_hud_on() || !b || !b->map || b == &cbuf[0] || b == &cbuf[1]) return;
+         const int w = (int)b->w, h = (int)b->h, rows = bmenu_hud_rows(w, h);
+         if (!b->r565) {
+@@ -1956,6 +1956,7 @@ struct MenuOpts {
+     int ff_speed = 2;  // kms.ff_speed: fast-forward's speed when the hotkey turns it on (2, 3 or 99, Max)
+ };
+ static MenuOpts g_opts;
++static bool g_hud_drawable = true;  // kms.hud can be drawn on these panels: their pictures are panel-sized (set after dp.open)
+ // the 3D effects chosen in the menu (bit 0 edge marking, bit 1 fog), for the emulator's thread to apply before its next
+ // frame (the menu may be open over a running game); -1: nothing new
+ static std::atomic<int> g_fx_req{-1};
+@@ -2002,7 +2003,7 @@ static void save_opt(const char* key, const std::string& v) {
+ // Pixelado's HUD (Party's HUD row, key=hud): saved as kms.hud, for this game and the next ones
+ static void set_hud(bool on) {
+     g_opts.hud = on;
+-    bmenu_hud(on);
++    bmenu_hud(on && g_hud_drawable);
+     save_opt("kms.hud", on ? "on" : "off");
+ }
+ // F + X: fast-forward on at the speed last chosen in the menu, or off
+@@ -2256,6 +2257,13 @@ int run_kms(Emu& emu, const Config& cfg) {
+         dp.close();
+         return 1;
+     }
++    // Pixelado's HUD is drawn into the picture at the panel's pixels: only where the picture is panel-sized (the CPU
++    // scales it). Where the plane scales a DS-sized picture (hw) a module would be stretched ~2.5x on the panel: the FPS
++    // counter stays there and the HUD is off (kms.hud is kept). A plane of the panel's own size would lift this.
++    g_hud_drawable = !dp.hw;
++    bmenu_hud(g_opts.hud && g_hud_drawable);
++    if (g_opts.hud && !g_hud_drawable)
++        Log(LogLevel::Warn, "[kms] HUD: the panels scale a DS-sized picture (hw): the FPS counter instead\n");
+     if (lowlat) {
+         dp.lowlat = true;
+         if (long m = cfg.num("kms.lowlat_margin_us", 0); m > 0) dp.margin_us = dp.margin_base = (double)m;
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index 4e7efcf..be06ed2 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -2096,8 +2096,7 @@ void bmenu_hud(int on) { hud_on = on != 0; }
+ int bmenu_hud_on(void) { return hud_on; }
+ void bmenu_hud_fps(int fps_x10) { hud_fps = fps_x10; }
+ int bmenu_hud_rows(int w, int h) {   /* the top rows the HUD's band takes: its margin and its chip, at the picture's scale */
+-    const int r = (8 + 30) * pxhud_scale(w);
+-    return r > h ? h : r;
++    return pxhud_band_rows(w, h);
+ }
+ int bmenu_hud_band(uint32_t *px, int pitch, int w, int h) {   /* the band over a w x h picture (the video area: the panel) */
+     if (!hud_on || !px) return 0;
+diff --git a/bananads/src/pixelado/hud.c b/bananads/src/pixelado/hud.c
+index 2e74dfe..e0e23ad 100644
+--- a/bananads/src/pixelado/hud.c
++++ b/bananads/src/pixelado/hud.c
+@@ -5,13 +5,14 @@
+ 
+ #include <string.h>
+ 
+-/* the design (480p units = pixels) and the brand colours, XRGB8888 */
+-#define CHIP_H 30      /* 5/6 of the bar's chip: the HUD is read over a moving picture */
+-#define CHIP_PAD 6     /* the run's inset on each side */
+-#define CHIP_GAP 12    /* between the two chips */
+-#define CHIP_MARGIN 8  /* from the picture's (or the video area's) edges: one grid unit */
+-#define CHIP_RADIUS 8  /* the plate's corner */
+-#define CHIP_BORDER 2  /* the plate's frame */
++/* the design (480p units = pixels) and the brand colours, XRGB8888. The glyphs are 19 modules tall (PXHUD_FONT_ROWS),
++ * one module per pixel on a 480p panel: the chip is the glyphs and a 1 px frame each side, 21 px in all. */
++#define CHIP_BORDER 1  /* the plate's frame */
++#define CHIP_PAD 4     /* the run's inset on each side */
++#define CHIP_GAP 6     /* between the two chips */
++#define CHIP_MARGIN 6  /* from the picture's (or the video area's) top-right corner */
++#define CHIP_RADIUS 4  /* the plate's corner */
++#define CHIP_BOX_H (PXHUD_FONT_ROWS + 2 * CHIP_BORDER)  /* the chip's height at 1x: 21 px */
+ #define MAX_RUN 16     /* codepoints in one run ("100 FPS" and the dashes fit) */
+ 
+ #define C_BACKDROP 0x070B17u  /* night.950 */
+@@ -31,6 +32,11 @@ typedef struct {
+ 
+ int pxhud_scale(int panel_w) { return panel_w >= 960 ? 2 : 1; }
+ 
++int pxhud_band_rows(int panel_w, int h) {
++    const int r = (CHIP_MARGIN + CHIP_BOX_H) * pxhud_scale(panel_w);
++    return r > h ? h : r;
++}
++
+ pxhud_tone pxhud_fps_tone(int fps_x10) {
+     if (fps_x10 < 0) return PXHUD_NEUTRAL;
+     const int v = (fps_x10 + 5) / 10;
+@@ -91,7 +97,7 @@ static const pxhud_glyph *glyph_of(uint32_t cp) {
+     return NULL;
+ }
+ 
+-/* the run's width in pixels: its advances, module k px each */
++/* the run's width in pixels: its advances, k px each */
+ static int run_width(const run_t *r, int k) {
+     int w = 0;
+     for (int i = 0; i < r->n; i++) {
+@@ -127,9 +133,10 @@ static void fill(uint32_t *px, int pitch, int w, int h, int x0, int y0, int x1,
+     }
+ }
+ 
+-/* one chip: the plate (opaque, a frame of CHIP_BORDER*k), then the run in its tone, centred on the chip's height */
++/* one chip: the plate (opaque, a frame of CHIP_BORDER*k), then the run in its tone, the glyphs' rows at the chip's top
++ * inset by the frame (the chip is exactly the glyphs' height plus the two frames) */
+ static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int cw, int k, const run_t *r, uint32_t ink) {
+-    const int ch = CHIP_H * k, rad = CHIP_RADIUS * k, bd = CHIP_BORDER * k;
++    const int ch = CHIP_BOX_H * k, rad = CHIP_RADIUS * k, bd = CHIP_BORDER * k;
+     for (int j = 0; j < ch; j++) {
+         const int py = y + j;
+         if (py < 0 || py >= h) continue;
+@@ -140,8 +147,8 @@ static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int c
+             else if (in_rounded(i, j, cw, ch, rad)) px[(size_t)py * pitch + px_x] = C_BORDER;
+         }
+     }
+-    /* the run: its glyphs' modules, k x k pixels each, the cap height centred */
+-    const int tx0 = x + CHIP_PAD * k, ty0 = y + (ch - 19 * k) / 2;
++    /* the run: its glyphs' modules, k x k pixels each, from the top of the glyphs' rows */
++    const int tx0 = x + CHIP_PAD * k, ty0 = y + bd;
+     int tx = tx0;
+     for (int i = 0; i < r->n; i++) {
+         const pxhud_glyph *g = glyph_of(r->cp[i]);
+@@ -165,26 +172,20 @@ static void build_runs(const pxhud_values *v, run_t *sys, run_t *fps) {
+     run_fps(fps, v->fps_x10);
+ }
+ 
+-void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v) {
+-    if (!px || !v || w <= 0 || h <= 0) return;
+-    const int k = pxhud_scale(w);
++/* both chips right-aligned in the box's top-right corner: the rate on the right, the system on its left */
++void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box box, const pxhud_values *v) {
++    if (!px || !v || w <= 0 || h <= 0 || box.w <= 0 || box.h <= 0) return;
++    const int k = pxhud_scale(box.w);
+     run_t sys, fps;
+     build_runs(v, &sys, &fps);
+     const int mg = CHIP_MARGIN * k, ch_w_fps = chip_width(&fps, k), ch_w_sys = chip_width(&sys, k);
+-    const int fx = w - mg - ch_w_fps, sx = fx - CHIP_GAP * k - ch_w_sys;
+-    if (sx < 0) return;   /* no room for both: the picture is too narrow for the HUD, nothing is drawn */
+-    draw_chip(px, pitch, w, h, sx, mg, ch_w_sys, k, &sys, tone_ink(PXHUD_NEUTRAL));
+-    draw_chip(px, pitch, w, h, fx, mg, ch_w_fps, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
+-}
+-
+-void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box video, const pxhud_values *v) {
+-    if (!px || !v || w <= 0 || h <= 0 || video.w <= 0 || video.h <= 0) return;
+-    const int k = pxhud_scale(video.w);
+-    run_t sys, fps;
+-    build_runs(v, &sys, &fps);
+-    const int mg = CHIP_MARGIN * k, ch_w_fps = chip_width(&fps, k), ch_w_sys = chip_width(&sys, k);
+-    const int y = video.y + mg, sx = video.x + mg, fx = video.x + video.w - mg - ch_w_fps;
+-    if (fx < sx + ch_w_sys + CHIP_GAP * k) return;   /* too narrow for both on one band: nothing is drawn */
++    const int y = box.y + mg, fx = box.x + box.w - mg - ch_w_fps, sx = fx - CHIP_GAP * k - ch_w_sys;
++    if (sx < box.x + mg) return;   /* too narrow for both: nothing is drawn */
+     draw_chip(px, pitch, w, h, sx, y, ch_w_sys, k, &sys, tone_ink(PXHUD_NEUTRAL));
+     draw_chip(px, pitch, w, h, fx, y, ch_w_fps, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
+ }
++
++void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v) {
++    const pxhud_box whole = { 0, 0, w, h };
++    pxhud_draw_band(px, pitch, w, h, whole, v);
++}
+diff --git a/bananads/src/pixelado/hud.h b/bananads/src/pixelado/hud.h
+index 8424405..aba60f5 100644
+--- a/bananads/src/pixelado/hud.h
++++ b/bananads/src/pixelado/hud.h
+@@ -7,7 +7,12 @@
+  *
+  * Geometry is in pixels of a 480p panel (1 px per design unit) and doubles on the 1024x768 class (pxhud_scale). The
+  * text is Geist Pixel Square baked in hud_font.h, one module per pixel: no antialiasing, every position an integer. The
+- * plates are opaque (night.950 with a 2 px night.600 border, the corners rounded in whole pixels).
++ * glyphs are 19 px tall, so a chip is 21 px: the glyphs and a 1 px night.600 frame, on an opaque night.950 plate with
++ * rounded corners. Both chips sit in the top-right corner of the box, 6 px in from its edges.
++ *
++ * The module is the picture's own pixel: a picture drawn smaller than its panel and stretched by the scaler gets the
++ * HUD stretched with it. The caller passes the picture at the panel's size (muOS fbdev; retro's kms buffers) or
++ * draws on a plane of the panel's size.
+  *
+  * The caller owns the picture: a 32-bit XRGB picture (pitch in pixels). Nothing here allocates or keeps state. */
+ #ifndef PIXELADO_HUD_H
+@@ -35,18 +40,21 @@ typedef enum {
+     PXHUD_BAD             /* status.bad */
+ } pxhud_tone;
+ 
+-/* the module size in pixels for a panel of w pixels wide: 1 on the 480p class, 2 on the 768p one */
++/* the module size in pixels for a panel of w pixels wide: 1 on the 480p class (640, 720), 2 on the 1024 one */
+ int pxhud_scale(int panel_w);
+ 
++/* the rows from the top of a w x h picture that the HUD's band takes (its margin and its chip), at the picture's scale */
++int pxhud_band_rows(int panel_w, int h);
++
+ /* the tone of a frame rate (x10): PXHUD_NEUTRAL when it is missing */
+ pxhud_tone pxhud_fps_tone(int fps_x10);
+ 
+-/* a single screen (muOS RG34XXSP, 720x480): both chips right-aligned in the picture's top-right corner */
++/* both chips in the top-right corner of a whole picture: a single screen (muOS RG34XXSP, 720x480) or a panel */
+ void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v);
+ 
+-/* a dual screen: both chips across the top band of the video area (the game's picture on the bottom panel): the
+- * system on its left edge, the rate on its right edge. The box is in the picture's pixels; it is clipped to it. */
+-void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box video, const pxhud_values *v);
++/* both chips in the top-right corner of a box inside the picture (the video area of a dual screen's panel); clipped to
++ * the picture. The box is in the picture's pixels. */
++void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box box, const pxhud_values *v);
+ 
+ #ifdef __cplusplus
+ }
