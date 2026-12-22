@@ -112,7 +112,7 @@ static void usage(void)
 #else
             "  --video kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
 #endif
-            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps  --hud  --stats\n");
+            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --test-present-ms N  --log FILE  --fps  --hud  --stats\n");
 }
 
 /* ---- the card ---- */
@@ -348,7 +348,7 @@ int main(int argc, char **argv)
     px_link_cfg lc;
     double fps;
     long long next, fps_t0;
-    int fps_n = 0, cli_scale = -1, null_w = 0, null_h = 0;
+    int fps_n = 0, cli_scale = -1, null_w = 0, null_h = 0, test_present = 0;
 
 #ifdef PX_MUOS
     /* muOS: ALSA's default PCM is PipeWire's plugin, whose socket lives in /run */
@@ -393,6 +393,7 @@ int main(int argc, char **argv)
         else if (TAKE("--dump-frame")) { dump_at = atoll(v); dump = strchr(v, ':') ? strchr(v, ':') + 1 : NULL; }
         else if (TAKE("--log")) logf = v;
         else if (TAKE("--test-pause-ms")) g_test_pause_ms = atoi(v);
+        else if (TAKE("--test-present-ms")) test_present = atoi(v);
         else if (!strcmp(a, "--unpaced")) unpaced = 1;
         else if (!strcmp(a, "--fps")) g_fps_on = 1;
         else if (!strcmp(a, "--hud")) cli_hud = 1;
@@ -467,6 +468,7 @@ int main(int argc, char **argv)
     vc.game_panel = screen;
     vc.null_w = null_w;
     vc.null_h = null_h;
+    vc.test_present_ms = test_present;
     {   /* the scale: the core's saved setting (default fit), the command line over it */
         char sv[16];
         if (px_sys_conf_get("screen.scale", sv, sizeof sv)) px_video_scale_set(scale_parse(sv));

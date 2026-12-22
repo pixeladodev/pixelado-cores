@@ -5,9 +5,10 @@
  * by page flips through three dumb buffers (the newest frame waits for the next flip: never a tear, never a wait).
  * The modes stay as they are; closing the device gives everything back.
  * On muOS (fbdev, the H700: no DRM): the same scaling on the one panel of /dev/fb0 (XRGB8888), double buffered with
- * FBIOPAN_DISPLAY where the driver has the room; the mode and the frame as found are saved on open and handed back
- * on close (the .muxapp path does not restore the framebuffer, MUOS-APPS §7.6). While Party has the screen, nothing
- * is presented (dropped); repaint draws the last frame again.
+ * FBIOPAN_DISPLAY where the driver has the room, presented by a thread so the emu loop keeps its rate (the presenter
+ * below); the mode and the frame as found are saved on open and handed back on close (the .muxapp path does not
+ * restore the framebuffer, MUOS-APPS §7.6). While Party has the screen, nothing is presented (dropped); repaint draws
+ * the last frame again.
  * Elsewhere (null): the same scaling into memory, for tests (--dump-frame). */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -17,6 +18,7 @@
 #include "pixelado/hud.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -130,16 +132,13 @@ static void hud_over(uint32_t *dst, int pitch, int fbdev)
     }
 }
 
-void px_video_hud(int on) { g_hud_on = on != 0; }
-void px_video_hud_fps(int fps_x10) { g_hud_fps = fps_x10; }
-
-/* the last frame into a panel-sized buffer (pitch in pixels); the border is left as it is. buf: which buffer (the
- * dirty bits say whether it still holds the old layout's borders) */
-static void render_into(uint32_t *dst, int pitch, int buf)
+/* a frame (src, g_fw wide, packed) into a panel-sized buffer (pitch in pixels); the border is left as it is. buf: which
+ * buffer (the dirty bits say whether it still holds the old layout's borders) */
+static void render_into(uint32_t *dst, int pitch, int buf, const uint16_t *src)
 {
     static uint32_t row[4096];
     int y, x;
-    if (!g_frame || g_ow > 4096 || g_oh <= 0) return;
+    if (!src || g_ow > 4096 || g_oh <= 0) return;
     if (g_dirty & (1u << buf)) {
         clear(dst, pitch, 0xFF000000u);
         g_dirty &= ~(1u << buf);
@@ -151,7 +150,7 @@ static void render_into(uint32_t *dst, int pitch, int buf)
             continue;
         }
         {
-            const uint16_t *s = g_frame + (size_t)g_ymap[y] * (size_t)g_fw;
+            const uint16_t *s = src + (size_t)g_ymap[y] * (size_t)g_fw;
             for (x = 0; x < g_ow; x++) row[x] = g_lut[s[g_xmap[x]]];
         }
         memcpy(d, row, (size_t)g_ow * 4);
@@ -171,7 +170,6 @@ static struct {
     int have_saved;
     uint8_t *saved_frame;
     size_t saved_len;
-    int dropped;                     /* Party has the screen: do not present */
 } fbd = {.fd = -1};
 
 /* hand the panel back as found: the frontend's paused frame, its mode and its pan */
@@ -238,14 +236,18 @@ static int fbdev_open(const px_video_cfg *cfg)
     return 1;
 }
 
-/* the last frame, scaled, into the back buffer, then shown with FBIOPAN_DISPLAY */
-static void fbdev_present(void)
+/* the frame, scaled, into the back buffer, then shown with FBIOPAN_DISPLAY (which returns at the panel's vsync). Only
+ * the presenter's thread calls it (see below). */
+static void fbdev_present(const uint16_t *src, int hud_on, int hud_fps)
 {
     const int off = fbd.can_pan ? fbd.pan_y : 0;
     const int idx = fbd.can_pan && off ? 1 : 0;
     uint32_t *dst = (uint32_t *)(void *)(fbd.map + (size_t)off * (size_t)fbd.line);
-    render_into(dst, fbd.line / 4, idx);
-    hud_over(dst, fbd.line / 4, 1);
+    render_into(dst, fbd.line / 4, idx, src);
+    if (hud_on) {
+        const pxhud_values v = { "GBA", hud_fps };
+        pxhud_draw_corner(dst, fbd.line / 4, g_W, g_H, &v);
+    }
     if (fbd.can_pan) {
         struct fb_var_screeninfo var;
         if (ioctl(fbd.fd, FBIOGET_VSCREENINFO, &var) == 0) {
@@ -256,6 +258,153 @@ static void fbdev_present(void)
     }
 }
 #endif /* PX_HAVE_FBDEV */
+
+/* ======================================== the presenter (muOS, and the null test) ========================================
+ * FBIOPAN_DISPLAY returns at the panel's vsync, so presenting in the emu loop cost the loop a whole refresh after its
+ * own render: 54 fps on the 60 Hz panel (PARTY-042). The loop now hands the frame over (a copy into the slot) and goes
+ * on at the core's rate; this thread renders the newest frame and pans, and a frame not shown yet when the next one
+ * comes is dropped. The lock covers the handover, the flags, and what the thread reads that the loop may change (the
+ * layout, the buffers' borders, the HUD); the render and the pan run without it. Party's drop waits for a present to
+ * end, so Party never draws under one. Joined on close. */
+static struct {
+    pthread_t th;
+    int up;                  /* started, to be joined on close */
+    int stop, busy, dropped, pending, repaint, have_last;
+    int test_ms;             /* the null test (--test-present-ms): each present sleeps this long, nothing else */
+    uint16_t *slot;          /* the handover: the loop writes it (w*h, packed) */
+    uint16_t *last;          /* the frame on the panel: the thread renders it again on a repaint */
+} pr;
+static pthread_mutex_t pr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pr_cv = PTHREAD_COND_INITIALIZER;     /* the thread: a frame, a repaint, the screen back, a stop */
+static pthread_cond_t pr_idle = PTHREAD_COND_INITIALIZER;   /* the loop: the thread is not presenting */
+
+static void pr_lock(void) { pthread_mutex_lock(&pr_mu); }
+static void pr_unlock(void) { pthread_mutex_unlock(&pr_mu); }
+/* the lock, and no present in progress: the caller may change what the thread reads */
+static void pr_lock_idle(void)
+{
+    pthread_mutex_lock(&pr_mu);
+    while (pr.busy) pthread_cond_wait(&pr_idle, &pr_mu);
+}
+
+static void present_frame(const uint16_t *src, int hud_on, int hud_fps)
+{
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) {
+        fbdev_present(src, hud_on, hud_fps);
+        return;
+    }
+#endif
+    (void)src;
+    (void)hud_on;
+    (void)hud_fps;
+    if (pr.test_ms > 0) {
+        struct timespec t = {pr.test_ms / 1000, (long)(pr.test_ms % 1000) * 1000000L};
+        nanosleep(&t, NULL);
+    }
+}
+
+static void *pr_run(void *arg)
+{
+    (void)arg;
+    pr_lock();
+    for (;;) {
+        while (!pr.stop && (pr.dropped || !(pr.pending || pr.repaint))) pthread_cond_wait(&pr_cv, &pr_mu);
+        if (pr.stop) break;
+        if (pr.pending) {   /* the newest frame: it becomes the one on the panel, its old buffer the handover */
+            uint16_t *t = pr.last;
+            pr.last = pr.slot;
+            pr.slot = t;
+            pr.pending = 0;
+            pr.have_last = 1;
+        }
+        if (pr.repaint) {   /* Party drew over the panel: every buffer's borders are cleared before they are drawn on */
+            pr.repaint = 0;
+            g_dirty = ~0u;
+        }
+        if (!pr.have_last) continue;
+        {
+            const uint16_t *src = pr.last;
+            const int on = g_hud_on, fps = g_hud_fps;
+            pr.busy = 1;
+            pr_unlock();
+            present_frame(src, on, fps);
+            pr_lock();
+            pr.busy = 0;
+            pthread_cond_broadcast(&pr_idle);
+        }
+    }
+    pr_unlock();
+    return NULL;
+}
+
+/* the lock held: the handover for a frame of n pixels (a new layout) */
+static int pr_resize(size_t n)
+{
+    free(pr.slot);
+    free(pr.last);
+    pr.slot = malloc(n * 2);
+    pr.last = malloc(n * 2);
+    pr.pending = 0;
+    pr.have_last = 0;
+    return pr.slot && pr.last;
+}
+
+/* the presenter runs on muOS (fbdev), and in the null test that asks for a blocking present */
+static int pr_wanted(const px_video_cfg *cfg)
+{
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) return 1;
+#endif
+    return cfg->test_present_ms > 0;
+}
+static int pr_test_ms(const px_video_cfg *cfg)
+{
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) return 0;
+#endif
+    return cfg->test_present_ms;
+}
+
+static int pr_start(int test_ms)
+{
+    pr.test_ms = test_ms;
+    pr.stop = 0;
+    if (pthread_create(&pr.th, NULL, pr_run, NULL) != 0) {
+        px_log("[video] no presenter thread");
+        return 0;
+    }
+    pr.up = 1;
+    return 1;
+}
+
+static void pr_stop(void)
+{
+    if (!pr.up) return;
+    pr_lock();
+    pr.stop = 1;
+    pthread_cond_broadcast(&pr_cv);
+    pr_unlock();
+    pthread_join(pr.th, NULL);
+    pr.up = 0;
+    free(pr.slot);
+    free(pr.last);
+    pr.slot = pr.last = NULL;
+    pr.pending = pr.repaint = pr.have_last = pr.busy = pr.dropped = 0;
+}
+
+void px_video_hud(int on)
+{
+    pr_lock();
+    g_hud_on = on != 0;
+    pr_unlock();
+}
+void px_video_hud_fps(int fps_x10)
+{
+    pr_lock();
+    g_hud_fps = fps_x10;
+    pr_unlock();
+}
 
 /* ======================================== kms ======================================== */
 #ifdef PX_HAVE_KMS
@@ -538,11 +687,17 @@ int px_video_open(const px_video_cfg *cfg)
     g_card.h = g_H;
     g_card.pitch = g_W;
     g_card.px = calloc((size_t)g_W * (size_t)g_H, 4);
-    return g_card.px != NULL;
+    if (!g_card.px) return 0;
+    if (pr_wanted(cfg) && !pr_start(pr_test_ms(cfg))) {
+        px_video_close();
+        return 0;
+    }
+    return 1;
 }
 
 void px_video_close(void)
 {
+    pr_stop();   /* (joined before the panel is handed back and the buffers freed) */
 #ifdef PX_HAVE_KMS
     if (g_kms) kms_close();
 #endif
@@ -565,22 +720,31 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
     int y;
     if (!src || w <= 0 || h <= 0) return;
     if (w != g_fw || h != g_fh || !g_frame) {
+        pr_lock_idle();   /* the presenter reads the layout and the buffers: not while it presents */
         free(g_frame);
         g_frame = malloc((size_t)w * (size_t)h * 2);
+        if (g_frame) {
+            g_fw = w;
+            g_fh = h;
+            layout();
+            g_dirty = ~0u;   /* every buffer cleared before its next frame */
+            if (pr.up) pr_resize((size_t)w * (size_t)h);
+        }
+        pr_unlock();
         if (!g_frame) return;
-        g_fw = w;
-        g_fh = h;
-        layout();
-        g_dirty = ~0u;   /* every buffer cleared before its next frame */
         px_log("[video] the game is %dx%d, shown %dx%d at %d,%d (%s)", w, h, g_ow, g_oh, g_ox, g_oy, g_scale_fit ? "fit" : "integer");
     }
     for (y = 0; y < h; y++) memcpy(g_frame + (size_t)y * (size_t)w, src + (size_t)y * (size_t)pitch, (size_t)w * 2);
-#ifdef PX_HAVE_FBDEV
-    if (g_fbdev) {
-        if (!fbd.dropped) fbdev_present();
+    if (pr.up) {   /* muOS (and the null test): hand the frame over and go on; the presenter drops it if it is behind */
+        pr_lock();
+        if (pr.slot) {
+            memcpy(pr.slot, g_frame, (size_t)w * (size_t)h * 2);
+            pr.pending = 1;
+            pthread_cond_signal(&pr_cv);
+        }
+        pr_unlock();
         return;
     }
-#endif
 #ifdef PX_HAVE_KMS
     if (g_kms) {
         int t = k_queued;
@@ -591,14 +755,14 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
                 if (i != k_front && i != k_pend) { t = i; break; }
         }
         if (t < 0) return;   /* (can't happen with three buffers) */
-        render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t);
+        render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t, g_frame);
         hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0);
         k_queued = t;
         k_flip_queued();
         return;
     }
 #endif
-    render_into(g_null_game, g_W, 0);
+    render_into(g_null_game, g_W, 0, g_frame);
     hud_over(g_null_game, g_W, 0);
 }
 
@@ -636,15 +800,17 @@ int px_video_grab(int panel, uint32_t *dst, int w, int h)
     if (w != g_W || h != g_H) return 0;
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
+        pr_lock_idle();
         clear(dst, w, 0xFF000000u);
-        render_into(dst, w, 31);
+        render_into(dst, w, 31, g_frame);
         hud_over(dst, w, 1);
+        pr_unlock();
         return 1;
     }
 #endif
     if (panel == g_game || (g_kms && g_npanels < 2)) {
         clear(dst, w, 0xFF000000u);
-        render_into(dst, w, 31);
+        render_into(dst, w, 31, g_frame);
         hud_over(dst, w, 0);
     } else
         memcpy(dst, g_card.px, (size_t)w * (size_t)h * 4);
@@ -661,7 +827,9 @@ int px_video_drop_master(void)
 #endif
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
-        fbd.dropped = 1;   /* Party draws on the panel while it has the screen */
+        pr_lock_idle();    /* Party draws on the panel while it has the screen: no present from now on */
+        pr.dropped = 1;
+        pr_unlock();
         return 1;
     }
 #endif
@@ -675,7 +843,10 @@ int px_video_take_master(int ms)
 #endif
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
-        fbd.dropped = 0;
+        pr_lock();
+        pr.dropped = 0;
+        pthread_cond_signal(&pr_cv);
+        pr_unlock();
         return 1;
     }
 #endif
@@ -691,7 +862,7 @@ void px_video_repaint(void)
         int t = k_front >= 0 ? k_front : 0;
         k_pend = k_queued = -1;
         planes_clean();
-        render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t);
+        render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t, g_frame);
         hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0);
         if (setcrtc(game_i(), gbuf[t].fb)) px_log("[kms] repaint: the game panel (%s)", strerror(errno));
         k_front = t;
@@ -702,10 +873,11 @@ void px_video_repaint(void)
     }
 #endif
 #ifdef PX_HAVE_FBDEV
-    if (g_fbdev) {
-        /* Party drew over the panel: our buffers' borders are theirs, so every buffer cleared before it is drawn on */
-        g_dirty = ~0u;
-        if (g_frame) fbdev_present();
+    if (g_fbdev) {   /* the presenter draws the frame again (and clears the borders) once the screen is ours */
+        pr_lock();
+        pr.repaint = 1;
+        pthread_cond_signal(&pr_cv);
+        pr_unlock();
     }
 #endif
 }
