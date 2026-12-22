@@ -59,6 +59,11 @@ typedef struct px_party_host {
     /* the HUD setting (OPT key=hud, CMD op=set key=hud; the core draws Pixelado's HUD while it is on): 1 on, 0 off,
      * -1 for a core without it. May be NULL */
     int (*hud_get)(void *ctx);
+    /* TOAST/TOAST_CLEAR from Party (the room notices for a player in a game, PA-NOTICE-006): the text is UTF-8, already
+     * translated and with the names resolved; tone as in pixelado/toast.h (0 info, 1 ok, 2 warn, 3 error); ttl_ms 0:
+     * the core's own duration. May be NULL */
+    void (*toast)(void *ctx, const char *text, int tone, int ttl_ms);
+    void (*toast_clear)(void *ctx);
 } px_party_host;
 
 /* fd: the channel; engine: "ds", "gba"...; caps: e.g. "pause-own,screen"; title: the game's name as the menu shows it;

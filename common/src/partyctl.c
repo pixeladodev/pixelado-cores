@@ -6,6 +6,7 @@
 #endif
 #include "pixelado/partyctl.h"
 #include "pixelado/line.h"
+#include "pixelado/toast.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -216,6 +217,21 @@ static int write_frame(const px_party_host *h, int *fresh)
     return 1;
 }
 
+/* TOAST / TOAST_CLEAR from Party (PA-NOTICE-006): handed to the host; the queue and its drawing are the core's */
+static void handle_toast(const px_line *l, const px_party_host *h)
+{
+    if (!strcmp(l->verb, "TOAST_CLEAR")) {
+        if (h && h->toast_clear) h->toast_clear(h->ctx);
+        return;
+    }
+    if (!h || !h->toast) return;
+    const char *text = px_line_str(l, "text", "");
+    if (!*text) return;
+    const pxtoast_tone tone = pxtoast_tone_from(px_line_str(l, "tone", "info"), PXTOAST_INFO);
+    const int ttl = (int)px_line_num(l, "ttl_ms", 0);
+    h->toast(h->ctx, text, (int)tone, ttl > 0 ? ttl : pxtoast_duration_ms(text));
+}
+
 static void send_opts(int vol, int bri, int fps, int scale, int hud)
 {
     sendf("OPT key=volume type=int value=%d min=0 max=100", vol);
@@ -382,6 +398,8 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
             } else if (!strcmp(l->verb, "SOUND")) {
                 const char *id = px_line_str(l, "id", "");
                 if (h->sound) h->sound(h->ctx, !strcmp(id, "select") ? 1 : !strcmp(id, "back") ? 2 : 0);
+            } else if (!strcmp(l->verb, "TOAST") || !strcmp(l->verb, "TOAST_CLEAR")) {
+                handle_toast(l, h);
             } else if (!strcmp(l->verb, "PING")) {
                 char e[64];
                 px_line_esc(e, sizeof e, px_line_str(l, "t", ""));
@@ -563,6 +581,8 @@ int px_party_live_poll(const px_party_host *h)
         } else if (!strcmp(l->verb, "SOUND")) {
             const char *id = px_line_str(l, "id", "");
             if (h->sound) h->sound(h->ctx, !strcmp(id, "select") ? 1 : !strcmp(id, "back") ? 2 : 0);
+        } else if (!strcmp(l->verb, "TOAST") || !strcmp(l->verb, "TOAST_CLEAR")) {
+            handle_toast(l, h);
         } else if (!strcmp(l->verb, "PING")) {
             char e[64];
             px_line_esc(e, sizeof e, px_line_str(l, "t", ""));
@@ -653,6 +673,8 @@ int px_party_poll(const px_party_host *h)
         } else if (!strcmp(l->verb, "SOUND")) {
             const char *id = px_line_str(l, "id", "");
             if (h && h->sound) h->sound(h->ctx, !strcmp(id, "select") ? 1 : !strcmp(id, "back") ? 2 : 0);
+        } else if (!strcmp(l->verb, "TOAST") || !strcmp(l->verb, "TOAST_CLEAR")) {
+            handle_toast(l, h);
         } else if (!strcmp(l->verb, "CMD")) {
             const char *op = px_line_str(l, "op", "");
             char e[64];
