@@ -6,7 +6,7 @@ channel (`common/`). About 3,000 lines of C99.
 
 | File | What |
 |---|---|
-| `src/main.c` | the options, the loop at the core's own rate, the pause (Party's menu or our own card), the exit codes |
+| `src/main.c` | the options, the loop at the core's own rate, the pause (Party's menu or our own card), the live menu in a room session (the game goes on behind Party's menu), the exit codes |
 | `src/core.c` | the libretro host: environment, options (`SET_VARIABLES`), the save RAM in a `.srm` |
 | `src/video.c` | KMS: the game on one panel, scaled to fit or by a whole number, and centred; the card on the other; fbdev (`PX_HAVE_FBDEV`, muOS): the same scaling on `/dev/fb0`, double buffered with `FBIOPAN_DISPLAY` when the driver has the room; or `null` |
 | `src/audio.c` | ALSA `default` at the core's rate (BananaOS's or muOS's plug converts), non-blocking; or `null` |
@@ -64,7 +64,12 @@ Frames: `[u32 length, big endian][u8 type][payload]`.
 | 6 `PING`, 7 `PONG` | both | u64 the sender's clock, echoed (every second; 10 s of silence and the peer is gone) |
 | 8 `PEER` | host → guest | u16 id, u8 present, the name |
 
-**The group's pause:** a player's menu sends `HOLD on`; every core stops at the end of its frame until nobody holds
+**The live menu (PA-GAME-016):** in a room session (`--room host|join`, link up) a player's menu does not pause the
+group: the core sends `SCREEN state=released reason=menu live=1` with no `HOLD`, keeps emulating with neutral input
+and its audio ducked (menu sounds mixed in), and gives the screen back on Party's `SCREEN state=give`. Solo keeps the
+paused menu below.
+
+**The group's pause (solo / old cores):** a player's menu sends `HOLD on`; every core stops at the end of its frame until nobody holds
 the group, so no frame runs anywhere and a core's link timeout (gpSP's: 240 frames) never counts while one side is
 paused. The pings go on.
 

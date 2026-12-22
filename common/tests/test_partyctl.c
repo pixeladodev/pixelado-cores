@@ -82,6 +82,41 @@ static int core_child(int fd, int scenario)
     h.hold_set = f_hold; h.hold_others = f_others; h.opts_open = f_open; h.opt_set = f_set; h.opts_tick = f_tick;
     h.opts_close = f_close; h.sound = f_sound; h.quit = f_quit; h.menu_held_ms = f_held; h.stopping = f_stop;
     h.idle = f_idle; h.lan_lines = f_lan; h.log = f_log;
+    if (scenario == 6) {
+        int stills = 0, given = 0;
+        long long t0;
+        if (!px_party_open(fd, "gba", "pause-own,screen,live-menu", "Link Test", 0, "9c1e22f0")) return 90;
+        if (!px_party_live_begin(&h)) return 61;
+        if (f.holds_on) return 62;   /* (a live menu never holds the group) */
+        t0 = now_ms();
+        while (now_ms() - t0 < 1500) {
+            const long long a = now_ms();
+            const int lr = px_party_live_poll(&h);
+            if (now_ms() - a > 40) return 63;   /* the frame loop must never block on Party */
+            if (lr == PX_PARTY_LIVE_STILL) {
+                stills++;
+                usleep(1000);   /* (a frame goes on: neutral input, audio ducked in the real cores) */
+            } else if (lr == PX_PARTY_LIVE_GIVEN) {
+                given = 1;
+                break;
+            } else
+                return 64;
+        }
+        if (!given || stills < 5) return 65;
+        if (f.vol != 42) return 66;
+        if (f.sound != 2) return 67;
+        if (f.masters_dropped != 1 || f.masters_taken != 1 || f.repaints != 1) return 68;
+        return 0;
+    }
+    if (scenario == 7) {
+        int i;
+        if (!px_party_open(fd, "gba", "pause-own,screen,live-menu", "Link Test", 0, "9c1e22f0")) return 90;
+        for (i = 0; i < 400 && (f.sound != 2 || f.vol != 55); i++) {
+            if (!px_party_poll(&h)) return 71;
+            usleep(2000);
+        }
+        return f.sound == 2 && f.vol == 55 ? 0 : 72;
+    }
     if (!px_party_open(fd, "gba", "pause-own,screen", "Link Test", 0, "9c1e22f0")) return 90;
     f.t0 = now_ms();
     if (scenario == 4) f.others_ms = 300;
@@ -111,6 +146,7 @@ static int core_child(int fd, int scenario)
 
 /* ---- Party's side ---- */
 static px_rx rx;
+static char line_buf[PX_LINE_MAX];
 static int pending_fd = -1;
 
 static int read_line(int fd, char *line, size_t cap, int ms)
@@ -302,6 +338,82 @@ static int run_room(void)
     return 0;
 }
 
+/* scenario 6: the live menu: the frame loop runs while Party has the screen, no HOLD, give brings the screen back */
+static int run_live(void)
+{
+    int sv[2], st = 0, found = 0, saw_hold = 0, i;
+    pid_t pid;
+    px_line l;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { perror("socketpair"); return 1; }
+    memset(&rx, 0, sizeof rx);
+    pending_fd = -1;
+    pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        _exit(core_child(sv[1], 6));
+    }
+    close(sv[1]);
+    printf("scenario 6 (live menu)\n");
+    CHECK(expect(sv[0], "HELLO", NULL, &l), "no HELLO");
+    CHECK(strstr(px_line_str(&l, "caps", ""), "live-menu") != NULL, "HELLO caps live-menu");
+    for (i = 0; i < 64 && read_line(sv[0], line_buf, sizeof line_buf, 3000); i++) {
+        px_line_parse(&l, line_buf);
+        printf("  party <- %s\n", line_buf);
+        if (!strcmp(l.verb, "HOLD")) saw_hold = 1;
+        if (!strcmp(l.verb, "SCREEN") && !strcmp(px_line_str(&l, "state", ""), "released")) { found = 1; break; }
+    }
+    CHECK(found, "no SCREEN released (live)");
+    if (found) {
+        CHECK(!strcmp(px_line_str(&l, "reason", ""), "menu"), "released reason=menu");
+        CHECK(!strcmp(px_line_str(&l, "live", "0"), "1"), "released live=1");
+    }
+    CHECK(!saw_hold, "no HOLD line before a live release");
+    CHECK(pending_fd >= 0, "no frame fd with the live release");
+    say(sv[0], "SCREEN state=taken");
+    say(sv[0], "CMD op=set key=volume value=42");
+    CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "volume"), "OK op=set volume (live)");
+    say(sv[0], "SOUND id=back");
+    say(sv[0], "PING t=9");
+    CHECK(expect(sv[0], "PONG", NULL, &l) && !strcmp(px_line_str(&l, "t", ""), "9"), "PONG (live)");
+    usleep(80000);   /* the core keeps its frames going while Party has the screen */
+    say(sv[0], "SCREEN state=give");
+    CHECK(expect(sv[0], "SCREEN", "taken", NULL), "no SCREEN taken after give (live)");
+    waitpid(pid, &st, 0);
+    close(sv[0]);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "scenario 6: the core says %d", WEXITSTATUS(st));
+    if (pending_fd >= 0) close(pending_fd);
+    return 0;
+}
+
+/* scenario 7: px_party_poll between handovers: non-blocking, answers PING and does SOUND/CMD */
+static int run_poll(void)
+{
+    int sv[2], st = 0;
+    pid_t pid;
+    px_line l;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { perror("socketpair"); return 1; }
+    memset(&rx, 0, sizeof rx);
+    pending_fd = -1;
+    pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        _exit(core_child(sv[1], 7));
+    }
+    close(sv[1]);
+    printf("scenario 7 (px_party_poll)\n");
+    CHECK(expect(sv[0], "HELLO", NULL, &l), "no HELLO");
+    say(sv[0], "PING t=4");
+    CHECK(expect(sv[0], "PONG", NULL, &l) && !strcmp(px_line_str(&l, "t", ""), "4"), "PONG from px_party_poll");
+    say(sv[0], "CMD op=set key=volume value=55");
+    CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "volume"), "OK op=set from px_party_poll");
+    say(sv[0], "SOUND id=back");
+    waitpid(pid, &st, 0);
+    close(sv[0]);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "scenario 7: the core says %d", WEXITSTATUS(st));
+    if (pending_fd >= 0) close(pending_fd);
+    return 0;
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -310,6 +422,8 @@ int main(void)
     run(3);
     run(4);
     run(5);
+    run_live();
+    run_poll();
     run_room();
     printf(fails ? "common: %d FAILED\n" : "common: all passed\n", fails);
     return fails ? 1 : 0;

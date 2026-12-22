@@ -17,6 +17,7 @@ static uint16_t fb[240 * 160];
 static int16_t snd[1100 * 2];
 static uint8_t sram[8192];
 static unsigned frame, sent, received, from_mask, stops, last_rx, max_gap;
+static int a_was;   /* the A button as the core saw it (logs its changes: the live menu masks the game's input) */
 static int my_id = -1;
 static retro_netpacket_send_t np_send;
 static retro_netpacket_poll_receive_t np_poll;
@@ -95,7 +96,12 @@ void retro_run(void)
     ipoll();
     env(RETRO_ENVIRONMENT_GET_VARIABLE, &v);
     col = v.value && !strcmp(v.value, "red") ? 0xF800 : 0x001F;
-    if (istate(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A)) col = 0x07E0;
+    {
+        const int a = istate(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A) ? 1 : 0;
+        if (logp && a != a_was) logp(RETRO_LOG_INFO, "fake: a=%d at %u\n", a, frame);
+        a_was = a;
+        if (a) col = 0x07E0;
+    }
     for (i = 0; i < 240 * 160; i++) fb[i] = (i % 240) < 120 ? col : (uint16_t)(frame * 64);
     frame++;
     sram[0] = 'F';
