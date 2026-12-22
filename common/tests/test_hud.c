@@ -58,11 +58,13 @@ int main(int argc, char **argv) {
         memcpy(p, base, (size_t)w * h * 4);
         pxhud_values v = { "NDS", 598 };
         pxhud_draw_corner(p, w, w, h, &v);
-        /* the chip's top-right is 8 px from the corner: the picture far away from it is the background */
+        /* the chips sit 6 px from the top-right corner: the picture far away from them is the background */
         CHECK(at(p, w, 10, 300) == at(base, w, 10, 300));
         CHECK(at(p, w, 300, 200) == at(base, w, 300, 200));
-        CHECK(at(p, w, w - 8 - 3, 8 + 15) == 0x070B17u);   /* the plate's backdrop, past the 2 px frame */
-        CHECK(at(p, w, w - 8 - 1, 8 + 15) == 0x2B3C7Au);   /* the frame */
+        CHECK(at(p, w, w - 6 - 2, 6 + 10) == 0x070B17u);   /* the plate's backdrop, inside the 1 px frame */
+        CHECK(at(p, w, w - 6 - 1, 6 + 10) == 0x2B3C7Au);   /* the frame: the chip's last column */
+        CHECK(at(p, w, w - 6, 6 + 10) == at(base, w, w - 6, 6 + 10));   /* outside the chip: the picture */
+        CHECK(at(p, w, w - 6 - 1, 6 + 21) == at(base, w, w - 6 - 1, 6 + 21));   /* below the 21 px chip */
         write_ppm(dir, "hud-720x480-corner-60fps", p, w, h);
         /* a missing value: the dash, the neutral ink */
         memcpy(p, base, (size_t)w * h * 4);
@@ -74,6 +76,21 @@ int main(int argc, char **argv) {
         pxhud_values wv = { "GBA", 432 };
         pxhud_draw_corner(p, w, w, h, &wv);
         write_ppm(dir, "hud-720x480-corner-43fps", p, w, h);
+        free(p);
+        free(base);
+    }
+    /* 640x480 top panel, the whole panel as the video area: the chips 1 px modules, in the top-right corner */
+    {
+        const int w = 640, h = 480;
+        uint32_t *base = background(w, h), *p = malloc((size_t)w * h * 4);
+        memcpy(p, base, (size_t)w * h * 4);
+        pxhud_values v = { "NDS", 598 };
+        pxhud_draw_corner(p, w, w, h, &v);
+        CHECK(pxhud_band_rows(640, 480) == 27);   /* the margin and the 21 px chip */
+        CHECK(pxhud_band_rows(1024, 768) == 54);  /* twice that on the 1024 class */
+        CHECK(at(p, w, w - 6 - 1, 6 + 10) == 0x2B3C7Au);
+        CHECK(at(p, w, 300, 300) == at(base, w, 300, 300));
+        write_ppm(dir, "hud-640x480-top-60fps", p, w, h);
         free(p);
         free(base);
     }

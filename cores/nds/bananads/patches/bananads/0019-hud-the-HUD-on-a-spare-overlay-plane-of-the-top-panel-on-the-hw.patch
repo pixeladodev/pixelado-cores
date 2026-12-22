@@ -1,0 +1,228 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] hud: the HUD on a spare overlay plane of the top panel on the hw path, the FPS counter where there is none
+
+On the hw path the plane scales the DS-sized picture (256x192 at render.scale 1, 2.5x on a 640x480 panel), so a
+module drawn in the picture can't be one panel pixel. The HUD now goes on an ARGB overlay plane the top panel's
+width and the HUD's band tall (menu.c's bmenu_hud_band drawn into it at 1 px modules, its chips right-aligned in
+the top-right corner). hud_plane_find takes a spare overlay plane (ARGB8888, usable by the top CRTC, not a
+primary) with a test commit before the companion's icon plane looks for one (which now skips it). The plane's
+buffer is redrawn only when the rate's whole number changes (once a second at most) and applied by a blocking
+commit of its own, so the frames' commits don't carry it. Off in the menu and at close. Where no plane is spare,
+the HUD is off and the FPS counter stays, with a log line. The CPU path (the picture is panel-sized) keeps the
+HUD drawn into the picture (hud_band, on the top panel).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 65410a6..004aed0 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -472,7 +472,7 @@ struct Display {
+         const uint32_t both = (1u << p[0].crtc_idx) | (1u << p[1].crtc_idx);
+         for (uint32_t j = 0; pres && j < pres->count_planes && !iplane; j++) {
+             const uint32_t id = pres->planes[j];
+-            if (id == p[0].plane || id == p[1].plane) continue;
++            if (id == p[0].plane || id == p[1].plane || id == hplane) continue;
+             drmModePlane* pl = drmModeGetPlane(fd, id);
+             bool argb = false;
+             for (uint32_t f = 0; pl && f < pl->count_formats; f++) argb = argb || pl->formats[f] == DRM_FORMAT_ARGB8888;
+@@ -537,6 +537,132 @@ struct Display {
+         if (q.on && ip_known && ip_sent.on && ip_sent.crtc != q.crtc) q = IconPlane();
+         ip = q;
+     }
++    // Pixelado's HUD on a plane of its own (kms.hud, the hw path: the plane scales a DS-sized picture, so a module drawn in
++    // it would be 2.5 px on the panel). An ARGB overlay the top panel's width and the HUD's band tall, at the panel's own
++    // pixels: 1 px modules. Found once after the panels open (hud_plane_find), off where there is none: the FPS counter
++    // stays. Redrawn only when the rate's text changes (a buffer the plane doesn't show), applied by a blocking commit of
++    // its own (once a second at most): the frames' commits don't carry it, so no frame waits on it (hud_update, presenter).
++    struct HudPlane {
++        bool on = false; uint32_t crtc = 0, fb = 0; int x = 0, y = 0, w = 0, h = 0;
++        bool operator==(const HudPlane& o) const {
++            return on == o.on && (!on || (crtc == o.crtc && fb == o.fb && x == o.x && y == o.y && w == o.w && h == o.h));
++        }
++    };
++    uint32_t hplane = 0, hp_fb = 0, hp_crtc = 0, hp_sx = 0, hp_sy = 0, hp_sw = 0, hp_sh = 0, hp_cx = 0, hp_cy = 0, hp_cw = 0, hp_ch = 0;
++    Buf hbuf[2];
++    bool hud_ok = false;         // a spare plane was found and no commit has refused it (hw path)
++    int hval = -2;               // the rate's whole number (-1: a dash) the buffer of hud_applied shows (-2: none yet)
++    HudPlane hud_applied;        // (presenter) what the kernel has on the plane
++    void add_hud(drmModeAtomicReq* r, const HudPlane& q) {
++        if (!hplane) return;
++        drmModeAtomicAddProperty(r, hplane, hp_fb, q.on ? q.fb : 0);
++        drmModeAtomicAddProperty(r, hplane, hp_crtc, q.on ? q.crtc : 0);
++        if (!q.on) return;
++        drmModeAtomicAddProperty(r, hplane, hp_sx, 0);
++        drmModeAtomicAddProperty(r, hplane, hp_sy, 0);
++        drmModeAtomicAddProperty(r, hplane, hp_sw, (uint64_t)W << 16);
++        drmModeAtomicAddProperty(r, hplane, hp_sh, (uint64_t)q.h << 16);
++        drmModeAtomicAddProperty(r, hplane, hp_cx, (uint64_t)(int64_t)q.x);
++        drmModeAtomicAddProperty(r, hplane, hp_cy, (uint64_t)(int64_t)q.y);
++        drmModeAtomicAddProperty(r, hplane, hp_cw, (uint64_t)q.w);
++        drmModeAtomicAddProperty(r, hplane, hp_ch, (uint64_t)q.h);
++    }
++    // a spare overlay plane (ARGB8888) the top panel can use, taken with a test commit; the icon's plane is searched after it
++    void hud_plane_find() {
++        if (!hw || hplane) return;
++        const int strip = bmenu_hud_rows(W, H);
++        if (strip <= 0 || !mkbuf(hbuf[0], W, strip, false, true) || !mkbuf(hbuf[1], W, strip, false, true)) {
++            freebuf(hbuf[0]);
++            freebuf(hbuf[1]);
++            return;
++        }
++        drmModePlaneRes* pres = drmModeGetPlaneResources(fd);
++        const uint32_t top = 1u << p[0].crtc_idx;
++        for (uint32_t j = 0; pres && j < pres->count_planes && !hplane; j++) {
++            const uint32_t id = pres->planes[j];
++            if (id == p[0].plane || id == p[1].plane) continue;
++            drmModePlane* pl = drmModeGetPlane(fd, id);
++            bool argb = false;
++            for (uint32_t f = 0; pl && f < pl->count_formats; f++) argb = argb || pl->formats[f] == DRM_FORMAT_ARGB8888;
++            const bool ok = pl && argb && (pl->possible_crtcs & top) &&
++                            propval(id, DRM_MODE_OBJECT_PLANE, "type") == DRM_PLANE_TYPE_OVERLAY;
++            drmModeFreePlane(pl);
++            if (!ok) continue;
++            const uint32_t o = DRM_MODE_OBJECT_PLANE;
++            hplane = id;
++            hp_fb = prop(id, o, "FB_ID"); hp_crtc = prop(id, o, "CRTC_ID");
++            hp_sx = prop(id, o, "SRC_X"); hp_sy = prop(id, o, "SRC_Y"); hp_sw = prop(id, o, "SRC_W"); hp_sh = prop(id, o, "SRC_H");
++            hp_cx = prop(id, o, "CRTC_X"); hp_cy = prop(id, o, "CRTC_Y"); hp_cw = prop(id, o, "CRTC_W"); hp_ch = prop(id, o, "CRTC_H");
++            HudPlane q;
++            q.on = true; q.crtc = p[0].crtc; q.fb = hbuf[0].fb; q.w = W; q.h = strip;
++            drmModeAtomicReq* r = drmModeAtomicAlloc();
++            add_hud(r, q);
++            const bool test = hp_fb && hp_crtc && hp_cw && hp_ch && drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_TEST_ONLY, nullptr) == 0;
++            drmModeAtomicFree(r);
++            if (!test) hplane = 0;
++        }
++        drmModeFreePlaneResources(pres);
++        hud_ok = hplane != 0;
++        if (!hud_ok) {
++            freebuf(hbuf[0]);
++            freebuf(hbuf[1]);
++        }
++        Log(LogLevel::Info, "[kms] HUD: %s\n", hud_ok ? "on a display plane of its own (the top panel's corner)" : "no spare overlay plane: the FPS counter");
++    }
++    bool hud_drawable() const { return hud_ok || !hw; }   // (the buffer path: the panels' pictures are panel-sized)
++    // the HUD's buffer for the rate v, drawn over clear: its chips' pixels opaque, the rest transparent
++    void hud_draw(int t, int v) {
++        (void)v;   // (bmenu_hud_band reads the rate the frontend measured, as the counter did)
++        Buf& b = hbuf[t];
++        for (uint32_t y = 0; y < b.h; y++) memset(b.map + (size_t)y * b.pitch, 0, (size_t)b.w * 4);
++        bmenu_hud_band((uint32_t*)b.map, (int)(b.pitch / 4), (int)b.w, (int)b.h);
++        for (uint32_t y = 0; y < b.h; y++) {
++            uint32_t* d = (uint32_t*)(b.map + (size_t)y * b.pitch);
++            for (uint32_t x = 0; x < b.w; x++) if (d[x]) d[x] |= 0xFF000000u;
++        }
++    }
++    void hud_refused(int e) {
++        Log(LogLevel::Warn, "[kms] HUD: the overlay plane refused a commit (%s): the FPS counter instead\n", strerror(e));
++        hud_ok = false;
++        hud_applied = HudPlane();
++        bmenu_hud(0);
++    }
++    // (presenter's thread, before each commit_next) the HUD's plane: the buffer redrawn when the rate's whole number moved
++    void hud_update() {
++        if (!hud_ok) return;
++        HudPlane q;
++        if (bmenu_hud_on() && !menu_up) {
++            const int v = bmenu_hud_value();
++            if (hval != v || !hud_applied.on) {
++                if (hval != v) {
++                    const int t = hud_applied.on && hud_applied.fb == hbuf[0].fb ? 1 : 0;   // (never the one on the plane)
++                    hud_draw(t, v);
++                    hud_redraw_t = t;
++                    hval = v;
++                }
++            }
++            q.on = true; q.crtc = p[0].crtc;
++            q.fb = hud_redraw_t == 0 ? hbuf[0].fb : hbuf[1].fb;
++            q.w = (int)hbuf[0].w; q.h = (int)hbuf[0].h;
++        }
++        if (q == hud_applied) return;
++        drmModeAtomicReq* r = drmModeAtomicAlloc();
++        add_hud(r, q);
++        const int ret = drmModeAtomicCommit(fd, r, 0, nullptr);
++        const int e = errno;
++        drmModeAtomicFree(r);
++        if (ret) { hud_refused(e); return; }
++        hud_applied = q;
++    }
++    int hud_redraw_t = 0;        // the buffer hud_update last drew (the plane shows it once applied)
++    void hud_off() {   // (close) the plane off, so the next program's picture is the only one on the top panel
++        if (!hplane || !hud_applied.on || fd < 0) return;
++        drmModeAtomicReq* r = drmModeAtomicAlloc();
++        add_hud(r, HudPlane());
++        drmModeAtomicCommit(fd, r, 0, nullptr);
++        drmModeAtomicFree(r);
++        hud_applied = HudPlane();
++    }
+     // (mu held) an icon buffer on a panel, or about to be
+     IconPlane ip_committed, ip_scanout;
+     bool busy_icon(uint32_t fb) const {
+@@ -893,6 +1019,7 @@ struct Display {
+     }
+ 
+     void close() {
++        hud_off();
+         cthread_stop();
+         gpu_floor(false);
+         if (fd < 0) return;
+@@ -1059,7 +1186,7 @@ struct Display {
+     // as it goes to the screen. Never over the companion's pictures (cbuf: banana-ui's, copied in only where they changed).
+     void hud_band(const Buf* const* out) {
+         const Buf* b = out[0];
+-        if (!bmenu_hud_on() || !b || !b->map || b == &cbuf[0] || b == &cbuf[1]) return;
++        if (hw || !bmenu_hud_on() || !b || !b->map || b == &cbuf[0] || b == &cbuf[1]) return;   // (hw: the plane's, hud_update)
+         const int w = (int)b->w, h = (int)b->h, rows = bmenu_hud_rows(w, h);
+         if (!b->r565) {
+             bmenu_hud_band((uint32_t*)b->map, (int)(b->pitch / 4), w, h);
+@@ -1247,6 +1374,7 @@ struct Display {
+     }
+     void commit_next() {
+         shader_settings();
++        hud_update();
+         if (ready >= 0) {  // drawn ahead: on screen as soon as the flip allows (tried again at the next wake-up)
+             if (ll_early(ready)) return;   // (kms.lowlat: not before its vblank's window)
+             if (!commit(ready, ready_out)) return;
+@@ -2257,13 +2385,11 @@ int run_kms(Emu& emu, const Config& cfg) {
+         dp.close();
+         return 1;
+     }
+-    // Pixelado's HUD is drawn into the picture at the panel's pixels: only where the picture is panel-sized (the CPU
+-    // scales it). Where the plane scales a DS-sized picture (hw) a module would be stretched ~2.5x on the panel: the FPS
+-    // counter stays there and the HUD is off (kms.hud is kept). A plane of the panel's own size would lift this.
+-    g_hud_drawable = !dp.hw;
++    // Pixelado's HUD: on a spare overlay plane of the top panel where the picture is scaled by the plane (hw), or drawn into
++    // the panel-sized picture (the CPU path); the FPS counter where neither is possible. Before the companion's icon plane.
++    dp.hud_plane_find();
++    g_hud_drawable = dp.hud_drawable();
+     bmenu_hud(g_opts.hud && g_hud_drawable);
+-    if (g_opts.hud && !g_hud_drawable)
+-        Log(LogLevel::Warn, "[kms] HUD: the panels scale a DS-sized picture (hw): the FPS counter instead\n");
+     if (lowlat) {
+         dp.lowlat = true;
+         if (long m = cfg.num("kms.lowlat_margin_us", 0); m > 0) dp.margin_us = dp.margin_base = (double)m;
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index be06ed2..99829f6 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -2095,6 +2095,7 @@ static int hud_on, hud_fps = -1;
+ void bmenu_hud(int on) { hud_on = on != 0; }
+ int bmenu_hud_on(void) { return hud_on; }
+ void bmenu_hud_fps(int fps_x10) { hud_fps = fps_x10; }
++int bmenu_hud_value(void) { return hud_fps < 0 ? -1 : (hud_fps + 5) / 10; }   /* the rate's whole number, -1: a dash */
+ int bmenu_hud_rows(int w, int h) {   /* the top rows the HUD's band takes: its margin and its chip, at the picture's scale */
+     return pxhud_band_rows(w, h);
+ }
+diff --git a/bananads/src/menu.h b/bananads/src/menu.h
+index d6f1b44..9bb9e46 100644
+--- a/bananads/src/menu.h
++++ b/bananads/src/menu.h
+@@ -152,6 +152,7 @@ void bmenu_hud(int on);
+ int bmenu_hud_on(void);
+ void bmenu_hud_fps(int fps_x10);
+ int bmenu_hud_rows(int w, int h);
++int bmenu_hud_value(void);   /* the rate's whole number the HUD shows, -1: a dash */
+ int bmenu_hud_band(uint32_t* px, int pitch, int w, int h);
+ #ifdef BANANADS_FBDEV
+ // fbdev: the same counter on a whole panel's picture (w x h, pitch in pixels), in its top-right corner, drawn last; 1: drawn
