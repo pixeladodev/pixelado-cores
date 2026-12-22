@@ -62,6 +62,11 @@ void px_video_scale_set(int fit);     /* 1: the largest size that keeps the game
 int px_video_scale_get(void);
 void px_video_service(void);          /* page flips that finished */
 void px_video_panel_size(int *w, int *h);
+/* Pixelado's HUD (common/include/pixelado/hud.h), drawn on the game's picture: on/off, and the frames a second x10
+ * the core presented (-1: none). Kms: across the top of the game's video area on the game panel; fbdev: the top-right
+ * corner of the panel. The counter card drops its own FPS while it is on. */
+void px_video_hud(int on);
+void px_video_hud_fps(int fps_x10);
 int px_video_grab(int panel, uint32_t *dst, int w, int h);
 int px_video_drop_master(void);
 int px_video_take_master(int ms);
