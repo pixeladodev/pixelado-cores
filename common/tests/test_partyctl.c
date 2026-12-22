@@ -24,6 +24,8 @@ static int fails;
 /* ---- the core's side: a fake host that records what Party asked for ---- */
 typedef struct {
     int vol, bri, scale, sound, holds_on, holds_off, quits, others_ms, masters_dropped, masters_taken, repaints, idles, held_ms;
+    int toasts, clears, last_tone, last_ttl;
+    char last_toast[256];
     long long t0;
 } fake;
 
@@ -68,6 +70,15 @@ static int f_lan(void *c, char *out, size_t cap)
                        "LANP name=Kira host=0 me=0 ping=4 hold=0\nLAN_END");
     return 1;
 }
+static void f_toast(void *c, const char *text, int tone, int ttl)
+{
+    fake *f = c;
+    f->toasts++;
+    f->last_tone = tone;
+    f->last_ttl = ttl;
+    snprintf(f->last_toast, sizeof f->last_toast, "%s", text);
+}
+static void f_toast_clear(void *c) { ((fake *)c)->clears++; }
 static void f_log(void *c, const char *l) { (void)c; fprintf(stderr, "  core: %s", l); }
 
 static int core_child(int fd, int scenario)
@@ -81,7 +92,7 @@ static int core_child(int fd, int scenario)
     h.drop_master = f_drop; h.take_master = f_take; h.panel_size = f_size; h.grab = f_grab; h.repaint = f_repaint;
     h.hold_set = f_hold; h.hold_others = f_others; h.opts_open = f_open; h.opt_set = f_set; h.opts_tick = f_tick;
     h.opts_close = f_close; h.sound = f_sound; h.quit = f_quit; h.menu_held_ms = f_held; h.stopping = f_stop;
-    h.idle = f_idle; h.lan_lines = f_lan; h.log = f_log;
+    h.idle = f_idle; h.lan_lines = f_lan; h.log = f_log; h.toast = f_toast; h.toast_clear = f_toast_clear;
     if (scenario == 6) {
         int stills = 0, given = 0;
         long long t0;
@@ -106,16 +117,21 @@ static int core_child(int fd, int scenario)
         if (f.vol != 42) return 66;
         if (f.sound != 2) return 67;
         if (f.masters_dropped != 1 || f.masters_taken != 1 || f.repaints != 1) return 68;
+        if (f.toasts != 1 || f.clears != 1 || strcmp(f.last_toast, "Ana se uni\xC3\xB3 a la sala")) return 69;
         return 0;
     }
     if (scenario == 7) {
         int i;
         if (!px_party_open(fd, "gba", "pause-own,screen,live-menu", "Link Test", 0, "9c1e22f0")) return 90;
-        for (i = 0; i < 400 && (f.sound != 2 || f.vol != 55); i++) {
+        for (i = 0; i < 400 && (f.sound != 2 || f.vol != 55 || f.toasts != 2 || f.clears != 1); i++) {
             if (!px_party_poll(&h)) return 71;
             usleep(2000);
         }
-        return f.sound == 2 && f.vol == 55 ? 0 : 72;
+        if (f.sound != 2 || f.vol != 55) return 72;
+        if (f.toasts != 2 || f.clears != 1) return 73;
+        if (f.last_tone != 2 || f.last_ttl != 6000) return 74;   /* (the second: warn, ttl_ms kept) */
+        if (strcmp(f.last_toast, "Kira cerr\xC3\xB3 el juego")) return 75;
+        return 0;
     }
     if (!px_party_open(fd, "gba", "pause-own,screen", "Link Test", 0, "9c1e22f0")) return 90;
     f.t0 = now_ms();
@@ -373,6 +389,8 @@ static int run_live(void)
     say(sv[0], "CMD op=set key=volume value=42");
     CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "volume"), "OK op=set volume (live)");
     say(sv[0], "SOUND id=back");
+    say(sv[0], "TOAST seq=1 text=Ana%20se%20uni%C3%B3%20a%20la%20sala tone=info ttl_ms=4000");
+    say(sv[0], "TOAST_CLEAR");
     say(sv[0], "PING t=9");
     CHECK(expect(sv[0], "PONG", NULL, &l) && !strcmp(px_line_str(&l, "t", ""), "9"), "PONG (live)");
     usleep(80000);   /* the core keeps its frames going while Party has the screen */
@@ -407,6 +425,9 @@ static int run_poll(void)
     say(sv[0], "CMD op=set key=volume value=55");
     CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "volume"), "OK op=set from px_party_poll");
     say(sv[0], "SOUND id=back");
+    say(sv[0], "TOAST seq=1 text=Ana%20se%20uni%C3%B3%20a%20la%20sala tone=info");
+    say(sv[0], "TOAST seq=2 text=Kira%20cerr%C3%B3%20el%20juego tone=warn ttl_ms=6000");
+    say(sv[0], "TOAST_CLEAR");
     waitpid(pid, &st, 0);
     close(sv[0]);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "scenario 7: the core says %d", WEXITSTATUS(st));

@@ -4,13 +4,14 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c99 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Wno-unused-parameter -Iinclude
-SRC := src/line.c src/partyctl.c src/roomctl.c
+SRC := src/line.c src/partyctl.c src/roomctl.c src/toast.c
 OUT ?= build
 
-.PHONY: test clean hud-font
-test: $(OUT)/test_partyctl $(OUT)/test_hud
+.PHONY: test clean hud-font toast-font
+test: $(OUT)/test_partyctl $(OUT)/test_hud $(OUT)/test_toast
 	$(OUT)/test_partyctl
 	$(OUT)/test_hud $(HUD_OUT)
+	$(OUT)/test_toast $(HUD_OUT)
 
 $(OUT)/test_partyctl: tests/test_partyctl.c $(SRC) include/pixelado/*.h
 	@mkdir -p $(OUT)
@@ -24,9 +25,15 @@ $(OUT)/test_hud: tests/test_hud.c $(HUD_SRC) src/hud_font.h include/pixelado/hud
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ tests/test_hud.c $(HUD_SRC)
 
+$(OUT)/test_toast: tests/test_toast.c $(SRC) src/toast_font.h include/pixelado/toast.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -o $@ tests/test_toast.c $(SRC)
+
 # the brand's font baked again (needs freetype: freetype-config); the table is committed
 hud-font:
 	sh tools/gen_hud_font.sh
+toast-font:
+	sh tools/gen_toast_font.sh
 
 clean:
 	rm -rf $(OUT)
