@@ -216,11 +216,12 @@ static int write_frame(const px_party_host *h, int *fresh)
     return 1;
 }
 
-static void send_opts(int vol, int bri, int fps, int scale)
+static void send_opts(int vol, int bri, int fps, int scale, int hud)
 {
     sendf("OPT key=volume type=int value=%d min=0 max=100", vol);
     sendf("OPT key=brightness type=int value=%d min=5 max=100", bri);
     if (fps >= 0) sendf("OPT key=fps type=bool value=%d", fps ? 1 : 0);
+    if (hud >= 0) sendf("OPT key=hud type=bool value=%d", hud ? 1 : 0);
     if (scale >= 0) sendf("OPT key=screen.scale type=enum value=%d choices=integer,fit", scale ? 1 : 0);
     send_raw("OPTS_END", -1);
 }
@@ -291,7 +292,7 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
 {
     static px_line in[32];
     char names[512] = "", n2[512], lan[2048] = "", l2[2048];
-    int fresh = 0, vol = 50, bri = 80, fps = -1, scale = -1, hold_n = 0, nin, i;
+    int fresh = 0, vol = 50, bri = 80, fps = -1, scale = -1, hud = -1, hold_n = 0, nin, i;
     int taken = 0, held = ours, wanted = 0, quitting = 0, have_lan = 0;
     long long t0, heard, ticked, lan_at, hold_at;
     px_party_menu_result out = PX_PARTY_DONE;
@@ -303,12 +304,13 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
         return PX_PARTY_UNAVAILABLE;
     }
     if (h->opts_open) h->opts_open(h->ctx, &vol, &bri, &fps, &scale);
+    if (h->hud_get) hud = h->hud_get(h->ctx);
     if (h->hold_others) hold_n = h->hold_others(h->ctx, names, sizeof names);
     if (h->lan_lines) have_lan = h->lan_lines(h->ctx, lan, sizeof lan);
     if (h->drop_master && !h->drop_master(h->ctx))
         hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
     /* what Party needs to draw first, then the screen */
-    send_opts(vol, bri, fps, scale);
+    send_opts(vol, bri, fps, scale, hud);
     if (have_lan) send_block(lan);
     send_hold(hold_n, names);
     {
@@ -446,7 +448,7 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
             if (h->opts_tick && h->opts_tick(h->ctx, &v, &br) && (v != vol || br != bri)) {
                 vol = v;
                 bri = br;
-                send_opts(vol, bri, fps, scale);
+                send_opts(vol, bri, fps, scale, hud);
             }
         }
     }

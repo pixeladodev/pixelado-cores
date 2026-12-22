@@ -56,6 +56,9 @@ typedef struct px_party_host {
     /* a CMD op=lan from Party's multiplayer page (mode, players, addr); NULL: answered ERR */
     int (*lan_set)(void *ctx, int mode, int players, const char *addr);
     void (*log)(void *ctx, const char *line);
+    /* the HUD setting (OPT key=hud, CMD op=set key=hud; the core draws Pixelado's HUD while it is on): 1 on, 0 off,
+     * -1 for a core without it. May be NULL */
+    int (*hud_get)(void *ctx);
 } px_party_host;
 
 /* fd: the channel; engine: "ds", "gba"...; caps: e.g. "pause-own,screen"; title: the game's name as the menu shows it;

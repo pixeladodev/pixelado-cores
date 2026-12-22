@@ -14,6 +14,8 @@
 #endif
 #include "px.h"
 
+#include "pixelado/hud.h"
+
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +56,7 @@ static uint16_t g_xmap[4096], g_ymap[4096];
 static uint32_t g_lut[65536];
 static px_canvas g_card;
 static uint32_t *g_null_game;     /* null: the game panel as it would be shown */
+static int g_hud_on, g_hud_fps = -1;   /* Pixelado's HUD (px_video_hud) and the rate it shows */
 
 static void lut_init(void)
 {
@@ -114,6 +117,21 @@ void px_video_scale_set(int fit)
     g_dirty = ~0u;   /* the borders change: every buffer cleared before it is drawn on again */
 }
 int px_video_scale_get(void) { return g_scale_fit; }
+
+/* the HUD over the game's picture just drawn (the video area is redrawn whole each frame, so nothing is left behind) */
+static void hud_over(uint32_t *dst, int pitch, int fbdev)
+{
+    const pxhud_values v = { "GBA", g_hud_fps };
+    if (!g_hud_on) return;
+    if (fbdev) { pxhud_draw_corner(dst, pitch, g_W, g_H, &v); return; }
+    {
+        const pxhud_box video = { g_ox, g_oy, g_ow, g_oh };
+        pxhud_draw_band(dst, pitch, g_W, g_H, video, &v);
+    }
+}
+
+void px_video_hud(int on) { g_hud_on = on != 0; }
+void px_video_hud_fps(int fps_x10) { g_hud_fps = fps_x10; }
 
 /* the last frame into a panel-sized buffer (pitch in pixels); the border is left as it is. buf: which buffer (the
  * dirty bits say whether it still holds the old layout's borders) */
@@ -227,6 +245,7 @@ static void fbdev_present(void)
     const int idx = fbd.can_pan && off ? 1 : 0;
     uint32_t *dst = (uint32_t *)(void *)(fbd.map + (size_t)off * (size_t)fbd.line);
     render_into(dst, fbd.line / 4, idx);
+    hud_over(dst, fbd.line / 4, 1);
     if (fbd.can_pan) {
         struct fb_var_screeninfo var;
         if (ioctl(fbd.fd, FBIOGET_VSCREENINFO, &var) == 0) {
@@ -573,12 +592,14 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
         }
         if (t < 0) return;   /* (can't happen with three buffers) */
         render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t);
+        hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0);
         k_queued = t;
         k_flip_queued();
         return;
     }
 #endif
     render_into(g_null_game, g_W, 0);
+    hud_over(g_null_game, g_W, 0);
 }
 
 px_canvas *px_video_card(void) { return &g_card; }
@@ -617,12 +638,14 @@ int px_video_grab(int panel, uint32_t *dst, int w, int h)
     if (g_fbdev) {
         clear(dst, w, 0xFF000000u);
         render_into(dst, w, 31);
+        hud_over(dst, w, 1);
         return 1;
     }
 #endif
     if (panel == g_game || (g_kms && g_npanels < 2)) {
         clear(dst, w, 0xFF000000u);
         render_into(dst, w, 31);
+        hud_over(dst, w, 0);
     } else
         memcpy(dst, g_card.px, (size_t)w * (size_t)h * 4);
     return 1;
@@ -669,6 +692,7 @@ void px_video_repaint(void)
         k_pend = k_queued = -1;
         planes_clean();
         render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t);
+        hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0);
         if (setcrtc(game_i(), gbuf[t].fb)) px_log("[kms] repaint: the game panel (%s)", strerror(errno));
         k_front = t;
         if (g_npanels == 2) {

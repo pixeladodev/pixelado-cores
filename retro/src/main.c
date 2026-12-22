@@ -33,7 +33,7 @@
 enum { RC_QUIT = 0, RC_ERROR = 2, RC_END = 10, RC_NO_SESSION = 11, RC_SESSION_LOST = 12 };
 
 static volatile sig_atomic_t g_stop;
-static int g_fps_on, g_fps;
+static int g_fps_on, g_fps, g_fps10 = -1, g_hud_on, cli_hud;
 static long long g_frame;
 static char g_title[128], g_nick[64];
 static int g_role, g_player;
@@ -71,7 +71,7 @@ static void usage(void)
 #else
             "  --video kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
 #endif
-            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps\n");
+            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps  --hud\n");
 }
 
 /* ---- the card ---- */
@@ -109,7 +109,7 @@ static void card_update(void)
         k.line_col[2] = PX_ACCENT;
     }
     snprintf(k.foot, sizeof k.foot, "%s", g_paused_ui ? "A: RESUME   F+START: QUIT" : "F: MENU   F+START: QUIT");
-    k.fps = g_fps_on ? g_fps : -1;
+    k.fps = g_fps_on && !g_hud_on ? g_fps : -1;   /* (Pixelado's HUD replaces the counter) */
     if (g_card_valid && !memcmp(&k, &g_card_shown, sizeof k)) return;
     g_card_shown = k;
     g_card_valid = 1;
@@ -145,6 +145,13 @@ static void scale_apply(int fit, int save)
     if (save) px_sys_conf_set("screen.scale", fit ? "fit" : "integer");
 }
 static int scale_parse(const char *v) { return !strcmp(v, "integer") || !strcmp(v, "int") || !strcmp(v, "0") ? 0 : 1; }
+/* Pixelado's HUD (key=hud, Party's HUD row): kept in the core's own settings so the next game starts with it */
+static void hud_apply(int on, int save)
+{
+    g_hud_on = on ? 1 : 0;
+    px_video_hud(g_hud_on);
+    if (save) px_sys_conf_set("hud", g_hud_on ? "on" : "off");
+}
 static void h_opts_open(void *c, int *v, int *b, int *f, int *sc)
 {
     (void)c;
@@ -159,8 +166,10 @@ static void h_opt_set(void *c, const char *k, int v)
     if (!strcmp(k, "volume")) px_sys_volume_set(v);
     else if (!strcmp(k, "brightness")) px_sys_brightness_set(v);
     else if (!strcmp(k, "fps")) g_fps_on = v != 0;
+    else if (!strcmp(k, "hud")) hud_apply(v != 0, 1);
     else if (!strcmp(k, "screen.scale")) scale_apply(v != 0, 1);
 }
+static int h_hud_get(void *c) { (void)c; return g_hud_on; }
 static int h_tick(void *c, int *v, int *b) { (void)c; return px_sys_opts_tick(v, b); }
 static void h_opts_close(void *c) { (void)c; px_sys_brightness_save(); }
 static void h_sound(void *c, int id) { (void)c; px_sys_sound(id); }
@@ -173,7 +182,7 @@ static void h_log(void *c, const char *l) { (void)c; px_log("%s", l); }
 
 static px_party_host g_host = {NULL, h_drop, h_take, h_size, h_grab, h_repaint, h_hold, h_others, h_opts_open,
                                h_opt_set, h_tick, h_opts_close, h_sound, h_quit, h_held, h_stopping, h_idle, h_lan,
-                               NULL, h_log};
+                               NULL, h_log, h_hud_get};
 
 static void sleep_ms(int ms)
 {
@@ -345,6 +354,7 @@ int main(int argc, char **argv)
         else if (TAKE("--test-pause-ms")) g_test_pause_ms = atoi(v);
         else if (!strcmp(a, "--unpaced")) unpaced = 1;
         else if (!strcmp(a, "--fps")) g_fps_on = 1;
+        else if (!strcmp(a, "--hud")) cli_hud = 1;
         else if (TAKE("--set")) {
             if (!strncmp(v, "party.fd=", 9)) party_fd = v + 9;
             else if (!strncmp(v, "room.ctl=", 9)) room_ctl = v + 9;
@@ -416,7 +426,9 @@ int main(int argc, char **argv)
     {   /* the scale: the core's saved setting (default fit), the command line over it */
         char sv[16];
         if (px_sys_conf_get("screen.scale", sv, sizeof sv)) px_video_scale_set(scale_parse(sv));
+        if (px_sys_conf_get("hud", sv, sizeof sv)) hud_apply(!strcmp(sv, "on") || !strcmp(sv, "1"), 0);
         if (cli_scale >= 0) px_video_scale_set(cli_scale);
+        if (cli_hud) hud_apply(1, 0);
     }
     if (!px_video_open(&vc)) {
         px_log("no display");
@@ -516,7 +528,9 @@ int main(int argc, char **argv)
         px_core_save(0);
         fps_n++;
         if (px_now_ms() - fps_t0 >= 1000) {
-            g_fps = (int)(fps_n * 1000 / (px_now_ms() - fps_t0));
+            g_fps10 = (int)(fps_n * 10000 / (px_now_ms() - fps_t0));
+            px_video_hud_fps(g_fps10);
+            g_fps = g_fps10 / 10;
             fps_n = 0;
             fps_t0 = px_now_ms();
             if (g_fps_on) card_update();

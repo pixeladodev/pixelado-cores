@@ -1,0 +1,619 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] hud: Pixelado's HUD drawn by the core, in place of the FPS counter
+
+The core draws Pixelado's HUD (common/src/hud.c, the same file as the cores' copy: two chips, the system and the
+frame rate, with the Stream HUD's tones and the brand's pixel font baked in hud_font.h) when the kms.hud setting
+is on. kms: over the bottom panel's game picture, across the top of its video area. fbdev (muOS): in the panel's
+top-right corner, where the counter was. While it is on the BananaDS counter is never drawn. The frame rate is
+the one the frontend measures twice a second (the emulated frames), a missing one shows as a dash.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index b0af451..b919757 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -244,6 +244,7 @@ add_executable(bananads
+     src/lobbyctl.cpp
+     src/roomctl.cpp
+     src/partyctl.cpp
++    src/pixelado/hud.c
+     src/video_headless.cpp)
+ target_include_directories(bananads PRIVATE src)
+ target_link_libraries(bananads PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index aaa67fe..8fbced3 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -677,6 +677,7 @@ struct FbFrontend {
+     bool paused = false;  // (pm held)
+     bool menu_on = true;
+     bool fps_on = false;                 // kms.fps: the FPS counter (bmenu_fps_panel, in the panel's top-right corner)
++    bool hud_on = false;                 // kms.hud: Pixelado's HUD in the same corner, in place of the counter
+ 
+     int layout = LAY_SIDE;  // (Stream's order; side by side by default)
+     bool swapped = false;
+@@ -1094,6 +1095,14 @@ struct FbFrontend {
+         }
+     }
+ 
++    // kms.hud (Party's HUD row, key=hud): Pixelado's HUD in the corner in place of the counter, saved as kms.hud
++    void set_hud(bool on) {
++        hud_on = on;
++        bmenu_hud(on);
++        const char* data = getenv("BANANADS_DATA");
++        set_conf_key(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", "kms.hud", on ? "on" : "off");
++        Log(LogLevel::Info, "[fbdev] HUD %s\n", on ? "on" : "off");
++    }
+     // kms.fps, saved as BananaOS saves it (<BANANADS_DATA>/bananads.conf): this game's counter and the next one's
+     void set_fps(bool on) {
+         fps_on = on;
+@@ -1262,6 +1271,7 @@ struct FbFrontend {
+         }
+         int mp_lock() override { return f->emu.mp_active() ? 1 : 0; }
+         int layout() override { return f->layout; }
++        int hud_get() override { return f->hud_on ? 1 : 0; }
+         void opts_open(int* vol, int* bri, int* fps) override {
+             bmenu_ext_open(vol, bri, fps);  // (the fps counter's state; the scripts behind vol/bri are BananaOS's)
+             const int v = f->mixer_read_pct();
+@@ -1281,6 +1291,7 @@ struct FbFrontend {
+                 }
+                 return;
+             }
++            if (key == "hud") { f->set_hud(v != 0); return; }
+             if (key == "volume") {
+                 f->vol_pct = std::clamp(v, 0, 100);
+                 Log(LogLevel::Info, "[fbdev] volume %d%% -> mixer %s\n", f->vol_pct,
+@@ -1432,6 +1443,8 @@ struct FbFrontend {
+         layout = layout_parse(cfg.str("fbdev.layout", "side"));
+         menu_on = cfg.flag("fbdev.menu_on", true);
+         fps_on = cfg.flag("kms.fps", false);
++        hud_on = cfg.flag("kms.hud", false);
++        bmenu_hud(hud_on);
+         stats_every = cfg.num("fbdev.stats", 0);
+         // an explicit layout from the command line/config wins over the remembered swap
+         if (!fb.open(cfg.str("fbdev.device", "/dev/fb0"))) return 1;
+@@ -1641,6 +1654,7 @@ struct FbFrontend {
+                     bmenu_fps((int)((fm - fps_mark) * 10000000LL / (ft - fps_since)), 0);  // (no fast-forward on fbdev yet)
+                     bmenu_fps_game(fg > swaps_mark ? (int)((fg - swaps_mark) * 10000000LL / (ft - fps_since)) : -1);
+                 } else bmenu_fps(-1, 0);
++                bmenu_hud_fps(hud_on ? (int)((fm - fps_mark) * 10000000LL / (ft - fps_since)) : -1);
+                 fps_mark = fm;
+                 swaps_mark = fg;
+                 fps_since = ft;
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index f1ca621..cf9c9f3 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -1055,6 +1055,29 @@ struct Display {
+         const bool comp0 = out[0] == &cbuf[0] || out[0] == &cbuf[1];
+         return comp0 ? out[1] : out[0];
+     }
++    // Pixelado's HUD (kms.hud): the bottom panel's game picture, its top band (menu.c's bmenu_hud_band), over the picture as
++    // it goes to the screen. Never over the companion's pictures (cbuf: banana-ui's, copied in only where they changed).
++    void hud_band(const Buf* const* out) {
++        const Buf* b = out[1];
++        if (!bmenu_hud_on() || !b || !b->map || b == &cbuf[0] || b == &cbuf[1]) return;
++        const int w = (int)b->w, h = (int)b->h, rows = bmenu_hud_rows(w, h);
++        if (!b->r565) {
++            bmenu_hud_band((uint32_t*)b->map, (int)(b->pitch / 4), w, h);
++            if (touched) touched(b->map);
++        } else {   /* kms.rgb565: the band's rows as XRGB8888, drawn over and packed back (as overlay does) */
++            static std::vector<uint32_t> t;
++            t.resize((size_t)w * rows);
++            for (int y = 0; y < rows; y++) row_to32(*b, y, &t[(size_t)y * w], w);
++            bmenu_hud_band(t.data(), w, w, rows);
++            for (int y = 0; y < rows; y++) {
++                uint16_t* d = (uint16_t*)(b->map + (size_t)y * b->pitch);
++                const uint32_t* q = &t[(size_t)y * w];
++                for (uint32_t x = 0; x < b->w; x++)
++                    d[x] = (uint16_t)(((q[x] >> 8) & 0xF800) | ((q[x] >> 5) & 0x07E0) | ((q[x] >> 3) & 0x001F));
++            }
++            if (touched) touched(b->map);
++        }
++    }
+     void overlay(const Buf* b) {
+         if (b && b->map && !b->r565) {
+             bmenu_overlay((uint32_t*)b->map, (int)(b->pitch / 4), (int)b->w, (int)b->h);
+@@ -1291,6 +1314,7 @@ struct Display {
+             ll_ready(s);
+             if (swapped) std::swap(out[0], out[1]);  // (F + SELECT: each DS screen on the other panel)
+             overlay(pop_target(out));
++            hud_band(out);
+             ready = s;
+             ready_out[0] = out[0];
+             ready_out[1] = out[1];
+@@ -1301,6 +1325,7 @@ struct Display {
+         else comp_icon(out[1], s);
+         if (swapped) std::swap(out[0], out[1]);
+         overlay(pop_target(out));
++        hud_band(out);
+         if (!commit(s, out)) {
+             Lock l(mu);
+             state[s] = QUEUED;  // back at the head of the queue: tried again at the next wake-up
+@@ -1927,6 +1952,7 @@ struct MenuOpts {
+     int shader = 0;
+     bool edge = true, fog = true;
+     bool fps = false;  // kms.fps: the FPS counter
++    bool hud = false;  // kms.hud: Pixelado's HUD, drawn by the core in place of the counter (bottom panel)
+     int ff_speed = 2;  // kms.ff_speed: fast-forward's speed when the hotkey turns it on (2, 3 or 99, Max)
+ };
+ static MenuOpts g_opts;
+@@ -1951,6 +1977,8 @@ static void opts_init(const Config& cfg, Display& dp) {
+     o.edge = cfg.flag("render.edge_marking", true);
+     o.fog = cfg.flag("render.fog", true);
+     o.fps = cfg.flag("kms.fps", false);
++    o.hud = cfg.flag("kms.hud", false);
++    bmenu_hud(o.hud);
+     o.ff_speed = ff_speed_of(cfg.str("kms.ff_speed", "2"));  // (ffspeed.h: "max" too, as save_opt writes it)
+     pad_init(cfg);
+ }
+@@ -1971,6 +1999,12 @@ static void save_opt(const char* key, const std::string& v) {
+     set_kv(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", key, v, " = ");
+     live_opt(key, v);
+ }
++// Pixelado's HUD (Party's HUD row, key=hud): saved as kms.hud, for this game and the next ones
++static void set_hud(bool on) {
++    g_opts.hud = on;
++    bmenu_hud(on);
++    save_opt("kms.hud", on ? "on" : "off");
++}
+ // F + X: fast-forward on at the speed last chosen in the menu, or off
+ static void ff_toggle() { g_ff = g_ff.load() ? 0 : g_opts.ff_speed; }
+ // the rows: Shader, 3D effects (edge marking and fog, one row since the Cheats row came), FPS counter, Fast-forward
+@@ -2145,7 +2179,11 @@ struct KmsParty : PartyHost {
+     void lan_set(int mode, int max_players, const std::string& addr) override { mh_lan_set(mh, mode, max_players, addr.c_str()); }
+     int mp_lock() override { return mh_mp_lock(mh); }
+     void opts_open(int* vol, int* bri, int* fps) override { bmenu_ext_open(vol, bri, fps); }
+-    void opt_set(const std::string& key, int v) override { bmenu_ext_set(key.c_str(), v); }
++    void opt_set(const std::string& key, int v) override {
++        if (key == "hud") { set_hud(v != 0); return; }
++        bmenu_ext_set(key.c_str(), v);
++    }
++    int hud_get() override { return g_opts.hud ? 1 : 0; }
+     int opts_tick(int* vol, int* bri) override { return bmenu_ext_tick(vol, bri); }
+     void opts_close() override { bmenu_ext_close(); }
+     void sound(int id) override { bmenu_ext_sound(id); }
+@@ -3188,6 +3226,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 // the game's own frames (#37): with no 3D in this half second, the emulator's rate is the game's
+                 bmenu_fps_game(g > swaps_mark ? (int)((g - swaps_mark) * 10000000LL / (t - fps_since)) : -1);
+             } else bmenu_fps(-1, 0);
++            bmenu_hud_fps(g_opts.hud ? (int)((m - fps_mark) * 10000000LL / (t - fps_since)) : -1);
+             fps_mark = m;
+             swaps_mark = g;
+             fps_since = t;
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index 668eaa6..4e7efcf 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -40,6 +40,7 @@
+ #include "lang.h"
+ #include "menu.h"
+ #include "ra.h"
++#include "pixelado/hud.h"
+ #ifdef BANANADS_ALSA
+ #include <alsa/asoundlib.h>
+ #endif
+@@ -2088,6 +2089,23 @@ static ovpic OP, OV;                                   /* the pop-up's card, the
+ static int op_on, ov_on, ov_kind, ov_pct = -1, ov_built_pct = -2, ov_built_kind = -1, ov_for_w;
+ static long long op_from, op_until, ov_from, ov_until, osd_mt, osd_check;
+ static char op_l1[128], op_l2[160], op_badge[600]; static uint32_t op_accent;
++/* Pixelado's HUD (pixelado/hud.h): the core draws it in place of the FPS counter while the frontend's setting (kms.hud,
++ * Party's HUD row) is on. hud_fps: the frames a second x10 the frontend measures twice a second, -1: none. */
++static int hud_on, hud_fps = -1;
++void bmenu_hud(int on) { hud_on = on != 0; }
++int bmenu_hud_on(void) { return hud_on; }
++void bmenu_hud_fps(int fps_x10) { hud_fps = fps_x10; }
++int bmenu_hud_rows(int w, int h) {   /* the top rows the HUD's band takes: its margin and its chip, at the picture's scale */
++    const int r = (8 + 30) * pxhud_scale(w);
++    return r > h ? h : r;
++}
++int bmenu_hud_band(uint32_t *px, int pitch, int w, int h) {   /* the band over a w x h picture (the video area: the panel) */
++    if (!hud_on || !px) return 0;
++    const pxhud_values v = { "NDS", hud_fps };
++    const pxhud_box video = { 0, 0, w, h };
++    pxhud_draw_band(px, pitch, w, h, video, &v);
++    return 1;
++}
+ static ovpic OF;                                       /* the FPS counter */
+ static int of_val = -1, of_ff, of_built = -2, of_built_ff = -1, of_for_w, of_game = -1, of_built_game = -2;
+ 
+@@ -2257,7 +2275,7 @@ int bmenu_overlay(uint32_t *px, int pitch, int w, int h) {
+     int strip = (int)lroundf(72 * sc);
+     if (strip > h) strip = h;
+     if (!fonts_ready()) return 0;
+-    if (of_val >= 0) {   /* the FPS counter, under the pop-ups and the pill */
++    if (of_val >= 0 && !hud_on) {   /* the FPS counter, under the pop-ups and the pill (not while Pixelado's HUD is on) */
+         if (of_val != of_built || of_ff != of_built_ff || w != of_for_w || of_game != of_built_game) {
+             canvas probe = { 0, w, strip, sc }, *c = &probe;
+             int wide = of_game >= 0 && of_val - of_game >= 15;   /* "30.0 FPS  emu 60" */
+@@ -2300,6 +2318,11 @@ int bmenu_overlay(uint32_t *px, int pitch, int w, int h) {
+ static ovpic OC;
+ static int oc_val = -2, oc_ff = -1, oc_game = -2, oc_w = -1;
+ int bmenu_fps_panel(uint32_t *px, int pitch, int w, int h) {
++    if (hud_on && px) {   /* Pixelado's HUD in the top-right corner, in place of the counter */
++        const pxhud_values v = { "NDS", hud_fps };
++        pxhud_draw_corner(px, pitch, w, h, &v);
++        return 1;
++    }
+     if (of_val < 0 || !px || !fonts_ready()) return 0;
+     const float sc = w / 640.0f;
+     if (of_val != oc_val || of_ff != oc_ff || of_game != oc_game || w != oc_w) {
+diff --git a/bananads/src/menu.h b/bananads/src/menu.h
+index 1f5fa4c..d6f1b44 100644
+--- a/bananads/src/menu.h
++++ b/bananads/src/menu.h
+@@ -146,6 +146,13 @@ int bmenu_overlay_rows(int w, int h);                       // the top rows it d
+ void bmenu_fps(int fps_x10, int ff);
+ /* the game's own frame rate (its 3D frames a second, x10) beside the emulator's, -1 when it draws no 3D */
+ void bmenu_fps_game(int fps_x10);
++// Pixelado's HUD (pixelado/hud.h), drawn by the core in place of the FPS counter while on: the setting, the frames a
++// second x10 it shows (-1: none), the rows its band takes at the top of a w x h picture, and the band (dual: bottom panel)
++void bmenu_hud(int on);
++int bmenu_hud_on(void);
++void bmenu_hud_fps(int fps_x10);
++int bmenu_hud_rows(int w, int h);
++int bmenu_hud_band(uint32_t* px, int pitch, int w, int h);
+ #ifdef BANANADS_FBDEV
+ // fbdev: the same counter on a whole panel's picture (w x h, pitch in pixels), in its top-right corner, drawn last; 1: drawn
+ int bmenu_fps_panel(uint32_t* px, int pitch, int w, int h);
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index 52ec389..77556a4 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -268,7 +268,7 @@ std::string lan_lines(PartyHost& h) {
+     return s;
+ }
+ 
+-void send_opts(int vol, int bri, int fps, int layout) {
++void send_opts(int vol, int bri, int fps, int layout, int hud) {
+     char b[128];
+     snprintf(b, sizeof b, "OPT key=volume type=int value=%d min=0 max=100", vol);
+     send_raw(b);
+@@ -278,6 +278,10 @@ void send_opts(int vol, int bri, int fps, int layout) {
+         snprintf(b, sizeof b, "OPT key=fps type=bool value=%d", fps ? 1 : 0);
+         send_raw(b);
+     }
++    if (hud >= 0) {   /* Pixelado's HUD, drawn by this core (the counter stays for fps) */
++        snprintf(b, sizeof b, "OPT key=hud type=bool value=%d", hud ? 1 : 0);
++        send_raw(b);
++    }
+     if (layout >= 0) {
+         snprintf(b, sizeof b, "OPT key=screen.layout type=int value=%d min=0 max=7", layout);
+         send_raw(b);
+@@ -339,12 +343,13 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+     }
+     int vol = 50, bri = 80, fps = -1;
+     h.opts_open(&vol, &bri, &fps);
++    int hud = h.hud_get();
+     std::string names;
+     int hold_n = h.hold_others(names);
+     std::string lan = lan_lines(h);
+     if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+     // what Party needs to draw first, then the screen
+-    send_opts(vol, bri, fps, h.layout());
++    send_opts(vol, bri, fps, h.layout(), hud);
+     send_raw(lan);
+     send_raw("HOLD n=" + std::to_string(hold_n) + " names=" + esc(names));
+     char b[96];
+@@ -463,7 +468,7 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+             if (h.opts_tick(&v, &br) && (v != vol || br != bri)) {
+                 vol = v;
+                 bri = br;
+-                send_opts(vol, bri, fps, h.layout());
++                send_opts(vol, bri, fps, h.layout(), hud);
+             }
+         }
+     }
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 8c5fd10..3bb38fc 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -39,6 +39,8 @@ struct PartyHost {
+     // the menu's settings: as the menu opens (fps -1: no FPS counter), a change, a tick while it is open (1: the
+     // handheld's keys moved the volume or the brightness), and its close (the brightness saved)
+     virtual void opts_open(int* vol, int* bri, int* fps) = 0;
++    // Pixelado's HUD (key=hud, Party's HUD row): as the menu opens, 1 on, 0 off, -1 when the frontend has none
++    virtual int hud_get() { return -1; }
+     virtual void opt_set(const std::string& key, int v) = 0;
+     virtual int opts_tick(int* vol, int* bri) = 0;
+     virtual void opts_close() = 0;
+diff --git a/bananads/src/pixelado/hud.c b/bananads/src/pixelado/hud.c
+new file mode 100644
+index 0000000..2e74dfe
+--- /dev/null
++++ b/bananads/src/pixelado/hud.c
+@@ -0,0 +1,190 @@
++/* pixelado-hud: the chips, the plates and the baked text (see include/pixelado/hud.h). C99, no allocation. */
++#include "pixelado/hud.h"
++
++#include "hud_font.h"
++
++#include <string.h>
++
++/* the design (480p units = pixels) and the brand colours, XRGB8888 */
++#define CHIP_H 30      /* 5/6 of the bar's chip: the HUD is read over a moving picture */
++#define CHIP_PAD 6     /* the run's inset on each side */
++#define CHIP_GAP 12    /* between the two chips */
++#define CHIP_MARGIN 8  /* from the picture's (or the video area's) edges: one grid unit */
++#define CHIP_RADIUS 8  /* the plate's corner */
++#define CHIP_BORDER 2  /* the plate's frame */
++#define MAX_RUN 16     /* codepoints in one run ("100 FPS" and the dashes fit) */
++
++#define C_BACKDROP 0x070B17u  /* night.950 */
++#define C_BORDER 0x2B3C7Au    /* night.600 */
++#define C_MUTED 0x9AA8D6u     /* ink.muted */
++#define C_GOOD 0x9CBEFFu      /* accent.light */
++#define C_WARN 0xFFC24Au      /* status.warn */
++#define C_BAD 0xFF4F6Eu       /* status.bad */
++
++#define CP_DASH 0x2014u       /* the em dash of a missing value */
++
++/* a run of codepoints, as the glyph table has them */
++typedef struct {
++    uint32_t cp[MAX_RUN];
++    int n;
++} run_t;
++
++int pxhud_scale(int panel_w) { return panel_w >= 960 ? 2 : 1; }
++
++pxhud_tone pxhud_fps_tone(int fps_x10) {
++    if (fps_x10 < 0) return PXHUD_NEUTRAL;
++    const int v = (fps_x10 + 5) / 10;
++    if (v >= 55) return PXHUD_GOOD;
++    if (v >= 40) return PXHUD_WARN;
++    return PXHUD_BAD;
++}
++
++static uint32_t tone_ink(pxhud_tone t) {
++    switch (t) {
++        case PXHUD_GOOD: return C_GOOD;
++        case PXHUD_WARN: return C_WARN;
++        case PXHUD_BAD: return C_BAD;
++        case PXHUD_NEUTRAL: break;
++    }
++    return C_MUTED;
++}
++
++static void run_push(run_t *r, uint32_t cp) {
++    if (r->n < MAX_RUN) r->cp[r->n++] = cp;
++}
++
++static void run_text(run_t *r, const char *s) {
++    for (; *s && r->n < MAX_RUN; s++) run_push(r, (unsigned char)*s);
++}
++
++static void run_int(run_t *r, int v) {   /* a non-negative integer, decimal */
++    char d[12];
++    int j = 0;
++    do { d[j++] = (char)('0' + v % 10); v /= 10; } while (v && j < 10);
++    while (j) run_push(r, (uint32_t)(unsigned char)d[--j]);
++}
++
++/* the system's chip: its letters if the font has them, else the dash */
++static void run_system(run_t *r, const char *system) {
++    int ok = system && *system;
++    for (const char *s = system; ok && s && *s; s++) {
++        int known = 0;
++        for (size_t g = 0; g < sizeof PXHUD_GLYPHS / sizeof PXHUD_GLYPHS[0]; g++)
++            if (PXHUD_GLYPHS[g].cp == (uint32_t)(unsigned char)*s && *s != ' ') known = 1;
++        ok = known;
++    }
++    if (ok) run_text(r, system);
++    else run_push(r, CP_DASH);
++}
++
++/* the rate's chip: "60 FPS", or "— FPS" when missing */
++static void run_fps(run_t *r, int fps_x10) {
++    if (fps_x10 < 0) run_push(r, CP_DASH);
++    else run_int(r, (fps_x10 + 5) / 10);
++    run_push(r, ' ');
++    run_text(r, "FPS");
++}
++
++static const pxhud_glyph *glyph_of(uint32_t cp) {
++    for (size_t g = 0; g < sizeof PXHUD_GLYPHS / sizeof PXHUD_GLYPHS[0]; g++)
++        if (PXHUD_GLYPHS[g].cp == cp) return &PXHUD_GLYPHS[g];
++    return NULL;
++}
++
++/* the run's width in pixels: its advances, module k px each */
++static int run_width(const run_t *r, int k) {
++    int w = 0;
++    for (int i = 0; i < r->n; i++) {
++        const pxhud_glyph *g = glyph_of(r->cp[i]);
++        w += (g ? g->cols : 0) * k;
++    }
++    return w;
++}
++
++static int chip_width(const run_t *r, int k) { return run_width(r, k) + 2 * CHIP_PAD * k; }
++
++/* a pixel inside a w x h rectangle with corners of radius r (relative coordinates): whole pixels, the pixel's centre
++ * against the corner's centre, doubled to stay in integers */
++static int in_rounded(int x, int y, int w, int h, int r) {
++    if (x < 0 || y < 0 || x >= w || y >= h) return 0;
++    if (r <= 0) return 1;
++    const int cx = x < r ? r : x >= w - r ? w - r : -1;
++    const int cy = y < r ? r : y >= h - r ? h - r : -1;
++    if (cx < 0 || cy < 0) return 1;
++    const long dx = 2L * x + 1 - 2L * cx, dy = 2L * y + 1 - 2L * cy;
++    return dx * dx + dy * dy <= 4L * r * r;
++}
++
++/* clipped fill of a rectangle */
++static void fill(uint32_t *px, int pitch, int w, int h, int x0, int y0, int x1, int y1, uint32_t col) {
++    if (x0 < 0) x0 = 0;
++    if (y0 < 0) y0 = 0;
++    if (x1 > w) x1 = w;
++    if (y1 > h) y1 = h;
++    for (int y = y0; y < y1; y++) {
++        uint32_t *d = px + (size_t)y * pitch;
++        for (int x = x0; x < x1; x++) d[x] = col;
++    }
++}
++
++/* one chip: the plate (opaque, a frame of CHIP_BORDER*k), then the run in its tone, centred on the chip's height */
++static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int cw, int k, const run_t *r, uint32_t ink) {
++    const int ch = CHIP_H * k, rad = CHIP_RADIUS * k, bd = CHIP_BORDER * k;
++    for (int j = 0; j < ch; j++) {
++        const int py = y + j;
++        if (py < 0 || py >= h) continue;
++        for (int i = 0; i < cw; i++) {
++            const int px_x = x + i;
++            if (px_x < 0 || px_x >= w) continue;
++            if (in_rounded(i - bd, j - bd, cw - 2 * bd, ch - 2 * bd, rad - bd)) px[(size_t)py * pitch + px_x] = C_BACKDROP;
++            else if (in_rounded(i, j, cw, ch, rad)) px[(size_t)py * pitch + px_x] = C_BORDER;
++        }
++    }
++    /* the run: its glyphs' modules, k x k pixels each, the cap height centred */
++    const int tx0 = x + CHIP_PAD * k, ty0 = y + (ch - 19 * k) / 2;
++    int tx = tx0;
++    for (int i = 0; i < r->n; i++) {
++        const pxhud_glyph *g = glyph_of(r->cp[i]);
++        if (!g) continue;
++        for (int row = 0; row < PXHUD_FONT_ROWS; row++) {
++            const uint32_t bits = g->rows[row];
++            if (!bits) continue;
++            for (int c = 0; c < g->cols; c++)
++                if (bits & (1u << c))
++                    fill(px, pitch, w, h, tx + c * k, ty0 + row * k, tx + (c + 1) * k, ty0 + (row + 1) * k, ink);
++        }
++        tx += g->cols * k;
++    }
++}
++
++/* the two chips' runs, built once per call */
++static void build_runs(const pxhud_values *v, run_t *sys, run_t *fps) {
++    sys->n = 0;
++    fps->n = 0;
++    run_system(sys, v->system);
++    run_fps(fps, v->fps_x10);
++}
++
++void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v) {
++    if (!px || !v || w <= 0 || h <= 0) return;
++    const int k = pxhud_scale(w);
++    run_t sys, fps;
++    build_runs(v, &sys, &fps);
++    const int mg = CHIP_MARGIN * k, ch_w_fps = chip_width(&fps, k), ch_w_sys = chip_width(&sys, k);
++    const int fx = w - mg - ch_w_fps, sx = fx - CHIP_GAP * k - ch_w_sys;
++    if (sx < 0) return;   /* no room for both: the picture is too narrow for the HUD, nothing is drawn */
++    draw_chip(px, pitch, w, h, sx, mg, ch_w_sys, k, &sys, tone_ink(PXHUD_NEUTRAL));
++    draw_chip(px, pitch, w, h, fx, mg, ch_w_fps, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
++}
++
++void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box video, const pxhud_values *v) {
++    if (!px || !v || w <= 0 || h <= 0 || video.w <= 0 || video.h <= 0) return;
++    const int k = pxhud_scale(video.w);
++    run_t sys, fps;
++    build_runs(v, &sys, &fps);
++    const int mg = CHIP_MARGIN * k, ch_w_fps = chip_width(&fps, k), ch_w_sys = chip_width(&sys, k);
++    const int y = video.y + mg, sx = video.x + mg, fx = video.x + video.w - mg - ch_w_fps;
++    if (fx < sx + ch_w_sys + CHIP_GAP * k) return;   /* too narrow for both on one band: nothing is drawn */
++    draw_chip(px, pitch, w, h, sx, y, ch_w_sys, k, &sys, tone_ink(PXHUD_NEUTRAL));
++    draw_chip(px, pitch, w, h, fx, y, ch_w_fps, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
++}
+diff --git a/bananads/src/pixelado/hud.h b/bananads/src/pixelado/hud.h
+new file mode 100644
+index 0000000..8424405
+--- /dev/null
++++ b/bananads/src/pixelado/hud.h
+@@ -0,0 +1,55 @@
++/* pixelado-hud: the Pixelado HUD of the cores, drawn by the core itself on the picture it shows (the screen is the core's
++ * during a game: common/README.md, "The screen handover"). Two chips, as Pixelado Stream's HUD draws its own: the
++ * system's name (NDS, GBA) and the frame rate (60 FPS). Nothing else: no latency, bitrate, quality or temperature.
++ *
++ * The tone is a threshold, never a guess: the frame rate is good from 55 FPS, a warning from 40, bad below (the
++ * rate rounded to a whole number). A missing value is drawn as an em dash: "—" for the system, "— FPS" for the rate.
++ *
++ * Geometry is in pixels of a 480p panel (1 px per design unit) and doubles on the 1024x768 class (pxhud_scale). The
++ * text is Geist Pixel Square baked in hud_font.h, one module per pixel: no antialiasing, every position an integer. The
++ * plates are opaque (night.950 with a 2 px night.600 border, the corners rounded in whole pixels).
++ *
++ * The caller owns the picture: a 32-bit XRGB picture (pitch in pixels). Nothing here allocates or keeps state. */
++#ifndef PIXELADO_HUD_H
++#define PIXELADO_HUD_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct {
++    const char *system;   /* "NDS", "GBA": the letters the baked font has; NULL or other text: a missing value */
++    int fps_x10;          /* the frames a second, x10 (the emulated rate); < 0: a missing value */
++} pxhud_values;
++
++typedef struct {
++    int x, y, w, h;
++} pxhud_box;
++
++typedef enum {
++    PXHUD_NEUTRAL = 0,    /* the system's name and a missing value: ink.muted */
++    PXHUD_GOOD,           /* accent.light */
++    PXHUD_WARN,           /* status.warn */
++    PXHUD_BAD             /* status.bad */
++} pxhud_tone;
++
++/* the module size in pixels for a panel of w pixels wide: 1 on the 480p class, 2 on the 768p one */
++int pxhud_scale(int panel_w);
++
++/* the tone of a frame rate (x10): PXHUD_NEUTRAL when it is missing */
++pxhud_tone pxhud_fps_tone(int fps_x10);
++
++/* a single screen (muOS RG34XXSP, 720x480): both chips right-aligned in the picture's top-right corner */
++void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v);
++
++/* a dual screen: both chips across the top band of the video area (the game's picture on the bottom panel): the
++ * system on its left edge, the rate on its right edge. The box is in the picture's pixels; it is clipped to it. */
++void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box video, const pxhud_values *v);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PIXELADO_HUD_H */
+diff --git a/bananads/src/pixelado/hud_font.h b/bananads/src/pixelado/hud_font.h
+new file mode 100644
+index 0000000..5886230
+--- /dev/null
++++ b/bananads/src/pixelado/hud_font.h
+@@ -0,0 +1,36 @@
++/* GENERATED by pixelado-cores/common/tools/gen_hud_font.sh from Geist Pixel Square (SIL OFL 1.1, the brand's
++ * copy). Do not edit: change the font or the tool, then run the script. One bit per module, bit 0 the
++ * leftmost column, row 0 the top (module row 18) and the last the baseline. */
++#ifndef PXHUD_FONT_H
++#define PXHUD_FONT_H
++
++#include <stdint.h>
++
++#define PXHUD_FONT_ROWS 19
++
++typedef struct { uint32_t cp; uint8_t cols; uint32_t rows[PXHUD_FONT_ROWS]; } pxhud_glyph;
++
++static const pxhud_glyph PXHUD_GLYPHS[] = {
++    { 0x0030u, 15, { 0x003E0u, 0x00FF8u, 0x00C18u, 0x01C0Cu, 0x01E0Cu, 0x03606u, 0x03306u, 0x03306u, 0x03186u, 0x03186u, 0x030C6u, 0x030C6u, 0x03066u, 0x03066u, 0x0183Cu, 0x0183Cu, 0x00C18u, 0x00FF8u, 0x003E0u } },   /* 0 */
++    { 0x0031u, 13, { 0x000C0u, 0x000C0u, 0x000C0u, 0x000FCu, 0x000FCu, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x007FCu, 0x007FCu } },   /* 1 */
++    { 0x0032u, 17, { 0x00FC0u, 0x03FF0u, 0x03038u, 0x06018u, 0x0600Cu, 0x0600Cu, 0x06000u, 0x07000u, 0x03800u, 0x01E00u, 0x00780u, 0x001C0u, 0x000E0u, 0x00070u, 0x00030u, 0x00018u, 0x00018u, 0x07FFCu, 0x07FFCu } },   /* 2 */
++    { 0x0033u, 16, { 0x007E0u, 0x00FF8u, 0x01C18u, 0x0180Cu, 0x0180Cu, 0x01800u, 0x01800u, 0x00C00u, 0x003C0u, 0x00FC0u, 0x01C00u, 0x01800u, 0x03000u, 0x03000u, 0x0300Cu, 0x0300Cu, 0x0181Cu, 0x01FF8u, 0x007F0u } },   /* 3 */
++    { 0x0034u, 18, { 0x03000u, 0x03000u, 0x03800u, 0x03C00u, 0x03E00u, 0x03700u, 0x03380u, 0x031C0u, 0x030E0u, 0x03070u, 0x03038u, 0x03018u, 0x0300Cu, 0x0FFFCu, 0x0FFFCu, 0x03000u, 0x03000u, 0x03000u, 0x03000u } },   /* 4 */
++    { 0x0035u, 15, { 0x01FF8u, 0x01FF8u, 0x00018u, 0x00018u, 0x00018u, 0x0000Cu, 0x003CCu, 0x00FECu, 0x00C1Cu, 0x0180Cu, 0x03800u, 0x03000u, 0x03000u, 0x03000u, 0x0300Cu, 0x0180Cu, 0x01C18u, 0x00FF8u, 0x007E0u } },   /* 5 */
++    { 0x0036u, 17, { 0x00FC0u, 0x03FF0u, 0x03030u, 0x06018u, 0x06018u, 0x0000Cu, 0x0000Cu, 0x00FCCu, 0x01FECu, 0x0381Cu, 0x0300Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x03018u, 0x03838u, 0x01FF0u, 0x007C0u } },   /* 6 */
++    { 0x0037u, 15, { 0x03FFEu, 0x03FFEu, 0x01800u, 0x01800u, 0x00C00u, 0x00E00u, 0x00700u, 0x00300u, 0x00180u, 0x00180u, 0x001C0u, 0x000C0u, 0x000C0u, 0x000E0u, 0x00060u, 0x00060u, 0x00060u, 0x00060u, 0x00060u } },   /* 7 */
++    { 0x0038u, 17, { 0x007C0u, 0x01FF0u, 0x01830u, 0x03018u, 0x03018u, 0x03018u, 0x03018u, 0x01830u, 0x007C0u, 0x01FF0u, 0x03838u, 0x03018u, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x03018u, 0x03FF8u, 0x00FE0u } },   /* 8 */
++    { 0x0039u, 17, { 0x007C0u, 0x01FF0u, 0x03838u, 0x03018u, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x07018u, 0x06FF8u, 0x067E0u, 0x06000u, 0x06000u, 0x0300Cu, 0x0301Cu, 0x01838u, 0x01FF0u, 0x007C0u } },   /* 9 */
++    { 0x0046u, 15, { 0x03FFCu, 0x03FFCu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x01FFCu, 0x01FFCu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu } },   /* F */
++    { 0x0050u, 16, { 0x007FCu, 0x01FFCu, 0x0380Cu, 0x0300Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0300Cu, 0x0380Cu, 0x01FFCu, 0x007FCu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu, 0x0000Cu } },   /* P */
++    { 0x0053u, 17, { 0x007E0u, 0x01FF8u, 0x03818u, 0x0300Cu, 0x0600Cu, 0x0600Cu, 0x0000Cu, 0x0001Cu, 0x001F8u, 0x00FE0u, 0x03F00u, 0x03800u, 0x06000u, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x03018u, 0x03FF8u, 0x00FE0u } },   /* S */
++    { 0x004Eu, 17, { 0x0601Cu, 0x0603Cu, 0x0603Cu, 0x0606Cu, 0x0606Cu, 0x060CCu, 0x060CCu, 0x0618Cu, 0x0618Cu, 0x0630Cu, 0x0630Cu, 0x0660Cu, 0x0660Cu, 0x06C0Cu, 0x06C0Cu, 0x0700Cu, 0x0700Cu, 0x0600Cu, 0x0600Cu } },   /* N */
++    { 0x0044u, 18, { 0x007FCu, 0x01FFCu, 0x0380Cu, 0x0300Cu, 0x0600Cu, 0x0600Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0C00Cu, 0x0600Cu, 0x0600Cu, 0x0300Cu, 0x0380Cu, 0x01FFCu, 0x007FCu } },   /* D */
++    { 0x0047u, 18, { 0x01FC0u, 0x07FF0u, 0x0E038u, 0x0C018u, 0x1800Cu, 0x1800Cu, 0x00006u, 0x00006u, 0x00006u, 0x00006u, 0x1FE06u, 0x1FE06u, 0x18006u, 0x1800Cu, 0x1800Cu, 0x18018u, 0x1C038u, 0x1BFF0u, 0x19FC0u } },   /* G */
++    { 0x0042u, 17, { 0x007FCu, 0x01FFCu, 0x0180Cu, 0x0300Cu, 0x0300Cu, 0x0300Cu, 0x0180Cu, 0x0180Cu, 0x007FCu, 0x01FFCu, 0x0380Cu, 0x0700Cu, 0x0600Cu, 0x0600Cu, 0x0600Cu, 0x0700Cu, 0x0380Cu, 0x01FFCu, 0x007FCu } },   /* B */
++    { 0x0041u, 16, { 0x00180u, 0x00180u, 0x003C0u, 0x003C0u, 0x00660u, 0x00660u, 0x00660u, 0x00C30u, 0x00C30u, 0x00C30u, 0x01818u, 0x01FF8u, 0x01FF8u, 0x0300Cu, 0x0300Cu, 0x0300Cu, 0x06006u, 0x06006u, 0x06006u } },   /* A */
++    { 0x0020u, 10, { 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* space */
++    { 0x2014u, 18, { 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x1FFFEu, 0x1FFFEu, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* em dash */
++};
++
++#endif /* PXHUD_FONT_H */
