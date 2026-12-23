@@ -228,12 +228,10 @@ static int h_stopping(void *c) { (void)c; return g_stop || px_room_poll(); }
 static void h_idle(void *c) { (void)c; px_link_service(0); room_track(); }
 static int h_lan(void *c, char *o, size_t cap) { (void)c; return px_link_lan_lines(o, cap); }
 static void h_log(void *c, const char *l) { (void)c; px_log("%s", l); }
-static void h_toast(void *c, const char *text, int tone, int ttl_ms) { (void)c; px_video_toast(text, tone, ttl_ms); }
-static void h_toast_clear(void *c) { (void)c; px_video_toast_clear(); }
 
 static px_party_host g_host = {NULL, h_drop, h_take, h_size, h_grab, h_repaint, h_hold, h_others, h_opts_open,
                                h_opt_set, h_tick, h_opts_close, h_sound, h_quit, h_held, h_stopping, h_idle, h_lan,
-                               NULL, h_log, h_hud_get, h_toast, h_toast_clear};
+                               NULL, h_log, h_hud_get};
 
 static void sleep_ms(int ms)
 {
@@ -507,7 +505,7 @@ int main(int argc, char **argv)
     fps = px_core_fps();
 
     if (party_fd && *party_fd) {
-        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen,live-menu", g_title, 0, gid))
+        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen,live-menu,toast-image", g_title, 0, gid))
             px_log("[party] on Party's channel (fd %s)", party_fd);
         else
             px_log("[party] fd %s is no channel: our own pause", party_fd);

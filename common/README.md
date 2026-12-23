@@ -9,12 +9,18 @@ the core's side of it.
 | `include/pixelado/partyctl.h`, `src/partyctl.c` | the channel with Party and the screen handover (PXF1 frames in a memfd) |
 | `include/pixelado/roomctl.h`, `src/roomctl.c` | the room's local socket: `SESSION`, `GAME`, `END` |
 | `include/pixelado/line.h`, `src/line.c` | the lines both speak (`VERB key=value`, `%XX` escapes) |
+| `include/pixelado/fdq.h`, `src/fdq.c` | the fds that ride on the channel's lines (SCM_RIGHTS): received close-on-exec, each taken with its line |
+| `include/pixelado/toast.h`, `src/toast.c` | Party's floating notices: the image from an fd, the stack, expiry, the geometry and the drawing (PA-NOTICE-007) |
+| `hud.h`, `hud.c`, `hud_font.h` | Pixelado's HUD: the frame rate's chips (`pxhud_*`) |
 | `tests/test_partyctl.c` | a scripted Party and room against the code above: `make -C common test` |
+| `tests/test_toast.c` | the toast queue (every rejection of the image contract, geometry, blend, fd leaks) and the channel's TOAST_IMG path over a socketpair |
+| `tests/vendored.sh` | the DS core's byte copies of `toast.{c,h}`, `fdq.{c,h}`, `hud.{c,h}` are identical to these (`make -C common test VENDORED=<DS src/pixelado>`) |
 
 C99 and POSIX, no other dependency. `retro/` (the GBA core, later SNES) builds these sources into its program. The DS
 core keeps its own C++ copy for now (`cores/nds/bananads/patches/bananads/0008-…`: `partyctl.{h,cpp}`, and `0006-…`: `roomctl.cpp`):
 the same lines and timings, written into BananaDS's frontend before this folder existed. Moving it onto `common/`
-means a new layer on BananaDS and a new DS release, so it waits for the next DS change.
+means a new layer on BananaDS and a new DS release, so it waits for the next DS change. Its toast and fd modules are
+the byte copies of `toast.{c,h}`, `fdq.{c,h}` (patch `0036-…`), which `tests/vendored.sh` keeps identical.
 
 ## How Party runs a core
 
@@ -40,7 +46,7 @@ Lines of `VERB key=value ...`, one per `\n`, values with the bytes under 0x21, `
 
 | Message | Direction | What |
 |---|---|---|
-| `HELLO role=engine engine=<sys> proto=1 pid= caps=pause-own,screen,live-menu resume= gid= title=` | core → Party | who it is, the game's name (an old core has no `live-menu` cap) |
+| `HELLO role=engine engine=<sys> proto=1 pid= caps=pause-own,screen,live-menu[,toast-image] resume= gid= title=` | core → Party | who it is, the game's name (an old core has no `live-menu` cap; `toast-image` only where the core can show the notices) |
 | `OPT key=volume\|brightness type=int value= min= max=`, `OPT key=fps type=bool value=`, `OPT key=screen.scale type=enum value=0\|1 choices=integer,fit` (the retro cores), `OPTS_END` | core → Party | the settings Party's menu shows |
 | `LAN have= mode= state= np= max= lock= addr= msg= ...`, `LANP name= host= me= ping= hold=`, `LAN_END` | core → Party | the multiplayer session, for the menu's card and its multiplayer page |
 | `HOLD n= names=` | core → Party | who holds the group's pause (names separated by `\n`) |
@@ -50,6 +56,33 @@ Lines of `VERB key=value ...`, one per `\n`, values with the bytes under 0x21, `
 | `HOLD state=on\|off` | Party → core | the player opened (or closed) Party's menu while Party already had the screen (never in a live menu) |
 | `SOUND id=move\|select\|back` | Party → core | the menu's sounds, on the core's audio device |
 | `PING t=` / `PONG t=` | both | every 2 s while Party has the screen |
+| `TOAST_IMG seq= w= h= ttl_ms=` (+ an fd on its first byte) | Party → core | a floating notice as an image (below); no answer |
+| `TOAST_CLEAR` | Party → core | every notice goes at once |
+
+## Floating notices (PA-NOTICE-007, PA-NOTICE-006)
+
+Party draws each notice with its own UI kit and sends it as an image. The fd is a memfd (an unlinked file on macOS)
+holding a 32-byte little-endian header and then the pixels: `0 "PXT1"`, `4` header size (32), `8` seq, `12` w, `16` h,
+`20` stride (w·4), `24` fourcc `AR24`, `28` 0; then h rows of w 32-bit ARGB8888 pixels, **premultiplied**, opaque where
+the notice is. `seq` must match in the line and in the header; that is how an fd is known to belong to its line.
+
+The core reads it with `pread()` into its own heap memory and closes the fd at once (it never maps Party's memory).
+Limits, and anything else is dropped with one log line (the game goes on): `1 <= w <= 1024`, `1 <= h <= 128`, both not
+larger than the panel, `stride == w*4`, fourcc `AR24`, header size 32, every byte present, a regular file (not a pipe),
+r, g, b at most a (clamped, not rejected). `ttl_ms` is clamped to 500..12000; 0 or missing is 4000. An fd on a line that
+is not an image, a second fd for a line, or more than four fds waiting: closed. The fds are taken with the line they
+arrived with (`pxfdq`), and every fd is closed when the channel closes.
+
+The stack holds three: the newest at the bottom, a fourth hides the oldest at once, each leaves at its own time on the
+core's monotonic clock. Party hanging or the channel closing changes nothing: the notices up leave on their time. Place:
+bottom-left of the panel that shows them (margin 6 px, gap 4 px, both doubled from 960 px wide), an image at its own
+size, clipped on the right. `pxtoast_draw` / `pxtoast_draw_overlay` draw it; `pxtoast_rows` is the height the stack
+needs (the rgb565 path); `pxtoast_changes` moves when the stack changes (a redraw is due). The queue has its own mutex:
+the channel's reader and the presenter's draw may run on different threads. A queue is never copied.
+
+Measurement: each presented frame calls `pxtoast_frame()`. When the stack empties after a notice, one line is logged:
+`[toast] with: frames= interval_us avg= max= draw_us avg= max=; without: frames= interval_us avg= max=` (the "without" stretch
+is the last up to 600 frames before the notice). Nothing is logged if no notice ever came.
 
 ## The screen handover (Linux, KMS)
 

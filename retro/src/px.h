@@ -68,11 +68,6 @@ void px_video_panel_size(int *w, int *h);
  * corner of the panel. The counter card drops its own FPS while it is on. */
 void px_video_hud(int on);
 void px_video_hud_fps(int fps_x10);
-/* Party's TOAST/TOAST_CLEAR (pixelado/toast.h): the notices drawn bottom-left over the game while the core has the
- * screen, stacked three deep (a fourth evicts the oldest) and each gone after its own time or ttl_ms (0: the
- * common duration). The render happens on the next frame (and on a repaint). */
-void px_video_toast(const char *text, int tone, int ttl_ms);
-void px_video_toast_clear(void);
 int px_video_grab(int panel, uint32_t *dst, int w, int h);
 int px_video_drop_master(void);
 int px_video_take_master(int ms);

@@ -29,13 +29,17 @@ long px_line_num(const px_line *l, const char *key, long def);
 size_t px_line_esc(char *out, size_t cap, const char *s);
 
 /* bytes arriving on a stream into whole lines: px_rx_feed appends, px_rx_next takes the next line out (1) or says
- * there is none yet (0). A line over PX_LINE_MAX is dropped. */
+ * there is none yet (0). A line over PX_LINE_MAX is dropped. pos counts every byte fed, dropped or not, so a line's
+ * first byte is at pos - len while it is buffered: px_rx_next_at says where the line it returns began (the offset
+ * an fd sent with that line has, see pixelado/fdq.h). */
 typedef struct px_rx {
     char buf[4096];
     size_t len;
+    size_t pos;
 } px_rx;
 void px_rx_feed(px_rx *r, const char *b, size_t n);
 int px_rx_next(px_rx *r, char *line, size_t cap);
+int px_rx_next_at(px_rx *r, char *line, size_t cap, size_t *start);
 
 #ifdef __cplusplus
 }

@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include "pixelado/partyctl.h"
+#include "pixelado/fdq.h"
 #include "pixelado/line.h"
 #include "pixelado/toast.h"
 
@@ -35,6 +36,10 @@
 
 static int g_fd = -1, g_dead;
 static px_rx g_rx;
+static pxfdq g_fdq;              /* the fds riding on the channel's lines (pixelado/fdq.h) */
+static const px_party_host *g_h; /* the host of the call in progress (for the log of what the reader drops) */
+static pxtoast_queue g_toasts;   /* Party's floating notices: filled here, drawn by the core (px_party_toasts) */
+static int g_toasts_up;
 static int g_mfd = -1;          /* the frame's memfd, sent with the first release and again when its size changes */
 static size_t g_msize;
 static uint8_t *g_map;
@@ -130,31 +135,85 @@ static void send_block(const char *s)
     }
 }
 
-/* what Party has sent: waits at most ms for something, then takes every whole line (into out, up to max).
- * 0: the channel is gone */
+/* the core's log, through the host of the call in progress */
+static void rlog(const char *fmt, ...)
+{
+    char b[300];
+    va_list ap;
+    if (!g_h || !g_h->log) return;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    g_h->log(g_h->ctx, b);
+}
+
+/* the bytes Party has sent so far into the line buffer, the fds with them (no blocking). 0: the channel is gone */
+static int fill_rx(void)
+{
+    char b[2048];
+    for (;;) {
+        size_t room = sizeof g_rx.buf - g_rx.len;
+        ssize_t k;
+        if (room == 0) break;
+        if (room > sizeof b) room = sizeof b;
+        k = pxfdq_recv(&g_fdq, g_fd, b, room, 0);
+        if (k > 0) { px_rx_feed(&g_rx, b, (size_t)k); continue; }
+        if (k < 0 && errno == EINTR) continue;
+        if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        g_dead = 1;   /* (0: Party closed its end) */
+        break;
+    }
+    return !g_dead;
+}
+
+/* a TOAST_IMG (with its fd, or none) or TOAST_CLEAR line: the core's queue takes it here, so no caller can drop an fd */
+static void toast_line(const px_line *l, int fd)
+{
+    if (!strcmp(l->verb, "TOAST_CLEAR")) {
+        pxtoast_clear(px_party_toasts());
+        return;
+    }
+    {
+        char why[96];
+        int pw = 0, ph = 0;
+        if (g_h && g_h->panel_size) g_h->panel_size(g_h->ctx, &pw, &ph);
+        if (!pxtoast_receive(px_party_toasts(), fd, (uint32_t)px_line_num(l, "seq", 0), (int)px_line_num(l, "w", 0),
+                             (int)px_line_num(l, "h", 0), (int)px_line_num(l, "ttl_ms", 0), pw, ph, now_ms(), why,
+                             sizeof why))
+            rlog("[toast] dropped: %s\n", why);
+    }
+}
+
+/* what Party has sent: waits at most ms for something, then takes every whole line (into out, up to max). Toast
+ * lines are the core's and never come out; only a TOAST_IMG takes an fd (pixelado/fdq.h). 0: the channel is gone */
 static int read_lines(int ms, px_line *out, int max, int *n)
 {
     struct pollfd p;
-    char b[2048], line[PX_LINE_MAX];
+    char line[PX_LINE_MAX];
     int r;
+    size_t start;
     *n = 0;
     if (g_fd < 0 || g_dead) return 0;
     p.fd = g_fd;
     p.events = POLLIN;
     p.revents = 0;
+    if (memchr(g_rx.buf, '\n', g_rx.len)) ms = 0;   /* (px_party_up has read a line already: no waiting) */
     r = poll(&p, 1, ms);
     if (r < 0 && errno != EINTR) { g_dead = 1; return 0; }
-    if (r > 0) {
-        for (;;) {
-            ssize_t k = recv(g_fd, b, sizeof b, MSG_DONTWAIT);
-            if (k > 0) { px_rx_feed(&g_rx, b, (size_t)k); continue; }
-            if (k < 0 && errno == EINTR) continue;
-            if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            g_dead = 1;   /* (0: Party closed its end) */
-            break;
+    if (r > 0) fill_rx();
+    while (*n < max && px_rx_next_at(&g_rx, line, sizeof line, &start)) {
+        px_line l;
+        int fd = -1;
+        int has;
+        px_line_parse(&l, line);
+        has = pxfdq_take(&g_fdq, start, !strcmp(l.verb, "TOAST_IMG"), &fd);
+        if (!strcmp(l.verb, "TOAST_IMG") || !strcmp(l.verb, "TOAST_CLEAR")) {
+            toast_line(&l, has ? fd : -1);
+            continue;
         }
+        out[(*n)++] = l;
     }
-    while (*n < max && px_rx_next(&g_rx, line, sizeof line)) px_line_parse(&out[(*n)++], line);
+    pxfdq_take(&g_fdq, g_rx.pos - g_rx.len, 0, NULL);   /* the fds of lines that wanted none */
     return !g_dead;
 }
 
@@ -217,19 +276,14 @@ static int write_frame(const px_party_host *h, int *fresh)
     return 1;
 }
 
-/* TOAST / TOAST_CLEAR from Party (PA-NOTICE-006): handed to the host; the queue and its drawing are the core's */
-static void handle_toast(const px_line *l, const px_party_host *h)
+/* the core's queue of Party's notices (PA-NOTICE-007): the channel fills it, the core draws it over its picture */
+pxtoast_queue *px_party_toasts(void)
 {
-    if (!strcmp(l->verb, "TOAST_CLEAR")) {
-        if (h && h->toast_clear) h->toast_clear(h->ctx);
-        return;
+    if (!g_toasts_up) {
+        pxtoast_init(&g_toasts);
+        g_toasts_up = 1;
     }
-    if (!h || !h->toast) return;
-    const char *text = px_line_str(l, "text", "");
-    if (!*text) return;
-    const pxtoast_tone tone = pxtoast_tone_from(px_line_str(l, "tone", "info"), PXTOAST_INFO);
-    const int ttl = (int)px_line_num(l, "ttl_ms", 0);
-    h->toast(h->ctx, text, (int)tone, ttl > 0 ? ttl : pxtoast_duration_ms(text));
+    return &g_toasts;
 }
 
 static void send_opts(int vol, int bri, int fps, int scale, int hud)
@@ -255,6 +309,7 @@ int px_party_open(int fd, const char *engine, const char *caps, const char *titl
     socklen_t tl = sizeof type;
     char t[400], g[80], b[PX_LINE_MAX];
     px_party_close();
+    px_party_toasts();
     if (fd < 0) return 0;
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM) return 0;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -264,6 +319,7 @@ int px_party_open(int fd, const char *engine, const char *caps, const char *titl
     g_fd = fd;
     g_dead = 0;
     memset(&g_rx, 0, sizeof g_rx);
+    memset(&g_fdq, 0, sizeof g_fdq);
     px_line_esc(t, sizeof t, title ? title : "");
     px_line_esc(g, sizeof g, gid ? gid : "");
     snprintf(b, sizeof b, "HELLO role=engine engine=%s proto=1 pid=%d caps=%s resume=%d%s%s title=%s", engine,
@@ -275,19 +331,10 @@ int px_party_fd(void) { return g_dead ? -1 : g_fd; }
 
 int px_party_up(void)
 {
-    struct pollfd p;
+    /* what is there is read into the line buffer (no peeking: a peeked fd would be doubled or lost); a closed end
+     * reads as 0 bytes and the channel is gone */
     if (g_fd < 0 || g_dead) return 0;
-    /* (a closed end shows as readable with nothing to read) */
-    p.fd = g_fd;
-    p.events = POLLIN;
-    p.revents = 0;
-    if (poll(&p, 1, 0) > 0) {
-        if (p.revents & (POLLHUP | POLLERR)) g_dead = 1;
-        else if (p.revents & POLLIN) {
-            char c;
-            if (recv(g_fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) g_dead = 1;
-        }
-    }
+    fill_rx();
     return !g_dead;
 }
 
@@ -295,6 +342,8 @@ void px_party_close(void)
 {
     if (g_fd >= 0) close(g_fd);
     g_fd = -1;
+    pxfdq_clear(&g_fdq);   /* (the toasts up stay up: they leave on their own time) */
+    memset(&g_fdq, 0, sizeof g_fdq);
     g_dead = 0;
     if (g_map) munmap(g_map, g_msize);
     if (g_mfd >= 0) close(g_mfd);
@@ -306,6 +355,7 @@ void px_party_close(void)
 
 px_party_menu_result px_party_menu(const px_party_host *h, int ours)
 {
+    g_h = h;
     static px_line in[32];
     char names[512] = "", n2[512], lan[2048] = "", l2[2048];
     int fresh = 0, vol = 50, bri = 80, fps = -1, scale = -1, hud = -1, hold_n = 0, nin, i;
@@ -398,8 +448,6 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
             } else if (!strcmp(l->verb, "SOUND")) {
                 const char *id = px_line_str(l, "id", "");
                 if (h->sound) h->sound(h->ctx, !strcmp(id, "select") ? 1 : !strcmp(id, "back") ? 2 : 0);
-            } else if (!strcmp(l->verb, "TOAST") || !strcmp(l->verb, "TOAST_CLEAR")) {
-                handle_toast(l, h);
             } else if (!strcmp(l->verb, "PING")) {
                 char e[64];
                 px_line_esc(e, sizeof e, px_line_str(l, "t", ""));
@@ -495,6 +543,7 @@ int px_party_live_active(void) { return g_live; }
 
 int px_party_live_begin(const px_party_host *h)
 {
+    g_h = h;
     static px_line in[32];
     char lan[2048] = "", b[128];
     int fresh = 0, vol = 50, bri = 80, fps = -1, scale = -1, hud = -1, nin;
@@ -535,6 +584,7 @@ int px_party_live_begin(const px_party_host *h)
 
 int px_party_live_poll(const px_party_host *h)
 {
+    g_h = h;
     static px_line in[32];
     char lan[2048] = "";
     int nin, i, alive, quit = 0, give = 0, failed = 0;
@@ -581,8 +631,6 @@ int px_party_live_poll(const px_party_host *h)
         } else if (!strcmp(l->verb, "SOUND")) {
             const char *id = px_line_str(l, "id", "");
             if (h->sound) h->sound(h->ctx, !strcmp(id, "select") ? 1 : !strcmp(id, "back") ? 2 : 0);
-        } else if (!strcmp(l->verb, "TOAST") || !strcmp(l->verb, "TOAST_CLEAR")) {
-            handle_toast(l, h);
         } else if (!strcmp(l->verb, "PING")) {
             char e[64];
             px_line_esc(e, sizeof e, px_line_str(l, "t", ""));
@@ -659,6 +707,7 @@ int px_party_live_poll(const px_party_host *h)
 
 int px_party_poll(const px_party_host *h)
 {
+    g_h = h;
     static px_line in[32];
     int nin, i;
     if (g_fd < 0 || g_dead) return 0;
@@ -673,8 +722,6 @@ int px_party_poll(const px_party_host *h)
         } else if (!strcmp(l->verb, "SOUND")) {
             const char *id = px_line_str(l, "id", "");
             if (h && h->sound) h->sound(h->ctx, !strcmp(id, "select") ? 1 : !strcmp(id, "back") ? 2 : 0);
-        } else if (!strcmp(l->verb, "TOAST") || !strcmp(l->verb, "TOAST_CLEAR")) {
-            handle_toast(l, h);
         } else if (!strcmp(l->verb, "CMD")) {
             const char *op = px_line_str(l, "op", "");
             char e[64];

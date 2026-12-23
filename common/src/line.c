@@ -89,6 +89,7 @@ size_t px_line_esc(char *out, size_t cap, const char *s)
 
 void px_rx_feed(px_rx *r, const char *b, size_t n)
 {
+    r->pos += n;
     if (n > sizeof r->buf - r->len) {
         /* (a line longer than the buffer: what is there can't be a whole line, dropped) */
         if (!memchr(r->buf, '\n', r->len)) r->len = 0;
@@ -98,7 +99,7 @@ void px_rx_feed(px_rx *r, const char *b, size_t n)
     r->len += n;
 }
 
-int px_rx_next(px_rx *r, char *line, size_t cap)
+int px_rx_next_at(px_rx *r, char *line, size_t cap, size_t *start)
 {
     for (;;) {
         char *nl = memchr(r->buf, '\n', r->len);
@@ -108,6 +109,7 @@ int px_rx_next(px_rx *r, char *line, size_t cap)
             return 0;
         }
         n = (size_t)(nl - r->buf);
+        if (start) *start = r->pos - r->len;
         if (n > 0 && r->buf[n - 1] == '\r') n--;
         if (n < cap && n < PX_LINE_MAX) {
             memcpy(line, r->buf, n);
@@ -118,4 +120,9 @@ int px_rx_next(px_rx *r, char *line, size_t cap)
         r->len -= (size_t)(nl + 1 - r->buf);
         if (line[0]) return 1;
     }
+}
+
+int px_rx_next(px_rx *r, char *line, size_t cap)
+{
+    return px_rx_next_at(r, line, cap, NULL);
 }

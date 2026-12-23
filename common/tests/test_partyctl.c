@@ -4,6 +4,7 @@
 #include "pixelado/line.h"
 #include "pixelado/partyctl.h"
 #include "pixelado/roomctl.h"
+#include "pixelado/toast.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -13,6 +14,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -24,8 +26,6 @@ static int fails;
 /* ---- the core's side: a fake host that records what Party asked for ---- */
 typedef struct {
     int vol, bri, scale, sound, holds_on, holds_off, quits, others_ms, masters_dropped, masters_taken, repaints, idles, held_ms;
-    int toasts, clears, last_tone, last_ttl;
-    char last_toast[256];
     long long t0;
 } fake;
 
@@ -70,15 +70,6 @@ static int f_lan(void *c, char *out, size_t cap)
                        "LANP name=Kira host=0 me=0 ping=4 hold=0\nLAN_END");
     return 1;
 }
-static void f_toast(void *c, const char *text, int tone, int ttl)
-{
-    fake *f = c;
-    f->toasts++;
-    f->last_tone = tone;
-    f->last_ttl = ttl;
-    snprintf(f->last_toast, sizeof f->last_toast, "%s", text);
-}
-static void f_toast_clear(void *c) { ((fake *)c)->clears++; }
 static void f_log(void *c, const char *l) { (void)c; fprintf(stderr, "  core: %s", l); }
 
 static int core_child(int fd, int scenario)
@@ -92,7 +83,7 @@ static int core_child(int fd, int scenario)
     h.drop_master = f_drop; h.take_master = f_take; h.panel_size = f_size; h.grab = f_grab; h.repaint = f_repaint;
     h.hold_set = f_hold; h.hold_others = f_others; h.opts_open = f_open; h.opt_set = f_set; h.opts_tick = f_tick;
     h.opts_close = f_close; h.sound = f_sound; h.quit = f_quit; h.menu_held_ms = f_held; h.stopping = f_stop;
-    h.idle = f_idle; h.lan_lines = f_lan; h.log = f_log; h.toast = f_toast; h.toast_clear = f_toast_clear;
+    h.idle = f_idle; h.lan_lines = f_lan; h.log = f_log;
     if (scenario == 6) {
         int stills = 0, given = 0;
         long long t0;
@@ -117,21 +108,24 @@ static int core_child(int fd, int scenario)
         if (f.vol != 42) return 66;
         if (f.sound != 2) return 67;
         if (f.masters_dropped != 1 || f.masters_taken != 1 || f.repaints != 1) return 68;
-        if (f.toasts != 1 || f.clears != 1 || strcmp(f.last_toast, "Ana se uni\xC3\xB3 a la sala")) return 69;
+        if (pxtoast_count(px_party_toasts()) != 1) return 69;   /* the TOAST_IMG of the scripted Party */
         return 0;
     }
     if (scenario == 7) {
         int i;
         if (!px_party_open(fd, "gba", "pause-own,screen,live-menu", "Link Test", 0, "9c1e22f0")) return 90;
-        for (i = 0; i < 400 && (f.sound != 2 || f.vol != 55 || f.toasts != 2 || f.clears != 1); i++) {
+        for (i = 0; i < 400 && (f.sound != 2 || f.vol != 55 || pxtoast_count(px_party_toasts()) != 2); i++) {
             if (!px_party_poll(&h)) return 71;
             usleep(2000);
         }
         if (f.sound != 2 || f.vol != 55) return 72;
-        if (f.toasts != 2 || f.clears != 1) return 73;
-        if (f.last_tone != 2 || f.last_ttl != 6000) return 74;   /* (the second: warn, ttl_ms kept) */
-        if (strcmp(f.last_toast, "Kira cerr\xC3\xB3 el juego")) return 75;
-        return 0;
+        if (pxtoast_count(px_party_toasts()) != 2) return 73;
+        /* the TOAST_CLEAR of the script empties the stack */
+        for (i = 0; i < 400 && pxtoast_count(px_party_toasts()) != 0; i++) {
+            if (!px_party_poll(&h)) return 74;
+            usleep(2000);
+        }
+        return pxtoast_count(px_party_toasts()) == 0 ? 0 : 75;
     }
     if (!px_party_open(fd, "gba", "pause-own,screen", "Link Test", 0, "9c1e22f0")) return 90;
     f.t0 = now_ms();
@@ -202,6 +196,48 @@ static void say(int fd, const char *s)
     char b[512];
     snprintf(b, sizeof b, "%s\n", s);
     if (write(fd, b, strlen(b)) < 0) perror("write");
+}
+
+/* a TOAST_IMG line with its image (a memfd-like unlinked file, 40x12 opaque) riding on the line's first byte */
+static void say_img(int s, uint32_t seq, uint32_t w, uint32_t h, int ttl)
+{
+    unsigned char hd[32], *px;
+    size_t n = (size_t)w * h * 4, i;
+    char tmpl[] = "/tmp/pixelado-test-XXXXXX", line[128];
+    int fd = mkstemp(tmpl), k;
+    if (fd < 0) { perror("mkstemp"); exit(2); }
+    unlink(tmpl);
+    memset(hd, 0, sizeof hd);
+    memcpy(hd, "PXT1", 4);
+    hd[4] = 32;
+    for (i = 0; i < 4; i++) { hd[8 + i] = (unsigned char)(seq >> (8 * i)); hd[12 + i] = (unsigned char)(w >> (8 * i)); hd[16 + i] = (unsigned char)(h >> (8 * i)); }
+    { uint32_t st = w * 4, fc = 0x34325241u; for (i = 0; i < 4; i++) { hd[20 + i] = (unsigned char)(st >> (8 * i)); hd[24 + i] = (unsigned char)(fc >> (8 * i)); } }
+    px = malloc(n);
+    for (i = 0; i < n; i += 4) { px[i] = 0xFF; px[i + 1] = 0x40; px[i + 2] = 0x20; px[i + 3] = 0xFF; }
+    if (write(fd, hd, 32) != 32 || write(fd, px, n) != (ssize_t)n) { perror("write"); exit(2); }
+    free(px);
+    lseek(fd, 0, SEEK_SET);
+    snprintf(line, sizeof line, "TOAST_IMG seq=%u w=%u h=%u ttl_ms=%d\n", seq, w, h, ttl);
+    {
+        struct iovec io = { line, strlen(line) };
+        char cb[CMSG_SPACE(sizeof(int))];
+        struct msghdr mh;
+        struct cmsghdr *c;
+        memset(cb, 0, sizeof cb);
+        memset(&mh, 0, sizeof mh);
+        mh.msg_iov = &io;
+        mh.msg_iovlen = 1;
+        mh.msg_control = cb;
+        mh.msg_controllen = sizeof cb;
+        c = CMSG_FIRSTHDR(&mh);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &fd, sizeof fd);
+        k = (int)sendmsg(s, &mh, 0);
+        if (k != (int)strlen(line)) { perror("sendmsg"); exit(2); }
+    }
+    close(fd);
 }
 
 /* reads lines until one with this verb (and state, if given); 1: found */
@@ -389,8 +425,7 @@ static int run_live(void)
     say(sv[0], "CMD op=set key=volume value=42");
     CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "volume"), "OK op=set volume (live)");
     say(sv[0], "SOUND id=back");
-    say(sv[0], "TOAST seq=1 text=Ana%20se%20uni%C3%B3%20a%20la%20sala tone=info ttl_ms=4000");
-    say(sv[0], "TOAST_CLEAR");
+    say_img(sv[0], 1, 40, 12, 4000);
     say(sv[0], "PING t=9");
     CHECK(expect(sv[0], "PONG", NULL, &l) && !strcmp(px_line_str(&l, "t", ""), "9"), "PONG (live)");
     usleep(80000);   /* the core keeps its frames going while Party has the screen */
@@ -425,8 +460,10 @@ static int run_poll(void)
     say(sv[0], "CMD op=set key=volume value=55");
     CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "volume"), "OK op=set from px_party_poll");
     say(sv[0], "SOUND id=back");
-    say(sv[0], "TOAST seq=1 text=Ana%20se%20uni%C3%B3%20a%20la%20sala tone=info");
-    say(sv[0], "TOAST seq=2 text=Kira%20cerr%C3%B3%20el%20juego tone=warn ttl_ms=6000");
+    say_img(sv[0], 1, 40, 12, 4000);
+    say_img(sv[0], 2, 40, 12, 6000);
+    say(sv[0], "PING t=8");
+    CHECK(expect(sv[0], "PONG", NULL, &l) && !strcmp(px_line_str(&l, "t", ""), "8"), "PONG after the toasts");
     say(sv[0], "TOAST_CLEAR");
     waitpid(pid, &st, 0);
     close(sv[0]);

@@ -1,251 +1,332 @@
-/* pixelado-toast: the queue, its durations and the plates (see include/pixelado/toast.h). C99, no allocation. */
+/* pixelado-toast: the queue, its validation, its geometry and its drawing (see include/pixelado/toast.h). C99 with
+ * POSIX threads and heap memory per toast; nothing here draws text. */
 #include "pixelado/toast.h"
 
-#include "toast_font.h"
-
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
-#define PLATE_MARGIN 6
-#define PLATE_H 26
-#define PLATE_GAP 4
-#define PLATE_PADX 8
-#define PLATE_RADIUS 4
-#define PLATE_BORDER 1
+#define MARGIN 6
+#define GAP 4
+#define FOURCC_AR24 0x34325241u   /* 'A' 'R' '2' '4' as a little-endian u32 */
+#define FRAME_RING 600
 
-#define C_BACKDROP 0x070B17u  /* night.950 */
-#define C_INFO 0x9CBEFFu      /* accent.light */
-#define C_OK 0x60C878u        /* status.good */
-#define C_WARN 0xFFC24Au      /* status.warn */
-#define C_ERROR 0xFF4F6Eu     /* status.bad */
+static void (*g_log)(const char *line);
 
-int pxtoast_duration_ms(const char *text) {
-    const size_t n = text ? strlen(text) : 0;
-    int ms = 4000;
-    if (n > 36) ms += (int)(n - 36) * 60;
-    if (ms > 12000) ms = 12000;
-    return ms;
+static long long mono_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000000LL + t.tv_nsec / 1000;
 }
 
-pxtoast_tone pxtoast_tone_from(const char *name, pxtoast_tone def) {
-    if (!name) return def;
-    if (!strcmp(name, "info")) return PXTOAST_INFO;
-    if (!strcmp(name, "ok")) return PXTOAST_OK;
-    if (!strcmp(name, "warn")) return PXTOAST_WARN;
-    if (!strcmp(name, "error")) return PXTOAST_ERROR;
-    return def;
+static uint32_t rd32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-const char *pxtoast_tone_name(pxtoast_tone tone) {
-    switch (tone) {
-        case PXTOAST_OK: return "ok";
-        case PXTOAST_WARN: return "warn";
-        case PXTOAST_ERROR: return "error";
-        case PXTOAST_INFO: break;
+void pxtoast_init(pxtoast_queue *q)
+{
+    memset(q, 0, sizeof *q);
+    pthread_mutex_init(&q->mu, NULL);
+}
+
+static void free_all(pxtoast_queue *q)
+{
+    int i;
+    for (i = 0; i < q->n; i++) {
+        free(q->item[i].px);
+        q->item[i].px = NULL;
     }
-    return "info";
-}
-
-int pxtoast_scale(int w) { return w >= 960 ? 2 : 1; }
-int pxtoast_plate_height(int w) { return PLATE_H * pxtoast_scale(w); }
-int pxtoast_rows(int w) {
-    const int k = pxtoast_scale(w);
-    return (PLATE_MARGIN + PXTOAST_MAX * PLATE_H + (PXTOAST_MAX - 1) * PLATE_GAP) * k;
-}
-
-void pxtoast_clear(pxtoast_queue *q) {
-    if (!q) return;
     q->n = 0;
 }
 
-int pxtoast_push(pxtoast_queue *q, const char *text, pxtoast_tone tone, int ttl_ms, long long now_ms) {
-    if (!q || !text || !*text) return 0;
-    if (q->n >= PXTOAST_MAX) {
+void pxtoast_destroy(pxtoast_queue *q)
+{
+    pthread_mutex_lock(&q->mu);
+    free_all(q);
+    pthread_mutex_unlock(&q->mu);
+    pthread_mutex_destroy(&q->mu);
+}
+
+/* the file's header and pixels into a new buffer of w * h words; NULL with why set when the contract is not met */
+static uint32_t *read_image(int fd, uint32_t seq, int w, int h, char *why, size_t why_cap)
+{
+    unsigned char hd[PXTOAST_HDR];
+    struct stat st;
+    uint32_t *px;
+    const size_t row = (size_t)w * 4, body = row * (size_t)h;
+    size_t got = 0;
+    ssize_t k;
+    if (fstat(fd, &st) != 0) { snprintf(why, why_cap, "fstat failed"); return NULL; }
+    if (!S_ISREG(st.st_mode)) { snprintf(why, why_cap, "fd is not a regular file"); return NULL; }
+    if (pread(fd, hd, sizeof hd, 0) != (ssize_t)sizeof hd) { snprintf(why, why_cap, "short header"); return NULL; }
+    if (memcmp(hd, "PXT1", 4) != 0) { snprintf(why, why_cap, "bad magic"); return NULL; }
+    if (rd32(hd + 4) != PXTOAST_HDR) { snprintf(why, why_cap, "bad header size"); return NULL; }
+    if (rd32(hd + 8) != seq) { snprintf(why, why_cap, "seq does not match the line"); return NULL; }
+    if (rd32(hd + 12) != (uint32_t)w || rd32(hd + 16) != (uint32_t)h) { snprintf(why, why_cap, "size does not match the line"); return NULL; }
+    if (rd32(hd + 20) != row) { snprintf(why, why_cap, "bad stride"); return NULL; }
+    if (rd32(hd + 24) != FOURCC_AR24) { snprintf(why, why_cap, "wrong fourcc"); return NULL; }
+    if (st.st_size < (off_t)(PXTOAST_HDR + body)) { snprintf(why, why_cap, "short file"); return NULL; }
+    px = malloc(body);
+    if (!px) { snprintf(why, why_cap, "no memory"); return NULL; }
+    while (got < body) {
+        k = pread(fd, (unsigned char *)px + got, body - got, (off_t)(PXTOAST_HDR + got));
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { free(px); snprintf(why, why_cap, "short file"); return NULL; }
+        got += (size_t)k;
+    }
+    return px;
+}
+
+int pxtoast_receive(pxtoast_queue *q, int fd, uint32_t seq, int w, int h, int ttl_ms, int panel_w, int panel_h,
+                    long long now_ms, char *why, size_t why_cap)
+{
+    uint32_t *px;
+    int i;
+    if (!why_cap) why_cap = 1;
+    why[0] = 0;
+    if (fd < 0) { snprintf(why, why_cap, "no fd"); return 0; }
+    if (w < 1 || w > PXTOAST_W_MAX || w > panel_w) { snprintf(why, why_cap, "width %d out of range", w); close(fd); return 0; }
+    if (h < 1 || h > PXTOAST_H_MAX || h > panel_h) { snprintf(why, why_cap, "height %d out of range", h); close(fd); return 0; }
+    if (ttl_ms <= 0) ttl_ms = PXTOAST_TTL_DEF;
+    if (ttl_ms < PXTOAST_TTL_MIN) ttl_ms = PXTOAST_TTL_MIN;
+    if (ttl_ms > PXTOAST_TTL_MAX) ttl_ms = PXTOAST_TTL_MAX;
+    px = read_image(fd, seq, w, h, why, why_cap);
+    close(fd);   /* always: Party's copy is not ours to keep */
+    if (!px) return 0;
+    /* premultiplied: r, g, b at most a; a pixel that breaks it is clamped, not rejected */
+    for (i = 0; i < w * h; i++) {
+        const uint32_t p = px[i], a = p >> 24;
+        uint32_t r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+        if (r > a) r = a;
+        if (g > a) g = a;
+        if (b > a) b = a;
+        px[i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    pthread_mutex_lock(&q->mu);
+    if (q->n >= PXTOAST_MAX) {   /* the oldest leaves at once */
+        free(q->item[0].px);
         memmove(&q->item[0], &q->item[1], (size_t)(PXTOAST_MAX - 1) * sizeof q->item[0]);
         q->n = PXTOAST_MAX - 1;
     }
-    pxtoast_item *it = &q->item[q->n];
-    /* copy a whole UTF-8 sequence at most: a cut sequence would draw as U+FFFD */
-    size_t n = strlen(text);
-    if (n >= sizeof it->text) {
-        n = sizeof it->text - 1;
-        while (n > 0 && ((unsigned char)text[n] & 0xC0) == 0x80) n--;
+    {
+        pxtoast_item *it = &q->item[q->n++];
+        it->px = px;
+        it->w = w;
+        it->h = h;
+        it->seq = seq;
+        it->ttl_ms = ttl_ms;
+        it->shown_ms = now_ms;
     }
-    memcpy(it->text, text, n);
-    it->text[n] = 0;
-    it->tone = tone;
-    it->ttl_ms = ttl_ms > 0 ? ttl_ms : pxtoast_duration_ms(it->text);
-    it->shown_ms = now_ms;
-    q->n++;
+    q->changes++;
+    pthread_mutex_unlock(&q->mu);
     return 1;
 }
 
-int pxtoast_tick(pxtoast_queue *q, long long now_ms) {
-    if (!q || q->n <= 0) return 0;
-    int keep = 0;
-    const int before = q->n;
-    for (int i = 0; i < q->n; i++) {
-        if (now_ms - q->item[i].shown_ms >= q->item[i].ttl_ms) continue;
-        if (keep != i) q->item[keep] = q->item[i];
-        keep++;
+int pxtoast_tick(pxtoast_queue *q, long long now_ms)
+{
+    int i, keep = 0, before;
+    pthread_mutex_lock(&q->mu);
+    before = q->n;
+    for (i = 0; i < q->n; i++) {
+        pxtoast_item *it = &q->item[i];
+        if (now_ms - it->shown_ms < it->ttl_ms) {
+            if (keep != i) q->item[keep] = *it;
+            keep++;
+        } else
+            free(it->px);
     }
     q->n = keep;
+    if (keep != before) q->changes++;
+    pthread_mutex_unlock(&q->mu);
     return keep != before;
 }
 
-int pxtoast_count(const pxtoast_queue *q) { return q ? q->n : 0; }
+void pxtoast_clear(pxtoast_queue *q)
+{
+    pthread_mutex_lock(&q->mu);
+    if (q->n) q->changes++;
+    free_all(q);
+    pthread_mutex_unlock(&q->mu);
+}
 
-static uint32_t tone_ink(pxtoast_tone t) {
-    switch (t) {
-        case PXTOAST_OK: return C_OK;
-        case PXTOAST_WARN: return C_WARN;
-        case PXTOAST_ERROR: return C_ERROR;
-        case PXTOAST_INFO: break;
+int pxtoast_count(pxtoast_queue *q)
+{
+    int n;
+    pthread_mutex_lock(&q->mu);
+    n = q->n;
+    pthread_mutex_unlock(&q->mu);
+    return n;
+}
+
+unsigned long pxtoast_changes(pxtoast_queue *q)
+{
+    unsigned long c;
+    pthread_mutex_lock(&q->mu);
+    c = q->changes;
+    pthread_mutex_unlock(&q->mu);
+    return c;
+}
+
+int pxtoast_scale(int panel_w) { return panel_w >= 960 ? 2 : 1; }
+
+int pxtoast_rows(pxtoast_queue *q, int panel_w)
+{
+    const int k = pxtoast_scale(panel_w);
+    int i, rows = 0;
+    pthread_mutex_lock(&q->mu);
+    if (q->n > 0) {
+        rows = MARGIN * k + (q->n - 1) * GAP * k;
+        for (i = 0; i < q->n; i++) rows += q->item[i].h;
     }
-    return C_INFO;
+    pthread_mutex_unlock(&q->mu);
+    return rows;
 }
 
-static const pxtoast_glyph *glyph_of(uint32_t cp) {
-    int lo = 0, hi = PXTOAST_GLYPH_COUNT - 1;
-    while (lo <= hi) {
-        const int mid = (lo + hi) / 2;
-        const uint32_t c = PXTOAST_GLYPHS[mid].cp;
-        if (c == cp) return &PXTOAST_GLYPHS[mid];
-        if (c < cp) lo = mid + 1;
-        else hi = mid - 1;
-    }
-    return NULL;
+/* the destination pixel under a premultiplied source: source-over, rounded (exact for a = 0 and a = 255) */
+static inline uint32_t over(uint32_t s, uint32_t d, int keep_top)
+{
+    const uint32_t a = s >> 24, ia = 255 - a;
+    uint32_t r, g, b, t;
+    if (a == 255) return s;
+    r = (s >> 16 & 255) + ((d >> 16 & 255) * ia + 127) / 255;
+    g = (s >> 8 & 255) + ((d >> 8 & 255) * ia + 127) / 255;
+    b = (s & 255) + ((d & 255) * ia + 127) / 255;
+    t = keep_top ? (d & 0xFF000000u) : (((((d >> 24) * ia + 127) / 255) + a) << 24);
+    return (t & 0xFF000000u) | r << 16 | g << 8 | b;
 }
 
-static const pxtoast_glyph *glyph_missing(void) {
-    const pxtoast_glyph *g = glyph_of(0xFFFDu);
-    return g ? g : glyph_of('?');
-}
-
-/* one codepoint from s (UTF-8; an invalid byte consumes one and returns '?'); *used gets the bytes consumed */
-static uint32_t utf8_next(const char *s, int *used) {
-    const unsigned char *p = (const unsigned char *)s;
-    if (p[0] < 0x80) { *used = 1; return p[0]; }
-    if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
-        *used = 2;
-        return ((uint32_t)(p[0] & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
-    }
-    if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
-        *used = 3;
-        return ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
-    }
-    if ((p[0] & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
-        *used = 4;
-        return ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
-               ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
-    }
-    *used = 1;
-    return 0xFFFD;
-}
-
-static int text_width(const char *s, int k) {
-    int w = 0;
-    while (*s) {
-        int used = 1;
-        const uint32_t cp = utf8_next(s, &used);
-        const pxtoast_glyph *g = glyph_of(cp);
-        if (!g) g = glyph_missing();
-        if (g) w += (int)g->adv * k;
-        s += used;
-    }
-    return w;
-}
-
-static int in_rounded(int x, int y, int w, int h, int r) {
-    if (x < 0 || y < 0 || x >= w || y >= h) return 0;
-    if (r <= 0) return 1;
-    const int cx = x < r ? r : x >= w - r ? w - r : -1;
-    const int cy = y < r ? r : y >= h - r ? h - r : -1;
-    if (cx < 0 || cy < 0) return 1;
-    const long dx = 2L * x + 1 - 2L * cx, dy = 2L * y + 1 - 2L * cy;
-    return dx * dx + dy * dy <= 4L * r * r;
-}
-
-static uint32_t blend(uint32_t dst, uint32_t ink, int a) {
-    if (a <= 0) return dst;
-    if (a >= 255) return ink;
-    const int ia = 255 - a;
-    const uint32_t r = (((ink >> 16) & 0xFF) * (uint32_t)a + ((dst >> 16) & 0xFF) * (uint32_t)ia + 127) / 255;
-    const uint32_t g = (((ink >> 8) & 0xFF) * (uint32_t)a + ((dst >> 8) & 0xFF) * (uint32_t)ia + 127) / 255;
-    const uint32_t b = ((ink & 0xFF) * (uint32_t)a + (dst & 0xFF) * (uint32_t)ia + 127) / 255;
-    return (dst & 0xFF000000u) | (r << 16) | (g << 8) | b;
-}
-
-static void put(uint32_t *px, int pitch, int w, int h, int x, int y, uint32_t col) {
-    if (x < 0 || y < 0 || x >= w || y >= h) return;
-    px[(size_t)y * (size_t)pitch + (size_t)x] = col;
-}
-
-static void draw_glyph(uint32_t *px, int pitch, int w, int h, int x0, int y0, const pxtoast_glyph *g, int k,
-                       uint32_t ink, int clip_x0, int clip_x1) {
-    if (!g || !g->w || !g->h || g->off + ((size_t)g->w * g->h + 1) / 2 > PXTOAST_ALPHA_LEN) return;
-    for (int row = 0; row < (int)g->h; row++) {
-        for (int col = 0; col < (int)g->w; col++) {
-            const size_t i = (size_t)row * (size_t)g->w + (size_t)col;
-            const uint8_t byte = PXTOAST_ALPHA[g->off + i / 2];
-            const int cov = i & 1 ? (byte & 15) : (byte >> 4);
-            if (!cov) continue;
-            const int a = cov * 17;
-            for (int ky = 0; ky < k; ky++) {
-                const int y = y0 + row * k + ky;
-                if (y < 0 || y >= h) continue;
-                for (int kx = 0; kx < k; kx++) {
-                    const int x = x0 + col * k + kx;
-                    if (x < clip_x0 || x >= clip_x1 || x < 0 || x >= w) continue;
-                    uint32_t *d = &px[(size_t)y * (size_t)pitch + (size_t)x];
-                    *d = blend(*d, ink, a);
-                }
-            }
-        }
-    }
-}
-
-void pxtoast_draw(uint32_t *px, int pitch, int w, int h, const pxtoast_queue *q) {
-    if (!px || !q || w <= 0 || h <= 0 || q->n <= 0) return;
+/* one stack, drawn over px: keep_top 1 for XRGB (the top byte is not alpha), 0 for the ARGB plane */
+static int draw_stack(pxtoast_queue *q, uint32_t *px, int pitch, int w, int h, int keep_top)
+{
     const int k = pxtoast_scale(w);
-    const int margin = PLATE_MARGIN * k, ph = PLATE_H * k, gap = PLATE_GAP * k;
-    const int padx = PLATE_PADX * k, rad = PLATE_RADIUS * k, bd = PLATE_BORDER * k;
-    const int max_pw = w - 2 * margin;
-    if (max_pw <= 0) return;
-    for (int slot = 0; slot < q->n; slot++) {
-        const pxtoast_item *it = &q->item[q->n - 1 - slot];   /* 0 the newest: at the bottom */
-        int y = h - margin - ph - slot * (ph + gap);
-        if (y + ph <= 0) break;
-        const int tw = text_width(it->text, k);
-        int pw = tw + 2 * padx;
-        if (pw > max_pw) pw = max_pw;
-        if (pw <= 0) continue;
-        const int x = margin;
-        const uint32_t ink = tone_ink(it->tone);
-        /* plate: night.950 inside a 1 px frame in the tone's ink, rounded corners */
-        for (int j = 0; j < ph; j++) {
-            for (int i = 0; i < pw; i++) {
-                if (in_rounded(i - bd, j - bd, pw - 2 * bd, ph - 2 * bd, rad - bd))
-                    put(px, pitch, w, h, x + i, y + j, C_BACKDROP);
-                else if (in_rounded(i, j, pw, ph, rad))
-                    put(px, pitch, w, h, x + i, y + j, ink);
+    const int mx = MARGIN * k, gap = GAP * k;
+    int i, bottom = h - mx, highest = h;
+    for (i = q->n - 1; i >= 0; i--) {   /* the newest first: at the bottom */
+        const pxtoast_item *it = &q->item[i];
+        const int top = bottom - it->h, x0 = mx;
+        int y, x, y0, y1, x1;
+        bottom = top - gap;
+        if (top >= h) continue;
+        if (top + it->h <= 0) break;
+        y0 = top < 0 ? 0 : top;
+        if (y0 < highest) highest = y0;
+        y1 = top + it->h > h ? h : top + it->h;
+        x1 = x0 + it->w > w ? w : x0 + it->w;
+        for (y = y0; y < y1; y++) {
+            const uint32_t *src = it->px + (size_t)(y - top) * (size_t)it->w;
+            uint32_t *dst = px + (size_t)y * (size_t)pitch;
+            for (x = x0; x < x1; x++) {
+                const uint32_t s = src[x - x0];
+                if (s >> 24 == 0) continue;                      /* fully transparent: nothing */
+                if (s >> 24 == 255) {                             /* opaque run: copy */
+                    int e = x + 1;
+                    while (e < x1 && (src[e - x0] >> 24) == 255) e++;
+                    memcpy(&dst[x], &src[x - x0], (size_t)(e - x) * sizeof *dst);
+                    x = e - 1;
+                    continue;
+                }
+                dst[x] = over(s, dst[x], keep_top);
             }
-        }
-        /* the run: its glyphs' top at the line's ascent inside the plate */
-        const int line_h = PXTOAST_FONT_LINE * k;
-        const int baseline = y + (ph - line_h) / 2 + PXTOAST_FONT_ASCENT * k;
-        int tx = x + padx;
-        const char *s = it->text;
-        const int clip_x0 = x + bd, clip_x1 = x + pw - bd;
-        while (*s && tx < clip_x1) {
-            int used = 1;
-            const uint32_t cp = utf8_next(s, &used);
-            const pxtoast_glyph *g = glyph_of(cp);
-            if (!g) g = glyph_missing();
-            if (g) {
-                draw_glyph(px, pitch, w, h, tx + (int)g->bx * k, baseline - (int)g->by * k, g, k, ink, clip_x0, clip_x1);
-                tx += (int)g->adv * k;
-            }
-            s += used;
         }
     }
+    return h - highest;
+}
+
+int pxtoast_draw(pxtoast_queue *q, uint32_t *px, int pitch, int w, int h)
+{
+    long long t0, t1;
+    int rows = 0;
+    if (!px || w <= 0 || h <= 0) return 0;
+    t0 = mono_us();
+    pthread_mutex_lock(&q->mu);
+    if (q->n > 0) {
+        rows = draw_stack(q, px, pitch, w, h, 1);
+        t1 = mono_us();
+        q->acct.draws++;
+        q->acct.draw_sum_us += t1 - t0;
+        if (t1 - t0 > q->acct.draw_max_us) q->acct.draw_max_us = t1 - t0;
+    }
+    pthread_mutex_unlock(&q->mu);
+    return rows;
+}
+
+void pxtoast_draw_overlay(pxtoast_queue *q, uint32_t *px, int pitch, int w, int h)
+{
+    long long t0, t1;
+    if (!px || w <= 0 || h <= 0) return;
+    t0 = mono_us();
+    pthread_mutex_lock(&q->mu);
+    if (q->n > 0) {
+        draw_stack(q, px, pitch, w, h, 0);
+        t1 = mono_us();
+        q->acct.draws++;
+        q->acct.draw_sum_us += t1 - t0;
+        if (t1 - t0 > q->acct.draw_max_us) q->acct.draw_max_us = t1 - t0;
+    }
+    pthread_mutex_unlock(&q->mu);
+}
+
+void pxtoast_set_log(void (*log)(const char *line)) { g_log = log; }
+
+static void emit(const char *line)
+{
+    if (g_log) g_log(line);
+    else fprintf(stderr, "%s\n", line);
+}
+
+void pxtoast_frame(pxtoast_queue *q)
+{
+    pxtoast_acct *a = &q->acct;
+    const long long now = mono_us();
+    char line[320];
+    pthread_mutex_lock(&q->mu);
+    if (a->last_us) {
+        const long long iv = now - a->last_us;
+        if (q->n > 0) {
+            if (!a->active) {   /* a toast comes: the frames before it are the "without" stretch */
+                long long sum = 0, mx = 0;
+                int i;
+                for (i = 0; i < a->ring_n; i++) {
+                    sum += a->ring[i];
+                    if (a->ring[i] > mx) mx = a->ring[i];
+                }
+                a->without_frames = (unsigned long)a->ring_n;
+                a->without_avg_us = a->ring_n ? sum / a->ring_n : 0;
+                a->without_max_us = mx;
+                a->active = 1;
+                a->with_frames = 0;
+                a->with_sum_us = a->with_max_us = 0;
+                a->draws = 0;
+                a->draw_sum_us = a->draw_max_us = 0;
+            }
+            a->with_frames++;
+            a->with_sum_us += iv;
+            if (iv > a->with_max_us) a->with_max_us = iv;
+        } else {
+            if (a->ring_n < FRAME_RING) a->ring_n++;
+            a->ring[a->ring_i] = (unsigned)(iv > 0xFFFFFFFFLL ? 0xFFFFFFFFu : (unsigned)iv);
+            a->ring_i = (a->ring_i + 1) % FRAME_RING;
+        }
+    }
+    if (q->n == 0 && a->active) {   /* the stack empties: the one line */
+        a->active = 0;
+        snprintf(line, sizeof line,
+                 "[toast] with: frames=%lu interval_us avg=%lld max=%lld draw_us avg=%lld max=%lld; "
+                 "without: frames=%lu interval_us avg=%lld max=%lld",
+                 a->with_frames, a->with_frames ? a->with_sum_us / (long long)a->with_frames : 0LL, a->with_max_us,
+                 a->draws ? a->draw_sum_us / (long long)a->draws : 0LL, a->draw_max_us, a->without_frames,
+                 a->without_avg_us, a->without_max_us);
+        pthread_mutex_unlock(&q->mu);
+        emit(line);
+        pthread_mutex_lock(&q->mu);
+    }
+    a->last_us = now;
+    pthread_mutex_unlock(&q->mu);
 }
