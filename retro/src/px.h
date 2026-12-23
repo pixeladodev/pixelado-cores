@@ -95,6 +95,10 @@ int px_input_menu_held_ms(void);       /* a menu button held now, ms */
 void px_input_regain(void);            /* the screen came back: keys down ignored until let go, menu keys quiet 250 ms */
 void px_input_neutral(int on);         /* the game sees no buttons (the live menu: Party has the screen) */
 int px_input_any_pressed(uint32_t mask);   /* 1 once per press of one of these pad bits (the own pause card) */
+/* the fast-forward button: PX_FF_* (the live menu's ff.button, PIXELADO_FF_BUTTON; default R2). The game never sees it. */
+enum { PX_FF_NONE, PX_FF_L2, PX_FF_R2, PX_FF_L3, PX_FF_R3 };
+void px_input_ff_button(int b);
+int px_input_ff_pressed(void);             /* 1 once per press of it (not while F is held, not in the live menu) */
 
 /* ---- link.c: the libretro netpacket interface over TCP between the handhelds ---- */
 enum { PX_LINK_OFF, PX_LINK_CONNECTING, PX_LINK_LISTENING, PX_LINK_CONNECTED, PX_LINK_FAILED, PX_LINK_LOST };

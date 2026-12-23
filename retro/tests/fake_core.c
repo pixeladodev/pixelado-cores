@@ -18,6 +18,7 @@ static int16_t snd[1100 * 2];
 static uint8_t sram[8192];
 static unsigned frame, sent, received, from_mask, stops, last_rx, max_gap;
 static int a_was;   /* the A button as the core saw it (logs its changes: the live menu masks the game's input) */
+static int x_was;   /* the L2, R2, L3 and R3 bits as the core saw them (logs changes: the fast-forward button is not the game's) */
 static int my_id = -1;
 static retro_netpacket_send_t np_send;
 static retro_netpacket_poll_receive_t np_poll;
@@ -101,6 +102,14 @@ void retro_run(void)
         if (logp && a != a_was) logp(RETRO_LOG_INFO, "fake: a=%d at %u\n", a, frame);
         a_was = a;
         if (a) col = 0x07E0;
+    }
+    {
+        const int x = (istate(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2) ? 1 : 0) |
+                      (istate(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2) ? 2 : 0) |
+                      (istate(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3) ? 4 : 0) |
+                      (istate(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3) ? 8 : 0);
+        if (logp && x != x_was) logp(RETRO_LOG_INFO, "fake: ext=%d at %u\n", x, frame);
+        x_was = x;
     }
     for (i = 0; i < 240 * 160; i++) fb[i] = (i % 240) < 120 ? col : (uint16_t)(frame * 64);
     frame++;

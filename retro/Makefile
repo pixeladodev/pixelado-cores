@@ -85,6 +85,7 @@ test: $(OUT)/pixelado-core-fake
 	sh tests/toast.sh $(OUT)/pixelado-core-fake
 	sh tests/pace.sh $(OUT)/pixelado-core-fake
 	sh tests/link_query.sh $(OUT)/pixelado-core-fake
+	sh tests/ff.sh $(OUT)/pixelado-core-fake
 
 clean:
 	rm -rf $(OUT)
