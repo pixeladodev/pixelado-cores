@@ -1,0 +1,784 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the stacked divider and a single PiP move while the swap button is held (PA-GAME-025, PA-GAME-026)
+
+The swap button is now a hold in every layout with two screens. Stacked: up and down move a divider of its own
+(fbdev.split_stacked, Party's screen.split_stacked), with the steps, the repeat and the limits of the side-by-side
+one. PiP: a press of a direction takes the inset to that side or height, with no repeat. A tap still swaps, on the
+release; nothing of the combination reaches the game or the stylus; a menu or a layout change ends the hold without
+a swap, and a swap button already down starts no hold in the new layout.
+
+The cycle button goes through four layouts: PiP is one, at the corner it last had (fbdev.pip, bottom right by
+default). The names and indices of the layouts stay as they were, the corner is part of them, so an older Party and
+an older core still understand each other. Party hears the divider or the corner once, when a hold that moved it ends.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/bananads/src/ds_layout.cpp b/bananads/src/ds_layout.cpp
+index a96165a..341fd39 100644
+--- a/bananads/src/ds_layout.cpp
++++ b/bananads/src/ds_layout.cpp
+@@ -19,6 +19,27 @@ Rect place(int ox, int oy, Rect r) { return {ox + r.x, oy + r.y, r.w, r.h}; }
+ 
+ }  // namespace
+ 
++bool layout_is_pip(int lay) { return lay >= LAY_PIP_TL && lay <= LAY_PIP_BR; }
++int layout_pip_index(int corner) { return LAY_PIP_TL + std::clamp(corner, 0, 3); }
++int layout_pip_corner(int lay) { return layout_is_pip(lay) ? lay - LAY_PIP_TL : -1; }
++
++int layout_pip_parse(const std::string& s) {
++    std::string c = s.compare(0, 4, "pip-") == 0 ? s.substr(4) : s;
++    if (c == "tl") return 0;
++    if (c == "tr") return 1;
++    if (c == "bl") return 2;
++    return 3;  // br, the default
++}
++
++int layout_next(int lay, int corner) {
++    switch (lay) {
++        case LAY_SINGLE: return LAY_STACKED;
++        case LAY_STACKED: return LAY_SIDE;
++        case LAY_SIDE: return layout_pip_index(corner);
++        default: return LAY_SINGLE;  // a PiP layout
++    }
++}
++
+ int layout_parse(const std::string& s, bool& swapped) {
+     if (s == "top") { swapped = false; return LAY_SINGLE; }     // (the old single layout, top screen)
+     if (s == "bottom") { swapped = true; return LAY_SINGLE; }   // (the old single layout, bottom screen)
+@@ -33,7 +54,7 @@ int layout_parse(const std::string& s, bool& swapped) {
+ // (in single: which one is shown).
+ int layout_split_step(int W) { return std::max(2, (W / 16 + 1) / 2 * 2); }
+ 
+-LayoutPlan layout_plan(int lay, bool swapped, int W, int H, int split) {
++LayoutPlan layout_plan(int lay, bool swapped, int W, int H, int split, int split_stacked) {
+     LayoutPlan p;
+     switch (lay) {
+         case LAY_SINGLE: {
+@@ -43,11 +64,15 @@ LayoutPlan layout_plan(int lay, bool swapped, int W, int H, int split) {
+             break;
+         }
+         case LAY_STACKED: {
++            // the divider moves the two slots by step heights; the group keeps its total height (2 * half_h + gap)
+             const int gap = std::max(1, H / 80);
+             const int half_h = std::max(1, (H - gap) / 2);
+             const int y0 = (H - (2 * half_h + gap)) / 2;
+-            const Rect first = place(0, y0, fit43(W, half_h));
+-            const Rect second = place(0, y0 + half_h + gap, fit43(W, half_h));
++            const int s = std::clamp(split_stacked, -kSplitMax, kSplitMax);
++            const int step = layout_split_step(H);
++            const int top_h = std::max(1, half_h + s * step), bot_h = std::max(1, half_h - s * step);
++            const Rect first = place(0, y0, fit43(W, top_h));
++            const Rect second = place(0, y0 + top_h + gap, fit43(W, bot_h));
+             p.top = swapped ? second : first;
+             p.bot = swapped ? first : second;
+             break;
+diff --git a/bananads/src/ds_layout.h b/bananads/src/ds_layout.h
+index 3612852..423aec1 100644
+--- a/bananads/src/ds_layout.h
++++ b/bananads/src/ds_layout.h
+@@ -34,8 +34,18 @@ struct LayoutPlan {
+ };
+ // split: the side-by-side divider (PA-GAME-023), -kSplitMax..kSplitMax steps, 0 the equal halves; positive grows the
+ // screen on the LEFT of the panel (the divider moves right), negative the one on the right. Only LAY_SIDE uses it.
++// split_stacked: the same for the stacked divider; positive grows the slot at the TOP of the panel, negative the one
++// at the bottom. Only LAY_STACKED uses it.
+ constexpr int kSplitMax = 5;
+-int layout_split_step(int W);  // the width of one step: W/16, rounded up to even
+-LayoutPlan layout_plan(int lay, bool swapped, int W, int H, int split = 0);
++int layout_split_step(int W);  // the width of one step: W/16, rounded up to even (the stacked step is the same, on H)
++LayoutPlan layout_plan(int lay, bool swapped, int W, int H, int split = 0, int split_stacked = 0);
++
++// The PiP corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right. A PiP layout index is LAY_PIP_TL + corner.
++bool layout_is_pip(int lay);
++int layout_pip_index(int corner);     // the PiP layout index of a corner
++int layout_pip_corner(int lay);       // the corner of a PiP layout, -1 for the others
++int layout_pip_parse(const std::string& s);  // tl | tr | bl | br (a pip- prefix too); anything else is br
++// the next layout of the R3 cycle: single, stacked, side, then the PiP layout at |corner|, then single
++int layout_next(int lay, int corner);
+ 
+ }  // namespace bananads
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 4b0cc09..ce5d15f 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -9,8 +9,10 @@
+ // Pixelado Party's menu: dropping it here means not presenting while Party has the screen (partyctl).
+ //
+ // Settings (bananads.conf / --set): fbdev.device (/dev/fb0), fbdev.layout (single | stacked | side | pip-tl |
+-// pip-tr | pip-bl | pip-br; top and bottom are single with the top or bottom screen, the old names), fbdev.split
+-// (-5..5, the side-by-side divider, 0 the equal halves; holding the swap button moves it with left and right),
++// pip-tr | pip-bl | pip-br; top and bottom are single with the top or bottom screen, the old names), fbdev.pip (tl |
++// tr | bl | br: the corner the PiP layout takes when the cycle reaches it, br by default; a pip-xx layout wins),
++// fbdev.split (-5..5, the side-by-side divider, 0 the equal halves; holding the swap button moves it with left and
++// right), fbdev.split_stacked (-5..5, the stacked divider; holding the swap button moves it with up and down),
+ // fbdev.menu (startselect | l2 | r2 | l3 | r3 | mode: the button that opens the in-game menu; startselect on
+ // Start+Select and MODE too), fbdev.swap (l2 | r2 | l3 | r3 | none: swap the screens; default l2),
+ // fbdev.layout_button (l2 | r2 | l3 | r3 | none: cycle the layout; default r3), fbdev.ff_speed (2 | 3 | max),
+@@ -703,7 +705,10 @@ struct FbFrontend {
+ 
+     int layout = LAY_SIDE;  // (Stream's order; side by side by default)
+     SplitHold split_hold;   // (PA-GAME-023) the side-by-side divider (fbdev.split, Party's screen.split) and its hold
++    SplitHold stacked_hold; // (PA-GAME-025) the stacked divider (fbdev.split_stacked, Party's screen.split_stacked)
++    PipHold pip_hold;       // (PA-GAME-026) the PiP corner: the kept corner (fbdev.pip) and its hold
+     HoldDirs split_dirs;    // the directions the hold may use (one held since before it stays the game's)
++    bool hold_blocked = false;  // a hold was cancelled while the swap button was down: no new hold until it is released
+     static constexpr uint32_t kDirKeys = KeyUp | KeyDown | KeyLeft | KeyRight;
+     bool swapped = false;
+     std::string menu_how = "startselect";
+@@ -992,7 +997,7 @@ struct FbFrontend {
+     int last_slot = -1;  // the slot the presenter last took (its pictures stay put while the menu pauses the emu)
+     void compose_into32(uint32_t* dst, int pitch, const FrameQueue::Slot& s, bool show_stylus) {
+         const int sw = 256 * emu.scale(), sh = 192 * emu.scale();
+-        const LayoutPlan lp = layout_plan(layout, swapped, fb.w, fb.h, split_hold.split());
++        const LayoutPlan lp = layout_plan(layout, swapped, fb.w, fb.h, split_hold.split(), stacked_hold.split());
+         const Rect& top = lp.top;
+         const Rect& bot = lp.bot;
+         const bool top_shown = lp.top_shown, bot_shown = lp.bot_shown;
+@@ -1053,16 +1058,16 @@ struct FbFrontend {
+         }
+     }
+     Rect bottom_rect() const {
+-        const LayoutPlan lp = layout_plan(layout, swapped, fb.w, fb.h, split_hold.split());
++        const LayoutPlan lp = layout_plan(layout, swapped, fb.w, fb.h, split_hold.split(), stacked_hold.split());
+         return lp.bot_shown ? lp.bot : lp.top;
+     }
+ 
+-    // --- the side-by-side divider (PA-GAME-023): the swap button held moves it with left and right, and its release swaps
+-    // the screens when no direction was used. Presenter's thread only (as the rest of the input and Party's channel).
+-    // The hold ended (released, or cancelled by a menu or a layout change): a direction still down stays ignored until
+-    // it is released, and Party hears the divider once if it moved during the hold.
+-    void split_ended(const SplitHold::Out& o) {
+-        if (!o.ended) return;
++    // --- the divider holds (PA-GAME-023, PA-GAME-025, PA-GAME-026): while the swap button is held, the side-by-side layout
++    // moves the divider with left and right, the stacked one with up and down, a PiP layout moves its corner with the
++    // four directions; the swap comes on the button's release when no direction was used (single swaps on the press).
++    // Presenter's thread only (as the rest of the input and Party's channel).
++    // A hold ended (released, or cancelled): a direction still down stays ignored until it is released.
++    void hold_release_dirs() {
+         const struct { int code; uint32_t key; } dirs[] = {
+             {HeldCode::kHatLeft, KeyLeft}, {HeldCode::kHatRight, KeyRight}, {HeldCode::kHatUp, KeyUp}, {HeldCode::kHatDown, KeyDown},
+             {HeldCode::kStickLeft, KeyLeft}, {HeldCode::kStickRight, KeyRight}, {HeldCode::kStickUp, KeyUp}, {HeldCode::kStickDown, KeyDown},
+@@ -1073,29 +1078,93 @@ struct FbFrontend {
+             for (const auto& d : dirs)
+                 if (p[d.code] && !(split_dirs.game() & d.key)) input.held.hold((int)i, d.code);
+         }
+-        if (o.moved) {
+-            Log(LogLevel::Info, "[fbdev] divider %d (side by side, kept)\n", split_hold.split());
+-            party_send_split(split_hold.split());
+-        }
+     }
+-    void split_tick(long long now, bool swap_down) {
++    bool holds_active() const { return split_hold.active() || stacked_hold.active() || pip_hold.active(); }
++    // one frame: the hold of the current layout moves, and its release swaps (single: the press did it already)
++    void holds_tick(long long now, bool swap_down) {
++        if (hold_blocked) {
++            if (!swap_down) hold_blocked = false;
++            swap_down = false;
++        }
+         const uint32_t down = input.ds_keys(true) & kDirKeys;
+-        if (!split_hold.active()) split_dirs.begin(down);
++        if (!holds_active()) split_dirs.begin(down);
+         const uint32_t dk = split_dirs.fresh(down);
+-        const SplitHold::Out o = split_hold.tick(now, swap_down, (dk & KeyLeft) != 0, (dk & KeyRight) != 0);
+-        if (o.changed) Log(LogLevel::Info, "[fbdev] divider %d (side by side)\n", split_hold.split());
+-        if (o.swap) {
++        bool swap = false;
++        if (layout == LAY_SIDE) {
++            const SplitHold::Out o = split_hold.tick(now, swap_down, (dk & KeyLeft) != 0, (dk & KeyRight) != 0);
++            if (o.changed) Log(LogLevel::Info, "[fbdev] divider %d (side by side)\n", split_hold.split());
++            swap = o.swap;
++            if (o.ended) {
++                hold_release_dirs();
++                if (o.moved) {
++                    Log(LogLevel::Info, "[fbdev] divider %d (side by side, kept)\n", split_hold.split());
++                    party_send_split(split_hold.split());
++                }
++            }
++        } else if (layout == LAY_STACKED) {
++            const SplitHold::Out o = stacked_hold.tick(now, swap_down, (dk & KeyUp) != 0, (dk & KeyDown) != 0);
++            if (o.changed) Log(LogLevel::Info, "[fbdev] divider %d (stacked)\n", stacked_hold.split());
++            swap = o.swap;
++            if (o.ended) {
++                hold_release_dirs();
++                if (o.moved) {
++                    Log(LogLevel::Info, "[fbdev] divider %d (stacked, kept)\n", stacked_hold.split());
++                    party_send_split_stacked(stacked_hold.split());
++                }
++            }
++        } else if (layout_is_pip(layout)) {
++            const PipHold::Out o = pip_hold.tick(swap_down, (dk & KeyLeft) != 0, (dk & KeyRight) != 0,
++                                                 (dk & KeyUp) != 0, (dk & KeyDown) != 0);
++            if (o.changed) {
++                layout = layout_pip_index(pip_hold.corner());
++                Log(LogLevel::Info, "[fbdev] layout %s (PiP moved)\n", kLayoutNames[layout]);
++            }
++            swap = o.swap;
++            if (o.ended) {
++                hold_release_dirs();
++                if (o.moved) {
++                    Log(LogLevel::Info, "[fbdev] layout %s (kept)\n", kLayoutNames[layout]);
++                    party_send_layout(layout);
++                }
++            }
++        }
++        if (swap) {
+             swapped = !swapped;
+             Log(LogLevel::Info, "[fbdev] screens swapped (%s first)\n", swapped ? "bottom" : "top");
+         }
+-        split_ended(o);
+     }
+-    // the hold ends without a swap: a menu opened, or the layout left the side-by-side one
+-    void split_cancel() {
+-        if (split_hold.active()) split_ended(split_hold.cancel());
++    // the holds end without a swap: a menu opened, the menu's chord, or the layout changed (set_layout)
++    void holds_cancel() {
++        bool was = false;
++        if (split_hold.active()) {
++            const SplitHold::Out o = split_hold.cancel();
++            was = true;
++            hold_release_dirs();
++            if (o.moved) party_send_split(split_hold.split());
++        }
++        if (stacked_hold.active()) {
++            const SplitHold::Out o = stacked_hold.cancel();
++            was = true;
++            hold_release_dirs();
++            if (o.moved) party_send_split_stacked(stacked_hold.split());
++        }
++        if (pip_hold.active()) {
++            const PipHold::Out o = pip_hold.cancel();
++            was = true;
++            hold_release_dirs();
++            if (o.moved) party_send_layout(layout);
++        }
++        if (was) hold_blocked = true;
++    }
++    // every change of the layout (the cycle button, Party's screen.layout, the launch) goes through here: a hold ends
++    // without a swap, and a PiP layout keeps its corner
++    void set_layout(int v) {
++        holds_cancel();
++        hold_blocked = true;  // (a swap button already down belongs to the old layout: it starts no hold in the new one)
++        layout = v;
++        if (layout_is_pip(v)) pip_hold.set_corner(layout_pip_corner(v));
+     }
+ 
+-
+     // --- volume and brightness, the muOS way (fbdev only): the ALSA mixer control muOS itself
+     // drives (device audio/control: "digital volume" on the H700) and the dispdbg setbl console
+     // (DISPLAY_WRITE in muOS's display.sh, 0..255). Nothing in the rootfs is patched: these are the
+@@ -1431,6 +1500,7 @@ struct FbFrontend {
+         int mp_lock() override { return f->emu.mp_active() ? 1 : 0; }
+         int layout() override { return f->layout; }
+         int split() override { return f->split_hold.split(); }
++        int split_stacked() override { return f->stacked_hold.split(); }
+         int hud_get() override { return f->hud_on ? 1 : 0; }
+         void opts_open(int* vol, int* bri, int* fps) override {
+             bmenu_ext_open(vol, bri, fps);  // (the fps counter's state; the scripts behind vol/bri are BananaOS's)
+@@ -1459,7 +1529,7 @@ struct FbFrontend {
+         void opt_set(const std::string& key, int v) override {
+             if (key == "screen.layout") {
+                 if (v >= 0 && v < LAY_COUNT) {
+-                    f->layout = v;
++                    f->set_layout(v);
+                     Log(LogLevel::Info, "[fbdev] layout %s (from Party's menu)\n", kLayoutNames[v]);
+                 }
+                 return;
+@@ -1469,6 +1539,11 @@ struct FbFrontend {
+                 Log(LogLevel::Info, "[fbdev] divider %d (from Party's menu)\n", f->split_hold.split());
+                 return;
+             }
++            if (key == "screen.split_stacked") {   // (PA-GAME-025: the stacked divider, clamped)
++                f->stacked_hold.set_split(v);
++                Log(LogLevel::Info, "[fbdev] divider %d stacked (from Party's menu)\n", f->stacked_hold.split());
++                return;
++            }
+             if (key == "hud") { f->set_hud(v != 0); return; }
+             if (key == "volume") {
+                 f->vol_pct = std::clamp(v, 0, 100);
+@@ -1522,7 +1597,7 @@ struct FbFrontend {
+     // the menu (ours, or another player's holding the room): Party's menu when Party runs us,
+     // our own (bmenu) otherwise or when Party does not answer.
+     void open_menu(int start) {
+-        split_cancel();   // (a divider hold ends without a swap when a menu opens, PA-GAME-023)
++        holds_cancel();   // (a divider hold ends without a swap when a menu opens, PA-GAME-023)
+         ff_speed = 0;
+         emu.mic().blow(0);
+         // Live menu (PA-GAME-016, PARTY-074): with others in the local wireless session our menu does not pause the
+@@ -1673,7 +1748,10 @@ struct FbFrontend {
+         swap_how = cfg.str("fbdev.swap", "l2");
+         layout_how = cfg.str("fbdev.layout_button", "r3");
+         layout = layout_parse(cfg.str("fbdev.layout", "side"), swapped);
++        // the PiP corner: the layout's own when it is a pip-xx one, else fbdev.pip (default br)
++        pip_hold.set_corner(layout_is_pip(layout) ? layout_pip_corner(layout) : layout_pip_parse(cfg.str("fbdev.pip", "br")));
+         split_hold.set_split((int)cfg.num("fbdev.split", 0));   // (PA-GAME-023: clamped to -5..5)
++        stacked_hold.set_split((int)cfg.num("fbdev.split_stacked", 0));   // (PA-GAME-025: clamped to -5..5)
+         ff_default = ff_speed_of(cfg.str("fbdev.ff_speed", "2"));
+         room_session = !cfg.str("room.gid", "").empty();
+         stylus_stick = stylus_stick_parse(getenv("PIXELADO_DS_STYLUS"), StylusStick::Left);
+@@ -1849,20 +1927,19 @@ struct FbFrontend {
+                 bool swap_down = false;
+                 for (int i = 0; i < DSB_COUNT; i++)
+                     if (btn_job[i] == BJ_SWAP && (bm & (1u << i))) swap_down = true;
+-                if (layout == LAY_SIDE) split_tick(now, swap_down);
+-                else split_cancel();
+-                in_keys = ds_keys_eff(true) & (split_hold.active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
++                holds_tick(now, swap_down);
++                in_keys = ds_keys_eff(true) & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
+                 bool blow_now = false;
+                 for (int i = 0; i < DSB_COUNT; i++) {
+                     if (btn_job[i] == BJ_BLOW && (bm & (1u << i))) blow_now = true;
+                     if (!(bm & (1u << i)) || (prev_btns & (1u << i))) continue;
+                     if (btn_job[i] == BJ_SWAP) {
+-                        if (layout != LAY_SIDE) {
++                        if (layout == LAY_SINGLE) {   // (the holds swap on their release, in holds_tick)
+                             swapped = !swapped;
+                             Log(LogLevel::Info, "[fbdev] screens swapped (%s first)\n", swapped ? "bottom" : "top");
+                         }
+                     } else if (btn_job[i] == BJ_CYCLE) {
+-                        layout = (layout + 1) % LAY_COUNT;
++                        set_layout(layout_next(layout, pip_hold.corner()));
+                         Log(LogLevel::Info, "[fbdev] layout %s\n", kLayoutNames[layout]);
+                     } else if (btn_job[i] == BJ_FF) {
+                         if (ff_blocked()) ff_speed = 0;
+@@ -1874,7 +1951,7 @@ struct FbFrontend {
+                     emu.mic().blow(blow_now ? 60000 : 0);  // held: a blow on the mic (a minute at most)
+                 }
+             } else {
+-                split_cancel();   // (the menu's chord: a divider hold ends without a swap, PA-GAME-023)
++                holds_cancel();   // (the menu's chord: a divider hold ends without a swap, PA-GAME-023)
+                 in_keys = 0;
+                 if (blow_latched) {
+                     blow_latched = false;
+@@ -1887,7 +1964,7 @@ struct FbFrontend {
+             // touch button presses the touch while held (drag works while held)
+             if (stylus_on) {
+                 // (PA-GAME-023: the stick does not move the stylus while the divider is held, unless it was moving it before)
+-                const bool split_stick = split_hold.active() && !split_dirs.game();
++                const bool split_stick = holds_active() && !split_dirs.game();
+                 const float sx = split_stick ? 0.0f : stylus_stick == StylusStick::Left ? input.lstick_raw_x : input.rstick_raw_x;
+                 const float sy = split_stick ? 0.0f : stylus_stick == StylusStick::Left ? input.lstick_raw_y : input.rstick_raw_y;
+                 stylus_step(stylus, sx, sy, dt, now);
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index 9d83d6c..5c28e90 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -366,7 +366,7 @@ std::string lan_lines(PartyHost& h) {
+     return s;
+ }
+ 
+-void send_opts(int vol, int bri, int fps, int layout, int hud, int split) {
++void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int split_stacked) {
+     char b[128];
+     snprintf(b, sizeof b, "OPT key=volume type=int value=%d min=0 max=100", vol);
+     send_raw(b);
+@@ -386,6 +386,9 @@ void send_opts(int vol, int bri, int fps, int layout, int hud, int split) {
+         // the side-by-side divider (PA-GAME-023), with the layout
+         snprintf(b, sizeof b, "OPT key=screen.split type=int value=%d min=-5 max=5", split);
+         send_raw(b);
++        // the stacked divider (PA-GAME-025), with the layout
++        snprintf(b, sizeof b, "OPT key=screen.split_stacked type=int value=%d min=-5 max=5", split_stacked);
++        send_raw(b);
+     }
+     send_raw("OPTS_END");
+ }
+@@ -400,6 +403,20 @@ void party_send_split(int value) {
+     send_raw(b);
+ }
+ 
++void party_send_split_stacked(int value) {
++    if (!party_up()) return;
++    char b[96];
++    snprintf(b, sizeof b, "OPT key=screen.split_stacked type=int value=%d min=-5 max=5", value);
++    send_raw(b);
++}
++
++void party_send_layout(int value) {
++    if (!party_up()) return;
++    char b[96];
++    snprintf(b, sizeof b, "OPT key=screen.layout type=int value=%d min=0 max=7", value);
++    send_raw(b);
++}
++
+ bool party_open(int fd, const std::string& title, int resume, const std::string& gid) {
+     party_close();
+     if (fd < 0) return false;
+@@ -461,7 +478,7 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+     std::string lan = lan_lines(h);
+     if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+     // what Party needs to draw first, then the screen
+-    send_opts(vol, bri, fps, h.layout(), hud, h.split());
++    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked());
+     send_raw(lan);
+     send_raw("HOLD n=" + std::to_string(hold_n) + " names=" + esc(names));
+     char b[96];
+@@ -580,7 +597,7 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+             if (h.opts_tick(&v, &br) && (v != vol || br != bri)) {
+                 vol = v;
+                 bri = br;
+-                send_opts(vol, bri, fps, h.layout(), hud, h.split());
++                send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked());
+             }
+         }
+     }
+@@ -627,7 +644,7 @@ bool party_live_begin(PartyHost& h) {
+     int hud = h.hud_get();
+     std::string lan = lan_lines(h);
+     if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+-    send_opts(vol, bri, fps, h.layout(), hud, h.split());
++    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked());
+     send_raw(lan);
+     // no HOLD line: a live menu never holds the room (PA-GAME-016)
+     char b[128];
+@@ -751,7 +768,7 @@ PartyLive party_live_poll(PartyHost& h) {
+         if (h.opts_tick(&v, &br) && (v != g_lv_vol || br != g_lv_bri)) {
+             g_lv_vol = v;
+             g_lv_bri = br;
+-            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, h.layout(), g_lv_hud, h.split());
++            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, h.layout(), g_lv_hud, h.split(), h.split_stacked());
+         }
+     }
+     // read and throw away the engine's own input: Party reads the same devices while it has the screen, and a key
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 4454816..18ea6f1 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -56,6 +56,9 @@ struct PartyHost {
+     // the side-by-side divider, -5..5 (PA-GAME-023), reported with the layout (OPT key=screen.split) and changed by
+     // CMD op=set key=screen.split through opt_set
+     virtual int split() { return 0; }
++    // the stacked divider, -5..5 (PA-GAME-025): reported with the layout (OPT key=screen.split_stacked), changed by
++    // CMD op=set key=screen.split_stacked through opt_set
++    virtual int split_stacked() { return 0; }
+     virtual void sound(int id) = 0;   // 0 move, 1 select, 2 back (the menu's WAVs, on the engine's sound device)
+     virtual void quit() = 0;          // the player quit from Party's menu (after it the frontend quits, as menu's quit)
+     // while Party has the screen: the engine's own input read and thrown away. Returns 0: a held menu button (F, HOME,
+@@ -71,6 +74,9 @@ bool party_open(int fd, const std::string& title, int resume, const std::string&
+ bool party_up();     // the channel is there and Party hasn't gone
+ // the divider after a hold moved it (OPT key=screen.split, outside the options list); nothing without a channel
+ void party_send_split(int value);
++// the stacked divider and the PiP layout after a hold moved them (OPT key=screen.split_stacked, OPT key=screen.layout)
++void party_send_split_stacked(int value);
++void party_send_layout(int value);
+ void party_close();
+ 
+ enum class PartyMenu {
+diff --git a/bananads/src/split_hold.h b/bananads/src/split_hold.h
+index 96b6dfa..f1e2937 100644
+--- a/bananads/src/split_hold.h
++++ b/bananads/src/split_hold.h
+@@ -1,7 +1,8 @@
+-// The side-by-side divider's hold (PA-GAME-023): while the swap button is held in the side-by-side layout, left and right
+-// move the divider one step per press (repeating after 400 ms, then every 150 ms). The swap itself happens on the
+-// button's release, and only when no direction was used during the hold. Pure: no device, no display, so the fbdev
+-// frontend and tests/split_hold_test.cpp share it.
++// The divider holds (PA-GAME-023, PA-GAME-025): while the swap button is held in the side-by-side layout, left and right
++// move the divider one step per press (repeating after 400 ms, then every 150 ms); the stacked layout uses a second
++// SplitHold fed with up and down. PipHold moves the PiP corner: each press of a direction jumps the inset (no repeat).
++// The swap itself happens on the button's release, and only when no direction was used during the hold. Pure: no
++// device, no display, so the fbdev frontend and tests/split_hold_test.cpp share it.
+ #pragma once
+ 
+ #include <algorithm>
+@@ -112,4 +113,80 @@ private:
+     long long next_ = -1; // the next step of a held direction (-1: none)
+ };
+ 
++// The PiP corner's hold: while the swap button is held, a press of left or right sets the inset's side, a press of up
++// or down its height (a diagonal does both). Presses only: a direction held does not repeat. The swap on release, only
++// when no direction was used during the hold.
++class PipHold {
++public:
++    struct Out {
++        bool began = false;    // the hold started
++        bool ended = false;    // the hold ended: released, or cancelled
++        bool swap = false;     // ended on a release with no direction used: the screens swap
++        bool changed = false;  // the corner moved on this call
++        bool moved = false;    // ended with the corner moved since the hold began (Party is told once, then)
++    };
++
++    int corner() const { return corner_; }  // 0 top left, 1 top right, 2 bottom left, 3 bottom right
++    void set_corner(int c) { corner_ = std::clamp(c, 0, 3); }
++    bool active() const { return active_; }
++
++    // one call per frame while a PiP layout is shown. left, right, up, down: those directions are down and belong to the
++    // hold (HoldDirs)
++    Out tick(bool swap_down, bool left, bool right, bool up, bool down) {
++        Out o;
++        if (!active_) {
++            if (!swap_down) return o;
++            active_ = true;
++            start_ = corner_;
++            prev_ = 0;
++            used_ = false;
++            o.began = true;
++            return o;
++        }
++        if (!swap_down) {
++            o.ended = true;
++            o.swap = !used_;
++            o.moved = corner_ != start_;
++            end();
++            return o;
++        }
++        const int dirs = (left ? 1 : 0) | (right ? 2 : 0) | (up ? 4 : 0) | (down ? 8 : 0);
++        const int press = dirs & ~prev_;
++        prev_ = dirs;
++        if (dirs) used_ = true;
++        // a direction pressed on both sides at once moves nothing on its axis
++        const bool new_l = (press & 1) != 0, new_r = (press & 2) != 0, new_u = (press & 4) != 0, new_d = (press & 8) != 0;
++        const int x = (corner_ & 1), y = (corner_ >> 1) & 1;
++        const int nx = new_l != new_r ? (new_l ? 0 : 1) : x;
++        const int ny = new_u != new_d ? (new_u ? 0 : 1) : y;
++        const int c = ny * 2 + nx;
++        if (c != corner_) {
++            corner_ = c;
++            o.changed = true;
++        }
++        return o;
++    }
++
++    // a menu opened, or the layout changed: the hold ends without a swap, the corner keeps what it moved to
++    Out cancel() {
++        Out o;
++        if (!active_) return o;
++        o.ended = true;
++        o.moved = corner_ != start_;
++        end();
++        return o;
++    }
++
++private:
++    void end() {
++        active_ = false;
++        prev_ = 0;
++    }
++
++    int corner_ = 3;  // bottom right by default
++    bool active_ = false, used_ = false;
++    int start_ = 3;
++    int prev_ = 0;    // the directions down on the last call (bits: left 1, right 2, up 4, down 8)
++};
++
+ }  // namespace bananads
+diff --git a/bananads/tests/layout_test.cpp b/bananads/tests/layout_test.cpp
+index 3d84abe..c626bb0 100644
+--- a/bananads/tests/layout_test.cpp
++++ b/bananads/tests/layout_test.cpp
+@@ -150,11 +150,86 @@ int main() {
+             CHECK(same(layout_plan(LAY_SIDE, false, PW, PH, -9).bot, layout_plan(LAY_SIDE, false, PW, PH, -5).bot));
+             // the other layouts ignore the divider
+             CHECK(same(layout_plan(LAY_STACKED, false, PW, PH, 3).top, layout_plan(LAY_STACKED, false, PW, PH).top));
++            CHECK(same(layout_plan(LAY_SIDE, false, PW, PH, 0, 3).top, layout_plan(LAY_SIDE, false, PW, PH).top));
+             CHECK(same(layout_plan(LAY_SINGLE, false, PW, PH, -4).top, layout_plan(LAY_SINGLE, false, PW, PH).top));
+             CHECK(same(layout_plan(LAY_PIP_BR, true, PW, PH, 2).top, layout_plan(LAY_PIP_BR, true, PW, PH).top));
+         }
+     }
+ 
++    // stacked with the divider (PA-GAME-025): at all 11 steps, swapped and not, on 640x480, 720x480 and 1024x768. Each: the
++    // slots inside the panel, apart, 4:3 within rounding; the group keeps its total height; the slot at the top of the panel
++    // grows by one step per step (monotonic); the swap exchanges the two slots
++    {
++        const int panels[3][2] = {{640, 480}, {720, 480}, {1024, 768}};
++        for (const auto& pn : panels) {
++            const int PW = pn[0], PH = pn[1];
++            const LayoutPlan base = layout_plan(LAY_STACKED, false, PW, PH, 0, 0);
++            const int group_h = base.bot.y + base.bot.h - base.top.y;
++            CHECK(layout_split_step(PH) >= 2 && layout_split_step(PH) % 2 == 0);
++            int prev_upper_h = -1;
++            for (int s = -5; s <= 5; s++) {
++                const LayoutPlan p = layout_plan(LAY_STACKED, false, PW, PH, 0, s);
++                const Rect& up = p.top;   // the panel's top slot (not swapped)
++                const Rect& lo = p.bot;
++                CHECK(p.top_shown && p.bot_shown && !p.top_front);
++                CHECK(inside(up, PW, PH) && inside(lo, PW, PH));
++                CHECK(up.w >= 1 && up.h >= 1 && lo.w >= 1 && lo.h >= 1);
++                CHECK(up.y + up.h <= lo.y);                         // no overlap, the top one first
++                CHECK(std::abs(4 * up.h - 3 * up.w) <= 4);           // 4:3 within rounding
++                CHECK(std::abs(4 * lo.h - 3 * lo.w) <= 4);
++                CHECK(lo.y + lo.h - up.y == group_h);                // the group keeps its total height
++                CHECK(up.h >= prev_upper_h);                         // the top slot grows with the step
++                prev_upper_h = up.h;
++                // swapped: the same two rectangles in the other slots
++                const LayoutPlan sw = layout_plan(LAY_STACKED, true, PW, PH, 0, s);
++                CHECK(same(sw.top, lo) && same(sw.bot, up));
++                // the divider moves by the step on the panel's height
++                if (s > -5) {
++                    const LayoutPlan q = layout_plan(LAY_STACKED, false, PW, PH, 0, s - 1);
++                    CHECK(q.top.h < up.h && q.bot.h > lo.h);       // up (-1) shrinks the top slot and grows the bottom one
++                    CHECK(up.h - q.top.h == layout_split_step(PH) && q.bot.h - lo.h == layout_split_step(PH));  // one step
++                }
++            }
++            // up at the ends: clamped
++            CHECK(same(layout_plan(LAY_STACKED, false, PW, PH, 0, 9).top, layout_plan(LAY_STACKED, false, PW, PH, 0, 5).top));
++            CHECK(same(layout_plan(LAY_STACKED, false, PW, PH, 0, -9).bot, layout_plan(LAY_STACKED, false, PW, PH, 0, -5).bot));
++            // the side divider does not move the stacked one, nor the other way round
++            CHECK(same(layout_plan(LAY_STACKED, false, PW, PH, 4, 0).top, base.top));
++            CHECK(same(layout_plan(LAY_SIDE, false, PW, PH, 0, 4).top, layout_plan(LAY_SIDE, false, PW, PH).top));
++        }
++    }
++
++    // the PiP corners: the index is the corner (tl, tr, bl, br), the cycle visits its four entries and keeps the corner
++    {
++        CHECK(!layout_is_pip(LAY_SINGLE) && !layout_is_pip(LAY_STACKED) && !layout_is_pip(LAY_SIDE));
++        CHECK(layout_is_pip(LAY_PIP_TL) && layout_is_pip(LAY_PIP_BR) && !layout_is_pip(LAY_COUNT));
++        CHECK(layout_pip_index(0) == LAY_PIP_TL && layout_pip_index(1) == LAY_PIP_TR);
++        CHECK(layout_pip_index(2) == LAY_PIP_BL && layout_pip_index(3) == LAY_PIP_BR);
++        CHECK(layout_pip_index(9) == LAY_PIP_BR && layout_pip_index(-1) == LAY_PIP_TL);  // clamped
++        CHECK(layout_pip_corner(LAY_PIP_TL) == 0 && layout_pip_corner(LAY_PIP_BL) == 2 && layout_pip_corner(LAY_PIP_BR) == 3);
++        CHECK(layout_pip_corner(LAY_SIDE) == -1 && layout_pip_corner(LAY_SINGLE) == -1);
++        for (int c = 0; c < 4; c++) {
++            int cur = LAY_SINGLE;
++            const int want[4] = {LAY_STACKED, LAY_SIDE, LAY_PIP_TL + c, LAY_SINGLE};
++            for (int i = 0; i < 4; i++) {
++                cur = layout_next(cur, c);
++                CHECK(cur == want[i]);
++            }
++            CHECK(cur == LAY_SINGLE && layout_next(LAY_SINGLE, c) == LAY_STACKED);  // a second round: the same four
++            // the PiP entry is the kept corner, whichever layout the cycle left it in
++            CHECK(layout_next(LAY_SIDE, c) == LAY_PIP_TL + c);
++            CHECK(layout_next(LAY_PIP_TL + ((c + 1) & 3), c) == LAY_SINGLE);
++        }
++    }
++
++    // parsing of the corner (fbdev.pip): the short names and the pip- ones; anything else is br
++    {
++        CHECK(layout_pip_parse("tl") == 0 && layout_pip_parse("tr") == 1);
++        CHECK(layout_pip_parse("bl") == 2 && layout_pip_parse("br") == 3);
++        CHECK(layout_pip_parse("pip-tl") == 0 && layout_pip_parse("pip-bl") == 2);
++        CHECK(layout_pip_parse("") == 3 && layout_pip_parse("nonsense") == 3 && layout_pip_parse("pip-xx") == 3);
++    }
++
+     if (fails) { std::fprintf(stderr, "layout: %d failure(s)\n", fails); return 1; }
+     std::printf("layout: all passed\n");
+     return 0;
+diff --git a/bananads/tests/split_hold_test.cpp b/bananads/tests/split_hold_test.cpp
+index 31e7ba7..523d4c3 100644
+--- a/bananads/tests/split_hold_test.cpp
++++ b/bananads/tests/split_hold_test.cpp
+@@ -130,6 +130,124 @@ int main() {
+         CHECK(h.split() == 2);
+     }
+ 
++    // the stacked divider: a SplitHold fed with up (left) and down (right); up shrinks the top slot (-1 step)
++    {
++        SplitHold h;
++        h.tick(0, true, false, false);
++        CHECK(h.tick(10, true, true, false).changed && h.split() == -1);   // up: the top slot shrinks
++        CHECK(!h.tick(20, true, false, false).changed && h.split() == -1);  // released
++        CHECK(h.tick(30, true, false, true).changed && h.split() == 0);     // down: back to the halves
++        const SplitHold::Out r = h.tick(40, false, false, false);
++        CHECK(r.ended && !r.swap && !r.moved);                             // used, so no swap; back where it began
++    }
++
++    // the PiP corner (PA-GAME-026): a press moves the inset (left/right the side, up/down the height), a diagonal does
++    // both, nothing repeats, a tap swaps, a used hold does not swap, and the corner after the hold is the kept one
++    {
++        // the corner from its bits: 0 tl, 1 tr, 2 bl, 3 br
++        auto expect = [](int c, int dir) {  // dir: 0 left, 1 right, 2 up, 3 down
++            int x = c & 1, y = c >> 1;
++            if (dir == 0) x = 0;
++            if (dir == 1) x = 1;
++            if (dir == 2) y = 0;
++            if (dir == 3) y = 1;
++            return y * 2 + x;
++        };
++        // a tap: no direction, swaps, corner kept
++        {
++            PipHold h;
++            CHECK(h.tick(true, false, false, false, false).began);
++            const PipHold::Out r = h.tick(false, false, false, false, false);
++            CHECK(r.ended && r.swap && !r.moved && !r.changed);
++            CHECK(!h.active() && h.corner() == 3);
++        }
++        // every direction from every corner: the corner moves as the table says; the release swaps only if nothing moved
++        // and nothing was used (a press that does not move is a use)
++        for (int c = 0; c < 4; c++) {
++            for (int dir = 0; dir < 4; dir++) {
++                PipHold h;
++                h.set_corner(c);
++                h.tick(true, false, false, false, false);
++                const bool l = dir == 0, r_ = dir == 1, u = dir == 2, d = dir == 3;
++                const PipHold::Out p = h.tick(true, l, r_, u, d);
++                const int want = expect(c, dir);
++                CHECK(h.corner() == want);
++                CHECK(p.changed == (want != c));
++                const PipHold::Out e = h.tick(false, false, false, false, false);
++                CHECK(e.ended && !e.swap);                 // used: no swap, whether it moved or not
++                CHECK(e.moved == (want != c));
++                CHECK(h.corner() == want && !h.active());
++            }
++        }
++        // diagonals: both axes in one press
++        {
++            PipHold h;
++            h.set_corner(0);                                 // top left
++            h.tick(true, false, false, false, false);
++            CHECK(h.tick(true, false, true, false, true).changed && h.corner() == 3);   // right and down: bottom right
++            h.tick(false, false, false, false, false);
++            h.set_corner(1);                                 // top right
++            h.tick(true, false, false, false, false);
++            CHECK(h.tick(true, true, false, false, true).changed && h.corner() == 2);   // left and down: bottom left
++            h.tick(false, false, false, false, false);
++            h.set_corner(3);
++            h.tick(true, false, false, false, false);
++            CHECK(h.tick(true, true, false, true, false).changed && h.corner() == 0);   // left and up: top left
++            h.tick(false, false, false, false, false);
++        }
++        // a press moves once: a direction held does not repeat; a second press moves again
++        {
++            PipHold h;
++            h.set_corner(3);
++            h.tick(true, false, false, false, false);
++            CHECK(h.tick(true, true, false, false, false).changed && h.corner() == 2);
++            CHECK(!h.tick(true, true, false, false, false).changed && h.corner() == 2);   // still held: nothing
++            CHECK(!h.tick(true, true, false, false, false).changed && h.corner() == 2);
++            CHECK(!h.tick(true, false, false, false, false).changed);                    // released
++            CHECK(h.tick(true, false, true, false, false).changed && h.corner() == 3);   // pressed again: right
++            const PipHold::Out e = h.tick(false, false, false, false, false);
++            CHECK(e.ended && !e.swap && !e.moved);     // back where it began: nothing moved, but it was used
++        }
++        // both sides pressed at once: nothing moves on that axis, and it is a use
++        {
++            PipHold h;
++            h.set_corner(0);
++            h.tick(true, false, false, false, false);
++            CHECK(!h.tick(true, true, true, false, false).changed && h.corner() == 0);
++            const PipHold::Out e = h.tick(false, false, false, false, false);
++            CHECK(e.ended && !e.swap && !e.moved);
++        }
++        // a direction held since before the hold stays the game's: the caller passes only the fresh ones (HoldDirs)
++        {
++            HoldDirs d;
++            PipHold h;
++            d.begin(2);                                      // right was down when the swap went down
++            h.tick(true, false, false, false, false);
++            CHECK(!h.tick(true, false, d.fresh(2) & 2 ? true : false, false, false).changed);
++            const PipHold::Out e = h.tick(false, false, false, false, false);
++            CHECK(e.ended && e.swap && !e.moved && h.corner() == 3);   // no use: a tap swaps
++        }
++        // a menu's cancel: the hold ends without a swap, the corner keeps what it moved to
++        {
++            PipHold h;
++            h.set_corner(3);
++            h.tick(true, false, false, false, false);
++            h.tick(true, true, false, false, false);         // bottom left
++            const PipHold::Out c = h.cancel();
++            CHECK(c.ended && !c.swap && c.moved);
++            CHECK(!h.active() && h.corner() == 2);
++            CHECK(!h.cancel().ended);
++        }
++        // the corner is clamped
++        {
++            PipHold h;
++            h.set_corner(9);
++            CHECK(h.corner() == 3);
++            h.set_corner(-2);
++            CHECK(h.corner() == 0);
++        }
++    }
++
+     if (fails) { std::fprintf(stderr, "%d failure(s)\n", fails); return 1; }
+     std::printf("split_hold: ok\n");
+     return 0;
