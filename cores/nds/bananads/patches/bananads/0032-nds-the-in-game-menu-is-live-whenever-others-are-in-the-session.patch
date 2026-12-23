@@ -1,0 +1,303 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the in-game menu is live whenever others are in the session, not only while the game is in MP mode (PARTY-074)
+
+With other players in the local wireless session the menu no longer falls back to the paused path just because
+the game is not in MP mode at that moment (menus before a race, between races, Wi-Fi not yet on). The gate is a
+pure function (menu_mode.h, tests/menu_mode_test.cpp). Solo play and Party down keep the paused menu. When the
+live begin fails with others present, the paused fallback pauses only locally and sends no room hold. Each menu
+open logs its path (live or paused, and why), in fbdev and kms.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 9312864..7d3f9ac 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -328,6 +328,12 @@ add_executable(bananads-layout-test tests/layout_test.cpp src/ds_layout.cpp)
+ target_include_directories(bananads-layout-test PRIVATE src)
+ add_test(NAME layout COMMAND bananads-layout-test)
+ 
++# The in-game menu's live or paused gate (PARTY-074): with others in the session it is live, solo it stays paused
++# (tests/menu_mode_test.cpp, src/menu_mode.h, header only)
++add_executable(bananads-menu-mode-test tests/menu_mode_test.cpp)
++target_include_directories(bananads-menu-mode-test PRIVATE src)
++add_test(NAME menu-mode COMMAND bananads-menu-mode-test)
++
+ # PIXELADO_DS_BUTTONS (tests/ds_buttons_test.cpp, PA-EMU-012)
+ add_executable(bananads-ds-buttons-test tests/ds_buttons_test.cpp src/ds_buttons.cpp)
+ target_include_directories(bananads-ds-buttons-test PRIVATE src)
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 90a16de..7929095 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -2839,11 +2839,13 @@ void Emu::net_resumed() {
+ 
+ void Emu::update_mp_active() {
+ #ifdef BANANADS_LAN
+-    bool on = false;
++    bool on = false, others = false;
+     if (local_ && nds_) {
+-        const LAN& lan = static_cast<const LAN&>(MPInterface::Get());
++        LAN& lan = static_cast<LAN&>(MPInterface::Get());
+         on = lan.GetMPActiveBitmask() != 0 || (lan.GetOtherPlayersBitmask() != 0 && nds_->Wifi.InMPMode());
++        others = lan.GetNumPlayers() > 1 || lan.GetOtherPlayersBitmask() != 0;
+     }
++    others_in_session_.store(others, std::memory_order_relaxed);
+     if (on != mp_active_.load(std::memory_order_relaxed)) {
+         mp_active_.store(on, std::memory_order_relaxed);
+         Log(LogLevel::Info, "[wifi] local wireless game %s\n", on ? "on: the menu's Save, Load and Restart are off"
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 5e6f4fe..33afd02 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -153,6 +153,9 @@ public:
+     // player connected while the game's Wi-Fi is in a multiplayer mode). Updated on the emulator's thread after
+     // each frame and each service_net; any thread may ask (the menu turns Save, Load and Restart off)
+     bool mp_active() const { return mp_active_.load(std::memory_order_relaxed); }
++    // PARTY-074: other players are in the local wireless session (LAN's players, not only the game's MP mode). Cached
++    // with mp_active on the emulator's thread; any thread may ask. The in-game menu is live with them (menu_mode.h)
++    bool session_has_others() const { return others_in_session_.load(std::memory_order_relaxed); }
+ 
+     // ---- the room's pause (wifi.local, Pixelado): a player whose menu is open pauses the game for everyone ----
+     // room_hold_set: our menu opened or closed (any thread; told to the room by the emulator's thread, at a frame's
+@@ -328,6 +331,7 @@ private:
+     bool shut_ = false;  // shutdown() done
+     bool local_ = false;
+     std::atomic<bool> mp_active_{false};
++    std::atomic<bool> others_in_session_{false};   // (session_has_others)
+     std::atomic<bool> my_hold_{false};
+     std::atomic<long long> paused_us_{0};
+     std::atomic<int> hold_others_{0};
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index b7d795a..e14088a 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -57,6 +57,7 @@
+ #include "partyctl.h"
+ #include "ds_buttons.h"
+ #include "ds_layout.h"
++#include "menu_mode.h"
+ #include "ffspeed.h"
+ #include "lan_transport.h"
+ #include "stylus.h"
+@@ -722,6 +723,7 @@ struct FbFrontend {
+     std::vector<uint32_t> menu_buf[2];   // the in-game menu's panel buffers (fb size each)
+     bool ceded = false;                  // Party has the screen: do not present
+     bool quit = false, nosave = false;   // the menu asked to quit
++    bool menu_hold = true;               // the paused menu may hold the room (false with others in the session: PARTY-074)
+     bool party_channel = false;
+     bool gov_started = false;             // cpugov_start ran (fbdev.cpugov=on)          // Party handed us party.fd: watch it (and our parent) in the loop below
+ #ifdef BANANADS_ALSA
+@@ -1294,7 +1296,7 @@ struct FbFrontend {
+             if (f->last_slot >= 0) f->present_slot(f->queue.slots[f->last_slot], false);
+             else f->fb.present(f->shadow.data());
+         }
+-        void hold_set(bool on) override { f->emu.room_hold_set(on); }
++        void hold_set(bool on) override { f->emu.room_hold_set(on && f->menu_hold); }
+         int hold_others(std::string& names) override {
+             const int k = f->emu.room_hold_others();
+             names = k > 0 ? f->emu.room_hold_names() : "";
+@@ -1396,10 +1398,20 @@ struct FbFrontend {
+     void open_menu(int start) {
+         ff_speed = 0;
+         emu.mic().blow(0);
+-        // Live menu (PA-GAME-016): in an active local wireless session our menu does not pause the game. Party draws
+-        // the menu while the emulator keeps running behind it with neutral input and its sound ducked; no hold of
+-        // the room is sent. Solo play (or Party gone) keeps the paused menu below.
+-        if (start >= 0 && emu.mp_active() && party_up()) {
++        // Live menu (PA-GAME-016, PARTY-074): with others in the local wireless session our menu does not pause the
++        // game, whether or not the game is in MP mode now. Party draws the menu while the emulator keeps running
++        // behind it with neutral input and its sound ducked; no hold of the room is sent. Solo play (or Party gone)
++        // keeps the paused menu below.
++        const bool others = emu.session_has_others();
++        const bool mpa = emu.mp_active();
++        const bool pu = start >= 0 && party_up();
++        menu_hold = !others;   // with others the paused menu pauses only here (no room hold)
++        const MenuMode mm = menu_mode(start, pu, others, mpa);
++        if (mm == MenuMode::Live)
++            Log(LogLevel::Info, "[fbdev] menu: live (others=%d mp=%d party=%d)\n", others ? 1 : 0, mpa ? 1 : 0, pu ? 1 : 0);
++        else
++            Log(LogLevel::Info, "[fbdev] menu: paused (%s)\n", menu_mode_reason(start, pu, others, mpa));
++        if (mm == MenuMode::Live) {
+             quit = false;
+             nosave = false;
+             in_keys = 0;
+@@ -1441,7 +1453,7 @@ struct FbFrontend {
+                 nosave = false;
+             }
+         }
+-        if (start >= 0) emu.room_hold_set(true);
++        if (start >= 0) emu.room_hold_set(menu_hold);
+         if (!pause_game()) {
+             emu.room_hold_set(false);
+             Log(LogLevel::Warn, "[fbdev] menu: the game didn't pause within 2 s\n");
+@@ -1456,7 +1468,7 @@ struct FbFrontend {
+         for (bool menu = start >= 0;;) {
+             if (!party_tried && start <= 0 && party_up()) {
+                 party_tried = true;
+-                if (menu) emu.room_hold_set(true);
++                if (menu) emu.room_hold_set(menu_hold);
+                 const PartyMenu r = party_menu(ph, menu);
+                 if (r == PartyMenu::Quit) { party_quit = true; break; }
+                 if (r == PartyMenu::Done) {
+@@ -1469,7 +1481,7 @@ struct FbFrontend {
+                 if (menu) start = 0;
+             }
+             if (menu) {
+-                emu.room_hold_set(true);
++                emu.room_hold_set(menu_hold);
+                 menu_q.clear();
+                 // prime the key state: the chord that opened the menu is still held, and its buttons
+                 // must not reappear in mh_poll as fresh presses (Start would close the menu at once)
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index addadbe..307566e 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -68,6 +68,7 @@
+ #include "cpugov.h"
+ #include "ffspeed.h"
+ #include "frontend.h"
++#include "menu_mode.h"
+ #ifdef BANANADS_GENGIS
+ #include "gengis_renderer.h"
+ #endif
+@@ -1934,6 +1935,7 @@ struct MenuHost {
+     std::deque<bmenu_ev> q;
+     bool quit = false;
+     bool nosave = false;  // the quit is Quit without saving
++    bool hold = true;     // the paused menu may hold the room (false with others in the session: PARTY-074)
+ };
+ 
+ static int menu_key(int code) {
+@@ -2451,7 +2453,7 @@ struct KmsParty : PartyHost {
+     void repaint() override {
+         mh->dp->show_game_modeset();
+     }
+-    void hold_set(bool on) override { mh->emu->room_hold_set(on); }
++    void hold_set(bool on) override { mh->emu->room_hold_set(on && mh->hold); }
+     int hold_others(std::string& names) override {
+         const int k = mh->emu->room_hold_others();
+         names = k > 0 ? mh->emu->room_hold_names() : "";
+@@ -3224,10 +3226,20 @@ int run_kms(Emu& emu, const Config& cfg) {
+     };
+     // start >= 0: our menu (its page); -1: another player's menu holds the room (the wait screen, from which ours opens)
+     auto open_menu = [&](int start) {
+-        // Live menu (PA-GAME-016): in an active local wireless session our menu does not pause the game. Party draws
+-        // the menu while the emulator keeps running behind it with neutral input and its sound ducked; no hold of
+-        // the room is sent. Solo play (or Party gone) keeps the paused menu below.
+-        if (start >= 0 && emu.mp_active() && party_up()) {
++        // Live menu (PA-GAME-016, PARTY-074): with others in the local wireless session our menu does not pause the
++        // game, whether or not the game is in MP mode now. Party draws the menu while the emulator keeps running behind
++        // it with neutral input and its sound ducked; no hold of the room is sent. Solo play (or Party gone) keeps the
++        // paused menu below.
++        const bool others = emu.session_has_others();
++        const bool mpa = emu.mp_active();
++        const bool pu = start >= 0 && party_up();
++        mh.hold = !others;   // with others the paused menu pauses only here (no room hold)
++        const MenuMode mm = menu_mode(start, pu, others, mpa);
++        if (mm == MenuMode::Live)
++            Log(LogLevel::Info, "[kms] menu: live (others=%d mp=%d party=%d)\n", others ? 1 : 0, mpa ? 1 : 0, pu ? 1 : 0);
++        else
++            Log(LogLevel::Info, "[kms] menu: paused (%s)\n", menu_mode_reason(start, pu, others, mpa));
++        if (mm == MenuMode::Live) {
+             mh.quit = false;
+             mh.nosave = false;
+             dp.icon_plane_menu(true);
+@@ -3280,7 +3292,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 mh.nosave = false;
+             }
+         }
+-        if (start >= 0) emu.room_hold_set(true);   // (the room told as the emulator's thread pauses)
++        if (start >= 0) emu.room_hold_set(mh.hold);   // (the room told as the emulator's thread pauses)
+         if (!pause_game()) {
+             emu.room_hold_set(false);
+             Log(LogLevel::Warn, "[kms] menu: the game didn't pause within 2 s\n");
+@@ -3302,7 +3314,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             // doesn't answer, ours below (the main page and the wait screen only: the other pages are ours)
+             if (!party_tried && start <= 0 && party_up()) {
+                 party_tried = true;
+-                if (menu) emu.room_hold_set(true);
++                if (menu) emu.room_hold_set(mh.hold);
+                 const PartyMenu r = party_menu(kp, menu);
+                 if (r == PartyMenu::Quit) { party_quit = true; break; }
+                 if (r == PartyMenu::Done) {
+@@ -3315,7 +3327,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 if (menu) start = 0;
+             }
+             if (menu) {
+-                emu.room_hold_set(true);
++                emu.room_hold_set(mh.hold);
+                 mh.q.clear();
+                 const int ok = bmenu_run(start);
+                 emu.room_hold_set(false);
+diff --git a/bananads/src/menu_mode.h b/bananads/src/menu_mode.h
+new file mode 100644
+index 0000000..7c62580
+--- /dev/null
++++ b/bananads/src/menu_mode.h
+@@ -0,0 +1,24 @@
++// The in-game menu's mode (PARTY-074): live or paused. Pure, so the frontends and tests/menu_mode_test.cpp share it.
++#pragma once
++
++namespace bananads {
++
++enum class MenuMode { Paused, Live };
++
++// start >= 0: our menu (-1: another player's menu holds the room, the wait screen, always paused); party_up: Pixelado
++// Party runs us and answers; others: other players are in the local wireless session or the room (whether or not the
++// game is in MP mode now); mp_active: the game is in a local wireless game now. Live: Party draws the menu while the
++// game goes on, and no hold of the room is sent. Solo play, or Party gone, keeps the paused menu.
++inline MenuMode menu_mode(int start, bool party_up, bool others, bool mp_active) {
++    return (start >= 0 && party_up && (others || mp_active)) ? MenuMode::Live : MenuMode::Paused;
++}
++
++// why the menu is paused (for the log): "not ours", "party down", "solo"; "live" when it is live
++inline const char* menu_mode_reason(int start, bool party_up, bool others, bool mp_active) {
++    if (start < 0) return "not ours";
++    if (!party_up) return "party down";
++    if (!others && !mp_active) return "solo";
++    return "live";
++}
++
++}  // namespace bananads
+diff --git a/bananads/tests/menu_mode_test.cpp b/bananads/tests/menu_mode_test.cpp
+new file mode 100644
+index 0000000..6db6ef7
+--- /dev/null
++++ b/bananads/tests/menu_mode_test.cpp
+@@ -0,0 +1,35 @@
++// The in-game menu's gate (PARTY-074): live with others in the session, paused when solo or without Party
++// (tests/menu_mode_test.cpp, src/menu_mode.h)
++#include "menu_mode.h"
++
++#include <cstdio>
++#include <string>
++
++using namespace bananads;
++static int fails;
++#define CHECK(c) do { if (!(c)) { fails++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++int main() {
++    // others in the session, the game not in MP mode now (menus before a race, between races): live, no hold
++    CHECK(menu_mode(0, true, true, false) == MenuMode::Live);
++    CHECK(menu_mode(0, true, true, true) == MenuMode::Live);
++    // the game in MP mode with nobody else connected: live, as before
++    CHECK(menu_mode(0, true, false, true) == MenuMode::Live);
++    // solo play keeps the paused menu
++    CHECK(menu_mode(0, true, false, false) == MenuMode::Paused);
++    // Party down: paused, even with others
++    CHECK(menu_mode(0, false, true, true) == MenuMode::Paused);
++    CHECK(menu_mode(0, false, false, false) == MenuMode::Paused);
++    // start < 0 (another player's menu, the wait screen): paused, as today
++    CHECK(menu_mode(-1, true, true, true) == MenuMode::Paused);
++    CHECK(menu_mode(-1, true, true, false) == MenuMode::Paused);
++
++    CHECK(std::string(menu_mode_reason(0, true, true, false)) == "live");
++    CHECK(std::string(menu_mode_reason(0, true, false, false)) == "solo");
++    CHECK(std::string(menu_mode_reason(0, false, true, false)) == "party down");
++    CHECK(std::string(menu_mode_reason(-1, true, true, true)) == "not ours");
++
++    if (fails) { std::fprintf(stderr, "%d failure(s)\n", fails); return 1; }
++    std::printf("menu_mode: ok\n");
++    return 0;
++}
