@@ -31,9 +31,11 @@ $(OUT)/test_toast: tests/test_toast.c $(SRC) include/pixelado/*.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ tests/test_toast.c $(SRC) $(LDLIBS)
 
-# the brand's font baked again (needs freetype: freetype-config); the table is committed
+# the HUD's font baked again from Pixelify Sans Medium (needs freetype: freetype-config); the table is committed.
+# The font is not in this repository: make hud-font FONT=/path/to/PixelifySans-Medium.ttf
+FONT ?=
 hud-font:
-	sh tools/gen_hud_font.sh
+	sh tools/gen_hud_font.sh $(FONT)
 
 clean:
 	rm -rf $(OUT)
