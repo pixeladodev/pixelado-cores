@@ -1,0 +1,312 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: a direction held before the divider hold stays with the game (PA-GAME-023)
+
+Tapping the swap button while steering must neither stop the steering nor lose the swap: only a direction
+pressed during the hold moves the divider. A direction still down at the end of a hold is ignored until
+released on the d-pad keys too, not only on the hat and the stick.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index c109ad2..8a585f8 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -703,6 +703,7 @@ struct FbFrontend {
+ 
+     int layout = LAY_SIDE;  // (Stream's order; side by side by default)
+     SplitHold split_hold;   // (PA-GAME-023) the side-by-side divider (fbdev.split, Party's screen.split) and its hold
++    HoldDirs split_dirs;    // the directions the hold may use (one held since before it stays the game's)
+     static constexpr uint32_t kDirKeys = KeyUp | KeyDown | KeyLeft | KeyRight;
+     bool swapped = false;
+     std::string menu_how = "startselect";
+@@ -1067,12 +1068,15 @@ struct FbFrontend {
+     // it is released, and Party hears the divider once if it moved during the hold.
+     void split_ended(const SplitHold::Out& o) {
+         if (!o.ended) return;
+-        const int codes[] = {HeldCode::kHatLeft, HeldCode::kHatRight, HeldCode::kHatUp, HeldCode::kHatDown,
+-                             HeldCode::kStickLeft, HeldCode::kStickRight, HeldCode::kStickUp, HeldCode::kStickDown};
++        const struct { int code; uint32_t key; } dirs[] = {
++            {HeldCode::kHatLeft, KeyLeft}, {HeldCode::kHatRight, KeyRight}, {HeldCode::kHatUp, KeyUp}, {HeldCode::kHatDown, KeyDown},
++            {HeldCode::kStickLeft, KeyLeft}, {HeldCode::kStickRight, KeyRight}, {HeldCode::kStickUp, KeyUp}, {HeldCode::kStickDown, KeyDown},
++            {BTN_DPAD_LEFT, KeyLeft}, {BTN_DPAD_RIGHT, KeyRight}, {BTN_DPAD_UP, KeyUp}, {BTN_DPAD_DOWN, KeyDown},
++            {KEY_LEFT, KeyLeft}, {KEY_RIGHT, KeyRight}, {KEY_UP, KeyUp}, {KEY_DOWN, KeyDown}};
+         for (size_t i = 0; i < input.devs.size(); i++) {
+             const Pressed p = input.pressed_of(input.devs[i]);
+-            for (int c : codes)
+-                if (p[c]) input.held.hold((int)i, c);
++            for (const auto& d : dirs)
++                if (p[d.code] && !(split_dirs.game() & d.key)) input.held.hold((int)i, d.code);
+         }
+         if (o.moved) {
+             Log(LogLevel::Info, "[fbdev] divider %d (side by side, kept)\n", split_hold.split());
+@@ -1080,9 +1084,10 @@ struct FbFrontend {
+         }
+     }
+     void split_tick(long long now, bool swap_down) {
+-        const uint32_t dk = input.ds_keys(true);
+-        const SplitHold::Out o = split_hold.tick(now, swap_down, (dk & KeyLeft) != 0, (dk & KeyRight) != 0,
+-                                                 (dk & (KeyUp | KeyDown)) != 0);
++        const uint32_t down = input.ds_keys(true) & kDirKeys;
++        if (!split_hold.active()) split_dirs.begin(down);
++        const uint32_t dk = split_dirs.fresh(down);
++        const SplitHold::Out o = split_hold.tick(now, swap_down, (dk & KeyLeft) != 0, (dk & KeyRight) != 0);
+         if (o.changed) Log(LogLevel::Info, "[fbdev] divider %d (side by side)\n", split_hold.split());
+         if (o.swap) {
+             swapped = !swapped;
+@@ -1852,7 +1857,7 @@ struct FbFrontend {
+                     if (btn_job[i] == BJ_SWAP && (bm & (1u << i))) swap_down = true;
+                 if (layout == LAY_SIDE) split_tick(now, swap_down);
+                 else split_cancel();
+-                in_keys = ds_keys_eff(true) & (split_hold.active() ? ~kDirKeys : ~0u);
++                in_keys = ds_keys_eff(true) & (split_hold.active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
+                 bool blow_now = false;
+                 for (int i = 0; i < DSB_COUNT; i++) {
+                     if (btn_job[i] == BJ_BLOW && (bm & (1u << i))) blow_now = true;
+@@ -1887,9 +1892,10 @@ struct FbFrontend {
+             // the virtual stylus: the chosen stick moves it over the DS touch screen (or right stick / off), and the
+             // touch button presses the touch while held (drag works while held)
+             if (stylus_on) {
+-                // (PA-GAME-023: the stick does not move the stylus while the divider is held)
+-                const float sx = split_hold.active() ? 0.0f : stylus_stick == StylusStick::Left ? input.lstick_raw_x : input.rstick_raw_x;
+-                const float sy = split_hold.active() ? 0.0f : stylus_stick == StylusStick::Left ? input.lstick_raw_y : input.rstick_raw_y;
++                // (PA-GAME-023: the stick does not move the stylus while the divider is held, unless it was moving it before)
++                const bool split_stick = split_hold.active() && !split_dirs.game();
++                const float sx = split_stick ? 0.0f : stylus_stick == StylusStick::Left ? input.lstick_raw_x : input.rstick_raw_x;
++                const float sy = split_stick ? 0.0f : stylus_stick == StylusStick::Left ? input.lstick_raw_y : input.rstick_raw_y;
+                 stylus_step(stylus, sx, sy, dt, now);
+             }
+             if (input.touch_down) {
+diff --git a/bananads/src/split_hold.h b/bananads/src/split_hold.h
+index 3c6d921..96b6dfa 100644
+--- a/bananads/src/split_hold.h
++++ b/bananads/src/split_hold.h
+@@ -5,11 +5,28 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cstdint>
+ 
+ #include "ds_layout.h"  // kSplitMax
+ 
+ namespace bananads {
+ 
++// The directions a hold may use: those pressed while it lasts. One already down when it began (steering while the
++// swap button is tapped) stays the game's until it is released, and moves nothing.
++class HoldDirs {
++public:
++    void begin(uint32_t down) { game_ = down; }
++    // the directions of |down| that belong to the hold
++    uint32_t fresh(uint32_t down) {
++        game_ &= down;
++        return down & ~game_;
++    }
++    uint32_t game() const { return game_; }
++
++private:
++    uint32_t game_ = 0;
++};
++
+ class SplitHold {
+ public:
+     static constexpr long long kFirstMs = 400, kRepeatMs = 150;
+@@ -27,18 +44,16 @@ public:
+     bool active() const { return active_; }
+ 
+     // one call per frame while the layout is side by side. swap_down: a swap button is down (any of them); left and
+-    // right: those directions are down now; vertical: up or down is down (it does not move the divider, but it counts
+-    // as used, so the release does not swap)
+-    Out tick(long long now, bool swap_down, bool left, bool right, bool vertical) {
++    // right: those directions are down and belong to the hold (HoldDirs)
++    Out tick(long long now, bool swap_down, bool left, bool right) {
+         Out o;
+         if (!active_) {
+             if (!swap_down) return o;
+-            // a direction already down when the hold begins is not a press of the hold: it moves nothing, and it is used
+             active_ = true;
+             start_ = split_;
+-            dir_ = dir_of(left, right);
++            dir_ = 0;
+             next_ = -1;
+-            used_ = left || right || vertical;
++            used_ = false;
+             o.began = true;
+             return o;
+         }
+@@ -49,12 +64,11 @@ public:
+             end();
+             return o;
+         }
+-        if (vertical || left || right) used_ = true;  // any direction, even one that moves nothing, is a use
++        if (left || right) used_ = true;  // even both at once, which move nothing
+         const int want = dir_of(left, right);
+         if (want != dir_) {  // a press (or a release) of a direction
+             dir_ = want;
+             if (want != 0) {
+-                used_ = true;
+                 step(want, o);
+                 next_ = now + kFirstMs;
+             } else {
+diff --git a/bananads/tests/split_hold_test.cpp b/bananads/tests/split_hold_test.cpp
+index f6780bb..31e7ba7 100644
+--- a/bananads/tests/split_hold_test.cpp
++++ b/bananads/tests/split_hold_test.cpp
+@@ -12,110 +12,110 @@ int main() {
+     // a simple tap: no direction, the release swaps and the divider stays
+     {
+         SplitHold h;
+-        CHECK(h.tick(0, true, false, false, false).began);
++        CHECK(h.tick(0, true, false, false).began);
+         CHECK(h.active());
+-        const SplitHold::Out r = h.tick(100, false, false, false, false);
++        const SplitHold::Out r = h.tick(100, false, false, false);
+         CHECK(r.ended && r.swap && !r.moved && !r.changed);
+         CHECK(!h.active() && h.split() == 0);
+     }
+     // one step per press: right grows the left screen (divider right); the release after a direction does not swap
+     {
+         SplitHold h;
+-        h.tick(0, true, false, false, false);
+-        const SplitHold::Out p = h.tick(100, true, false, true, false);
++        h.tick(0, true, false, false);
++        const SplitHold::Out p = h.tick(100, true, false, true);
+         CHECK(p.changed && !p.swap);
+         CHECK(h.split() == 1);
+-        h.tick(120, true, false, false, false);   // released: no repeat, no step
++        h.tick(120, true, false, false);   // released: no repeat, no step
+         CHECK(h.split() == 1);
+-        h.tick(130, true, false, true, false);    // pressed again: one more step
++        h.tick(130, true, false, true);    // pressed again: one more step
+         CHECK(h.split() == 2);
+-        const SplitHold::Out r = h.tick(200, false, false, false, false);
++        const SplitHold::Out r = h.tick(200, false, false, false);
+         CHECK(r.ended && !r.swap && r.moved);
+         CHECK(h.split() == 2 && !h.active());
+     }
+     // left shrinks the left screen
+     {
+         SplitHold h;
+-        h.tick(0, true, false, false, false);
+-        CHECK(h.tick(10, true, true, false, false).changed == true);
++        h.tick(0, true, false, false);
++        CHECK(h.tick(10, true, true, false).changed == true);
+         CHECK(h.split() == -1);
+-        h.tick(20, true, false, false, false);
+-        h.tick(30, true, false, false, false);
++        h.tick(20, true, false, false);
++        h.tick(30, true, false, false);
+         CHECK(h.split() == -1);
+-        h.tick(40, false, false, false, false);
++        h.tick(40, false, false, false);
+     }
+     // held: repeat after 400 ms, then every 150 ms; the clamp at +5 stops it (no change, no repeat past the end)
+     {
+         SplitHold h;
+-        h.tick(0, true, false, false, false);
+-        h.tick(100, true, false, true, false);    // split 1, next at 500
++        h.tick(0, true, false, false);
++        h.tick(100, true, false, true);    // split 1, next at 500
+         CHECK(h.split() == 1);
+-        CHECK(!h.tick(499, true, false, true, false).changed);
+-        CHECK(h.tick(500, true, false, true, false).changed && h.split() == 2);   // next at 650
+-        CHECK(!h.tick(649, true, false, true, false).changed);
+-        CHECK(h.tick(650, true, false, true, false).changed && h.split() == 3);   // next at 800
+-        CHECK(h.tick(800, true, false, true, false).changed && h.split() == 4);   // next at 950
+-        CHECK(h.tick(950, true, false, true, false).changed && h.split() == 5);   // next at 1100
+-        CHECK(!h.tick(1100, true, false, true, false).changed && h.split() == 5); // clamped
+-        CHECK(!h.tick(1300, true, false, true, false).changed && h.split() == 5);
+-        const SplitHold::Out r = h.tick(1400, false, false, false, false);
++        CHECK(!h.tick(499, true, false, true).changed);
++        CHECK(h.tick(500, true, false, true).changed && h.split() == 2);   // next at 650
++        CHECK(!h.tick(649, true, false, true).changed);
++        CHECK(h.tick(650, true, false, true).changed && h.split() == 3);   // next at 800
++        CHECK(h.tick(800, true, false, true).changed && h.split() == 4);   // next at 950
++        CHECK(h.tick(950, true, false, true).changed && h.split() == 5);   // next at 1100
++        CHECK(!h.tick(1100, true, false, true).changed && h.split() == 5); // clamped
++        CHECK(!h.tick(1300, true, false, true).changed && h.split() == 5);
++        const SplitHold::Out r = h.tick(1400, false, false, false);
+         CHECK(r.ended && !r.swap && r.moved);
+     }
+     // held left at the ends: -5 and no further
+     {
+         SplitHold h;
+-        h.tick(0, true, false, false, false);
++        h.tick(0, true, false, false);
+         long long t = 0;
+-        h.tick(t, true, true, false, false);
+-        for (int i = 0; i < 20; i++) { t += 150; h.tick(t, true, true, false, false); }
++        h.tick(t, true, true, false);
++        for (int i = 0; i < 20; i++) { t += 150; h.tick(t, true, true, false); }
+         CHECK(h.split() == -5);
+-        h.tick(t + 10, false, false, false, false);
++        h.tick(t + 10, false, false, false);
+     }
+     // a direction pressed at both sides moves nothing, and it is a use: no swap on release
+     {
+         SplitHold h;
+-        h.tick(0, true, false, false, false);
+-        CHECK(!h.tick(10, true, true, true, false).changed);
++        h.tick(0, true, false, false);
++        CHECK(!h.tick(10, true, true, true).changed);
+         CHECK(h.split() == 0);
+-        const SplitHold::Out r = h.tick(20, false, false, false, false);
++        const SplitHold::Out r = h.tick(20, false, false, false);
+         CHECK(r.ended && !r.swap && !r.moved);
+     }
+-    // up or down during the hold: used (no swap), the divider does not move
++    // steering when the button is tapped: the direction stays the game's, and the tap still swaps
+     {
++        HoldDirs d;
+         SplitHold h;
+-        h.tick(0, true, false, false, false);
+-        CHECK(!h.tick(10, true, false, false, true).changed);
+-        const SplitHold::Out r = h.tick(20, false, false, false, false);
+-        CHECK(!r.swap && !r.moved && h.split() == 0);
++        d.begin(1);
++        CHECK(h.tick(0, true, false, false).began);
++        CHECK(d.fresh(1) == 0 && d.game() == 1);
++        CHECK(!h.tick(50, true, d.fresh(1) & 1, false).changed);
++        const SplitHold::Out r = h.tick(100, false, false, false);
++        CHECK(r.swap && !r.moved && h.split() == 0);
+     }
+-    // a direction already down when the hold begins moves nothing and is used; a new press after its release steps
++    // let go and pressed again during the hold it is the hold's; another direction is from its first press
+     {
+-        SplitHold h;
+-        CHECK(h.tick(0, true, true, false, false).began);
+-        CHECK(h.split() == 0);
+-        CHECK(!h.tick(100, true, true, false, false).changed);   // still held: no repeat
+-        CHECK(!h.tick(200, true, false, false, false).changed);  // released
+-        CHECK(h.tick(300, true, true, false, false).changed && h.split() == -1);
+-        const SplitHold::Out r = h.tick(400, false, false, false, false);
+-        CHECK(!r.swap && r.moved);
++        HoldDirs d;
++        d.begin(1);
++        CHECK(d.fresh(1 | 2) == 2);
++        CHECK(d.fresh(0) == 0);
++        CHECK(d.fresh(1) == 1 && d.game() == 0);
+     }
+     // a menu's cancel ends the hold without a swap; the divider keeps what it moved; a new hold starts from it
+     {
+         SplitHold h;
+-        h.tick(0, true, false, false, false);
+-        h.tick(10, true, false, true, false);     // split 1
++        h.tick(0, true, false, false);
++        h.tick(10, true, false, true);     // split 1
+         const SplitHold::Out c = h.cancel();
+         CHECK(c.ended && !c.swap && c.moved);
+         CHECK(!h.active() && h.split() == 1);
+         CHECK(!h.cancel().ended);                 // nothing to cancel now
+-        CHECK(h.tick(20, true, false, false, false).began);
+-        const SplitHold::Out r = h.tick(30, false, false, false, false);
++        CHECK(h.tick(20, true, false, false).began);
++        const SplitHold::Out r = h.tick(30, false, false, false);
+         CHECK(r.swap && !r.moved);                // a tap again
+     }
+     // a cancel with nothing moved says so (no Party message for it)
+     {
+         SplitHold h;
+-        h.tick(0, true, false, false, false);
++        h.tick(0, true, false, false);
+         const SplitHold::Out c = h.cancel();
+         CHECK(c.ended && !c.moved && !c.swap);
+     }
