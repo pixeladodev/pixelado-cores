@@ -1,0 +1,439 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: a button can have several jobs (PA-EMU-017)
+
+PIXELADO_DS_BUTTONS and ds.buttons take a list per button ("l2=swap+ff"): swap, ff, blow, touch and cycle can share
+one, and a press does all of them. On fbdev a button with both Swap and Cycle swaps on the press in every layout,
+because the change of layout ends the hold that would have swapped on its release; the other pairs keep the hold.
+The KMS menu's list of buttons has a line for each job, Touch included (it was read past the end of the names).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/ds_buttons.cpp b/bananads/src/ds_buttons.cpp
+index 8fd947f..8c1686e 100644
+--- a/bananads/src/ds_buttons.cpp
++++ b/bananads/src/ds_buttons.cpp
+@@ -16,35 +16,19 @@ const char* ds_buttons_name(DsButtonId id) {
+     }
+ }
+ 
+-const char* ds_buttons_action_name(DsButtonAction a) {
+-    switch (a) {
+-        case DSB_CYCLE: return "cycle";
+-        case DSB_MENU: return "menu";
+-        case DSB_L: return "l";
+-        case DSB_R: return "r";
+-        case DSB_SWAP: return "swap";
+-        case DSB_FF: return "ff";
+-        case DSB_BLOW: return "blow";
+-        case DSB_TOUCH: return "touch";
+-        case DSB_NONE: return "none";
+-        default: return "default";
+-    }
+-}
+-
+ namespace {
+ 
+-bool parse_one(DsButtonId id, const std::string& v, DsButtonAction* out) {
+-    if (v.empty()) return false;
+-    if (v == "none") { *out = DSB_NONE; return true; }
+-    if (v == "cycle") { *out = DSB_CYCLE; return true; }
+-    if (v == "menu") { *out = DSB_MENU; return true; }
+-    if (v == "swap") { *out = DSB_SWAP; return true; }
+-    if (v == "ff") { *out = DSB_FF; return true; }
+-    if (v == "blow") { *out = DSB_BLOW; return true; }
+-    if (v == "touch") { *out = DSB_TOUCH; return true; }
+-    if (v == "l" && id == DSB_L2) { *out = DSB_L; return true; }
+-    if (v == "r" && id == DSB_R2) { *out = DSB_R; return true; }
+-    return false;
++struct JobName { const char* name; DsButtonAction job; };
++constexpr JobName kJobs[] = {{"cycle", DSB_CYCLE}, {"menu", DSB_MENU}, {"l", DSB_L},         {"r", DSB_R},       {"swap", DSB_SWAP},
++                             {"ff", DSB_FF},       {"blow", DSB_BLOW}, {"touch", DSB_TOUCH}, {"none", DSB_NONE}};
++
++uint32_t job_of(DsButtonId id, const std::string& v) {
++    for (const JobName& j : kJobs) {
++        if (v != j.name) continue;
++        if ((j.job == DSB_L && id != DSB_L2) || (j.job == DSB_R && id != DSB_R2)) return DSB_DEFAULT;
++        return j.job;
++    }
++    return DSB_DEFAULT;
+ }
+ 
+ std::string trim(const std::string& s) {
+@@ -54,8 +38,33 @@ std::string trim(const std::string& s) {
+     return s.substr(a, b - a);
+ }
+ 
++// one job, or a list of the ones that can share the button; false when nothing in it is valid
++bool parse_jobs(DsButtonId id, const std::string& v, uint32_t* out) {
++    if (v.find('+') == std::string::npos) {
++        const uint32_t j = job_of(id, v);
++        if (j != DSB_DEFAULT) *out = j;
++        return j != DSB_DEFAULT;
++    }
++    uint32_t all = 0;
++    for (size_t at = 0; at <= v.size();) {
++        const size_t plus = v.find('+', at);
++        all |= job_of(id, trim(v.substr(at, plus == std::string::npos ? std::string::npos : plus - at))) & kDsShared;
++        if (plus == std::string::npos) break;
++        at = plus + 1;
++    }
++    if (all) *out = all;
++    return all != 0;
++}
++
+ }  // namespace
+ 
++std::string ds_buttons_action_name(uint32_t jobs) {
++    std::string out;
++    for (const JobName& j : kJobs)
++        if (jobs & j.job) out += (out.empty() ? "" : "+") + std::string(j.name);
++    return out.empty() ? "default" : out;
++}
++
+ DsButtons ds_buttons_merge(const DsButtons& base, const DsButtons& over) {
+     DsButtons out = base;
+     for (int i = 0; i < DSB_COUNT; i++)
+@@ -78,7 +87,7 @@ DsButtons ds_buttons_defaults() {
+ 
+ bool ds_face_touches(const DsButtons& db, DsFaceId id) {
+     bool said = false;
+-    for (const DsButtonAction a : db.act) said |= a != DSB_DEFAULT;
++    for (const uint32_t a : db.act) said |= a != DSB_DEFAULT;
+     for (const DsButtonAction a : db.face) said |= a != DSB_DEFAULT;
+     return (said ? db.face[id] : ds_buttons_defaults().face[id]) == DSB_TOUCH;
+ }
+@@ -106,8 +115,7 @@ DsButtons ds_buttons_parse(const char* env) {
+                 const std::string v = trim(tok.substr(eq + 1));
+                 for (int i = 0; i < DSB_COUNT; i++) {
+                     if (k != ds_buttons_name((DsButtonId)i)) continue;
+-                    DsButtonAction a;
+-                    if (parse_one((DsButtonId)i, v, &a)) out.act[i] = a;
++                    parse_jobs((DsButtonId)i, v, &out.act[i]);
+                     break;
+                 }
+                 for (int i = 0; i < DSF_COUNT; i++) {
+diff --git a/bananads/src/ds_buttons.h b/bananads/src/ds_buttons.h
+index 9c752d1..fcfc87a 100644
+--- a/bananads/src/ds_buttons.h
++++ b/bananads/src/ds_buttons.h
+@@ -4,20 +4,28 @@
+ // stylus while held), menu (the in-game menu), cycle (cycle the screen layouts: fbdev/muOS only; KMS treats it as
+ // none), l (as the DS's L: L2 only), r (as the DS's R: R2 only) and none. The game's own A and X can touch too
+ // (PA-EMU-016): "a=touch", "x=touch" (or none, the game's button and nothing else), and only while the stylus's
+-// cursor is active (FaceTouch below); the same words from an older Party leave them out: A and X are the game's. A missing or invalid entry leaves that button's behaviour as it is without the variable (the
++// cursor is active (FaceTouch below); the same words from an older Party leave them out: A and X are the game's.
++// One button can have several jobs, joined with + ("l2=swap+ff", PA-EMU-017): a press does all of them. Only swap, ff,
++// blow, touch and cycle can share; in a list, menu, l, r, none and unknown words are left out. A missing or invalid entry leaves that button's behaviour as it is without the variable (the
+ // frontends' own defaults or settings), and so does a missing or empty variable.
+ #pragma once
+ 
+ #include <cstdint>
++#include <string>
+ 
+ namespace bananads {
+ 
+ enum DsButtonId { DSB_L2 = 0, DSB_R2, DSB_L3, DSB_R3, DSB_COUNT };  // the buttons a DS game has no use for
+ enum DsFaceId { DSF_A = 0, DSF_X, DSF_COUNT };                       // the game's buttons that can also touch
+-enum DsButtonAction { DSB_DEFAULT = 0, DSB_CYCLE, DSB_MENU, DSB_L, DSB_R, DSB_SWAP, DSB_FF, DSB_BLOW, DSB_TOUCH, DSB_NONE };
++// bits: a button's value is DSB_DEFAULT (not said), one of these, or several of the ones that can share
++enum DsButtonAction : uint32_t {
++    DSB_DEFAULT = 0, DSB_CYCLE = 1, DSB_MENU = 2, DSB_L = 4, DSB_R = 8, DSB_SWAP = 16, DSB_FF = 32, DSB_BLOW = 64,
++    DSB_TOUCH = 128, DSB_NONE = 256
++};
++inline constexpr uint32_t kDsShared = DSB_CYCLE | DSB_SWAP | DSB_FF | DSB_BLOW | DSB_TOUCH;  // the jobs that can share a button
+ 
+ struct DsButtons {
+-    DsButtonAction act[DSB_COUNT] = {DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT};
++    uint32_t act[DSB_COUNT] = {DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT};
+     DsButtonAction face[DSF_COUNT] = {DSB_DEFAULT, DSB_DEFAULT};  // DSB_TOUCH, DSB_NONE or not said
+ };
+ 
+@@ -53,6 +61,6 @@ private:
+ };
+ 
+ const char* ds_buttons_name(DsButtonId id);
+-const char* ds_buttons_action_name(DsButtonAction a);
++std::string ds_buttons_action_name(uint32_t jobs);  // "swap+ff", in the enum's order
+ 
+ }  // namespace bananads
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index d942d2c..77d0d37 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -717,8 +717,8 @@ struct FbFrontend {
+     // L2, R2, L3, R3 jobs (PIXELADO_DS_BUTTONS, PA-EMU-012). The default is the frontend's own (ds_buttons.h, the
+     // defaults): L2 swaps the screens, R2 fast-forwards, L3 blows, R3 cycles the layouts (and fbdev.menu/swap/
+     // layout_button can move menu, swap and layout to another button); a valid entry in PIXELADO_DS_BUTTONS overrides.
+-    enum ButtonJob { BJ_NONE, BJ_CYCLE, BJ_SWAP, BJ_MENU, BJ_L, BJ_R, BJ_FF, BJ_BLOW, BJ_TOUCH };
+-    ButtonJob btn_job[DSB_COUNT] = {BJ_NONE, BJ_NONE, BJ_NONE, BJ_NONE};
++    // A button may have several jobs (PA-EMU-017): bits of DsButtonAction, 0 or DSB_NONE for none.
++    uint32_t btn_job[DSB_COUNT] = {};
+     std::atomic<int> ff_speed{0};         // fast-forward: 0 off, else the speed (2 or 3; 99: as fast as it goes)
+     int ff_default = 2;                   // fast-forward's speed when its button toggles it on
+     bool room_session = false;            // launched by a Party room: fast-forward never works (PA-EMU-012)
+@@ -746,38 +746,25 @@ struct FbFrontend {
+             if (b == "r3") return DSB_R3;
+             return -1;
+         };
+-        const auto job_of = [](DsButtonAction a) -> ButtonJob {
+-            switch (a) {
+-                case DSB_CYCLE: return BJ_CYCLE;
+-                case DSB_SWAP: return BJ_SWAP;
+-                case DSB_FF: return BJ_FF;
+-                case DSB_BLOW: return BJ_BLOW;
+-                case DSB_TOUCH: return BJ_TOUCH;
+-                case DSB_MENU: return BJ_MENU;
+-                case DSB_L: return BJ_L;
+-                case DSB_R: return BJ_R;
+-                default: return BJ_NONE;
+-            }
+-        };
+         // The defaults (ds_buttons.h, product decision 2026-12-23). fbdev.menu/swap/layout_button can move
+         // menu, swap and layout to another button.
+         const DsButtons defs = ds_buttons_defaults();
+-        for (int i = 0; i < DSB_COUNT; i++) btn_job[i] = job_of(defs.act[i]);
+-        const auto set_cfg = [&](const std::string& how, ButtonJob job) {
++        for (int i = 0; i < DSB_COUNT; i++) btn_job[i] = defs.act[i];
++        const auto set_cfg = [&](const std::string& how, DsButtonAction job) {
+             const int i = from_name(how);
+             if (i < 0) return;
+             for (int b = 0; b < DSB_COUNT; b++)
+-                if (btn_job[b] == job) btn_job[b] = BJ_NONE;
++                if (btn_job[b] == job) btn_job[b] = DSB_NONE;
+             btn_job[i] = job;
+         };
+-        set_cfg(menu_how, BJ_MENU);
+-        set_cfg(swap_how, BJ_SWAP);
+-        set_cfg(layout_how, BJ_CYCLE);
++        set_cfg(menu_how, DSB_MENU);
++        set_cfg(swap_how, DSB_SWAP);
++        set_cfg(layout_how, DSB_CYCLE);
+         for (int i = 0; i < DSB_COUNT; i++) {
+             if (db.act[i] == DSB_DEFAULT) continue;
+-            btn_job[i] = job_of(db.act[i]);
++            btn_job[i] = db.act[i];
+             Log(LogLevel::Info, "[fbdev] %s: %s (PIXELADO_DS_BUTTONS)\n", ds_buttons_name((DsButtonId)i),
+-                ds_buttons_action_name(db.act[i]));
++                ds_buttons_action_name(db.act[i]).c_str());
+         }
+     }
+     bool btn_down(int i) const { return input.down(btn_code(i)); }
+@@ -785,15 +772,15 @@ struct FbFrontend {
+         if (input.down(BTN_MODE)) return true;
+         if (menu_how != "l3" && input.down(BTN_START) && input.down(BTN_SELECT)) return true;
+         for (int i = 0; i < DSB_COUNT; i++)
+-            if (btn_job[i] == BJ_MENU && btn_down(i)) return true;
++            if ((btn_job[i] & DSB_MENU) && btn_down(i)) return true;
+         return false;
+     }
+     uint32_t ds_keys_eff(bool game = false) const {
+         uint32_t k = input.ds_keys(!(game && stylus_stick == StylusStick::Left));
+         for (int i = 0; i < DSB_COUNT; i++) {
+             if (!btn_down(i)) continue;
+-            if (btn_job[i] == BJ_L) k |= KeyL;
+-            else if (btn_job[i] == BJ_R) k |= KeyR;
++            if (btn_job[i] & DSB_L) k |= KeyL;
++            else if (btn_job[i] & DSB_R) k |= KeyR;
+         }
+         return k;
+     }
+@@ -804,7 +791,7 @@ struct FbFrontend {
+     }
+     bool touch_button_down() const {
+         for (int i = 0; i < DSB_COUNT; i++)
+-            if (btn_job[i] == BJ_TOUCH && btn_down(i)) return true;
++            if ((btn_job[i] & DSB_TOUCH) && btn_down(i)) return true;
+         return false;
+     }
+     long stats_every = 0;
+@@ -1929,24 +1916,28 @@ struct FbFrontend {
+                 const unsigned bm = btn_mask();
+                 bool swap_down = false;
+                 for (int i = 0; i < DSB_COUNT; i++)
+-                    if (btn_job[i] == BJ_SWAP && (bm & (1u << i))) swap_down = true;
++                    if ((btn_job[i] & DSB_SWAP) && (bm & (1u << i))) swap_down = true;
+                 holds_tick(now, swap_down);
+                 // (the cursor as the player last saw it: a press on it is a touch, any other is the game's)
+                 const bool cursor = stylus_on && stylus_visible(stylus, now);
+                 in_keys = face_touch.step(ds_keys_eff(true), face_mask, cursor) & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
+                 bool blow_now = false;
+                 for (int i = 0; i < DSB_COUNT; i++) {
+-                    if (btn_job[i] == BJ_BLOW && (bm & (1u << i))) blow_now = true;
++                    if ((btn_job[i] & DSB_BLOW) && (bm & (1u << i))) blow_now = true;
+                     if (!(bm & (1u << i)) || (prev_btns & (1u << i))) continue;
+-                    if (btn_job[i] == BJ_SWAP) {
+-                        if (layout == LAY_SINGLE) {   // (the holds swap on their release, in holds_tick)
++                    // every job of the button (PA-EMU-017). With Cycle on the same button the swap is the press's in every
++                    // layout: the change of layout ends the hold that would have swapped on its release
++                    if (btn_job[i] & DSB_SWAP) {
++                        if (layout == LAY_SINGLE || (btn_job[i] & DSB_CYCLE)) {   // (the holds swap on their release, in holds_tick)
+                             swapped = !swapped;
+                             Log(LogLevel::Info, "[fbdev] screens swapped (%s first)\n", swapped ? "bottom" : "top");
+                         }
+-                    } else if (btn_job[i] == BJ_CYCLE) {
++                    }
++                    if (btn_job[i] & DSB_CYCLE) {
+                         set_layout(layout_next(layout, pip_hold.corner()));
+                         Log(LogLevel::Info, "[fbdev] layout %s\n", kLayoutNames[layout]);
+-                    } else if (btn_job[i] == BJ_FF) {
++                    }
++                    if (btn_job[i] & DSB_FF) {
+                         if (ff_blocked()) ff_speed = 0;
+                         else ff_speed = ff_speed.load(std::memory_order_relaxed) ? 0 : ff_default;
+                     }
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index b608b51..6ac5326 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -1735,6 +1735,8 @@ static const struct { const char* name; int code, kb, def; } pad_buttons[P_COUNT
+     {"down", BTN_DPAD_DOWN, KEY_DOWN, 7}, {"left", BTN_DPAD_LEFT, KEY_LEFT, 5}, {"right", BTN_DPAD_RIGHT, KEY_RIGHT, 4},
+     {"l2", BTN_TL2, 0, PAD_SWAP}, {"r2", BTN_TR2, 0, PAD_FF}, {"l3", BTN_THUMBL, 0, PAD_BLOW}, {"r3", BTN_THUMBR, 0, PAD_NONE}};  // (the RG DS Plus has no R3)
+ static int g_pad[P_COUNT];  // each button's job (pad_init)
++static uint32_t g_pad_more[P_COUNT];  // the other jobs on the same button (PA-EMU-017): bits of job - PAD_MENU
++static bool pad_has(int p, int job) { return g_pad[p] == job || (g_pad_more[p] >> (job - PAD_MENU) & 1); }
+ static DsButtons g_ds_env;  // PIXELADO_DS_BUTTONS, then as Party's in-game menu changes it (ds.buttons)
+ static StylusStick g_kms_stylus = StylusStick::Off;  // PIXELADO_DS_STYLUS, then Party's in-game menu (ds.stylus)
+ static void pad_ds_apply(const DsButtons& db);
+@@ -1771,23 +1773,24 @@ static void pad_ds_apply(const DsButtons& db) {
+     g_face_mask = (ds_face_touches(db, DSF_A) ? KeyA : 0) | (ds_face_touches(db, DSF_X) ? KeyX : 0);
+     static const int idx[DSB_COUNT] = {P_L2, P_R2, P_L3, P_R3};
+     for (int i = 0; i < DSB_COUNT; i++) {
+-        int t = -1;
+-        switch (db.act[i]) {
+-            case DSB_CYCLE: t = PAD_NONE; break;
+-            case DSB_SWAP: t = PAD_SWAP; break;
+-            case DSB_FF: t = PAD_FF; break;
+-            case DSB_BLOW: t = PAD_BLOW; break;
+-            case DSB_TOUCH: t = PAD_TOUCH; break;
+-            case DSB_MENU: t = PAD_MENU; break;
+-            case DSB_L: t = 9; break;   // pad_ds_names: l
+-            case DSB_R: t = 8; break;   // pad_ds_names: r
+-            case DSB_NONE: t = PAD_NONE; break;
+-            default: break;
+-        }
+-        if (t < 0) continue;
+-        g_pad[idx[i]] = t;
++        const uint32_t jobs = db.act[i];
++        if (jobs == DSB_DEFAULT) continue;
++        // the first job is the button's own; the ones that share it (PA-EMU-017) go in g_pad_more
++        static const struct { uint32_t job; int t; } table[] = {{DSB_MENU, PAD_MENU}, {DSB_L, 9 /* pad_ds_names: l */},
++                                                                {DSB_R, 8 /* r */},   {DSB_SWAP, PAD_SWAP},
++                                                                {DSB_FF, PAD_FF},     {DSB_BLOW, PAD_BLOW},
++                                                                {DSB_TOUCH, PAD_TOUCH}};
++        int first = PAD_NONE;  // (none, or only cycle: KMS has no layouts)
++        uint32_t more = 0;
++        for (const auto& e : table) {
++            if (!(jobs & e.job)) continue;
++            if (first == PAD_NONE) first = e.t;
++            else more |= 1u << (e.t - PAD_MENU);
++        }
++        g_pad[idx[i]] = first;
++        g_pad_more[idx[i]] = more;
+         Log(LogLevel::Info, "[input] %s: %s (PIXELADO_DS_BUTTONS)\n", ds_buttons_name((DsButtonId)i),
+-            ds_buttons_action_name(db.act[i]));
++            ds_buttons_action_name(jobs).c_str());
+     }
+ }
+ // the left stick as the d-pad: past half its throw radially, split into eight 45-degree octants (tan 22.5 deg ~
+@@ -2020,13 +2023,15 @@ static int mh_hotkey(void*, int i, const char** keys, const char** what) {
+     static const char* const label[P_COUNT] = {"A", "B", "X", "Y", "L", "R", "START", "SELECT", "UP", "DOWN", "LEFT",
+                                                "RIGHT", "L2", "R2", "L3", "R3"};
+     static const char* const job[] = {"This menu", "Swap the screens", "Save state (slot 1)", "Load state (slot 1)",
+-                                      "Fast-forward on / off", "Fast-forward (held)", "Screenshot", "Blow on the mic (held)"};
++                                      "Fast-forward on / off", "Fast-forward (held)", "Screenshot", "Blow on the mic (held)",
++                                      "Touch at the stylus (held)"};
+     for (int b = 0, at = n; b < P_COUNT; b++)
+-        if (g_pad[b] >= PAD_MENU && g_pad[b] < PAD_NONE && at++ == i) {
+-            *keys = label[b];
+-            *what = job[g_pad[b] - PAD_MENU];
+-            return 1;
+-        }
++        for (int j = PAD_MENU; j < PAD_NONE; j++)  // (a shared button: a line for each of its jobs)
++            if (pad_has(b, j) && at++ == i) {
++                *keys = label[b];
++                *what = job[j - PAD_MENU];
++                return 1;
++            }
+     return 0;
+ }
+ 
+@@ -3446,17 +3451,8 @@ int run_kms(Emu& emu, const Config& cfg) {
+         }
+         pcv.notify_all();
+     };
+-    // a pad button pressed or let go (P_*): the DS's buttons it stands for, or its job (input.<button>, pad_init)
+-    auto pad_set = [&](int p, bool down) {
+-        if (((pad_down >> p) & 1) == (down ? 1u : 0u)) return;
+-        pad_down ^= 1u << p;
+-        const int t = g_pad[p];
+-        if (t < 12) {
+-            keys = 0;
+-            for (int q = 0; q < P_COUNT; q++)
+-                if ((pad_down >> q & 1) && g_pad[q] < 12) keys |= 1u << g_pad[q];
+-            return;
+-        }
++    // one job of BananaDS's own (PAD_*), its button pressed or let go
++    auto pad_job = [&](int t, bool down) {
+         switch (t) {
+             case PAD_MENU:  // (opens on release: nothing of it reaches the game)
+                 if (!menu_on) break;
+@@ -3483,6 +3479,22 @@ int run_kms(Emu& emu, const Config& cfg) {
+             default: break;
+         }
+     };
++    // a pad button pressed or let go (P_*): the DS's buttons it stands for, or its jobs (input.<button>, pad_init)
++    auto pad_set = [&](int p, bool down) {
++        if (((pad_down >> p) & 1) == (down ? 1u : 0u)) return;
++        pad_down ^= 1u << p;
++        const int t = g_pad[p];
++        if (t < 12) {
++            keys = 0;
++            for (int q = 0; q < P_COUNT; q++)
++                if ((pad_down >> q & 1) && g_pad[q] < 12) keys |= 1u << g_pad[q];
++            return;
++        }
++        const uint32_t more = g_pad_more[p];  // (every job of a shared button, PA-EMU-017)
++        pad_job(t, down);
++        for (int j = PAD_MENU; j < PAD_NONE; j++)
++            if (more >> (j - PAD_MENU) & 1) pad_job(j, down);
++    };
+     std::vector<pollfd> pfd;
+     long shown_mark = 0, made_mark = 0, drop_mark = 0, rep_mark = 0;
+     long long since = now_us();
+@@ -3712,7 +3724,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             }
+             bool touch_btn = false;
+             for (int p = 0; p < P_COUNT; p++)
+-                if (g_pad[p] == PAD_TOUCH && (pad_down & (1u << p))) touch_btn = true;
++                if (pad_has(p, PAD_TOUCH) && (pad_down & (1u << p))) touch_btn = true;
+             bool real_touch = false;
+             for (const auto& d : devs)
+                 if (d.touch && d.panel == (dp.swapped ? 0 : 1) && d.down) real_touch = true;
+diff --git a/bananads/tests/ds_buttons_test.cpp b/bananads/tests/ds_buttons_test.cpp
+index a9654c6..d6f371f 100644
+--- a/bananads/tests/ds_buttons_test.cpp
++++ b/bananads/tests/ds_buttons_test.cpp
+@@ -55,6 +55,23 @@ int main() {
+         CHECK(ds_buttons_parse("l2=none,l2=cycle").act[DSB_L2] == DSB_CYCLE);
+         CHECK(ds_buttons_parse("l2=none,l2=bad").act[DSB_L2] == DSB_NONE);
+     }
++    // several jobs on one button (PA-EMU-017): all of them, in any order; what cannot share is left out of a list
++    {
++        const DsButtons b = ds_buttons_parse("l2=swap+ff, r2 = blow + touch + cycle ,l3=none,r3=ff");
++        CHECK(b.act[DSB_L2] == (DSB_SWAP | DSB_FF));
++        CHECK(b.act[DSB_R2] == (DSB_BLOW | DSB_TOUCH | DSB_CYCLE));
++        CHECK(b.act[DSB_L3] == DSB_NONE && b.act[DSB_R3] == DSB_FF);
++        CHECK(ds_buttons_parse("l2=ff+swap").act[DSB_L2] == b.act[DSB_L2]);
++        CHECK(ds_buttons_parse("l2=swap+swap").act[DSB_L2] == DSB_SWAP);
++        CHECK(ds_buttons_parse("l2=menu+swap+none+l+bogus+").act[DSB_L2] == DSB_SWAP);
++        CHECK(ds_buttons_parse("l2=menu+none").act[DSB_L2] == DSB_DEFAULT && ds_buttons_parse("l2=+").act[DSB_L2] == DSB_DEFAULT);
++        CHECK(ds_buttons_parse("l2=blow,l2=bogus+menu").act[DSB_L2] == DSB_BLOW);
++        const DsButtons live = ds_buttons_merge(b, ds_buttons_parse("l2=none,r2=swap,l3=swap+blow"));
++        CHECK(live.act[DSB_L2] == DSB_NONE && live.act[DSB_R2] == DSB_SWAP && live.act[DSB_L3] == (DSB_SWAP | DSB_BLOW) && live.act[DSB_R3] == DSB_FF);
++        CHECK(ds_buttons_action_name(DSB_SWAP | DSB_FF) == "swap+ff" && ds_buttons_action_name(DSB_NONE) == "none" &&
++              ds_buttons_action_name(DSB_DEFAULT) == "default");
++        CHECK(!ds_face_touches(ds_buttons_parse("l2=swap+touch"), DSF_A));
++    }
+     // the defaults, Party's own (product decision 2026-12-23): L2 swap, R2 fast-forward, L3 blow, R3 cycle, A touch
+     {
+         const DsButtons d = ds_buttons_defaults();
