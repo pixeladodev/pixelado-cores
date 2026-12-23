@@ -17,6 +17,7 @@ sh "$R/retro/tests/loopback.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FA
 sh "$R/retro/tests/scale.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|scale)' || fail=1
 sh "$R/retro/tests/pace.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|pace)' || fail=1
 python3 "$R/retro/tests/party_room.py" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|party_room)' || fail=1
+sh "$R/retro/tests/link_query.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|link_query)' || fail=1
 
 echo "=== gpSP, built as on the handhelds (arm64 recompiler), and pixelado-core-gpsp"
 sh "$R/cores/gba/gpsp/build/fetch-sources.sh" "$T/gpsp" >/dev/null
@@ -41,7 +42,7 @@ chr() { od -An -c -j"$2" -N1 "$1" | tr -d ' '; }
 
 echo "=== pixelado-core-gpsp, the muOS build (FBDEV + MUOS: muOS-Keys order, no KMS)"
 make -s -C "$R/retro" SYS=gba NAME=gpsp-muos CORE_LIB="$T/core/libgpsp.a" VERSION=test OUT="$T/bin-muos" \
-    DEFAULT_OPTIONS="gpsp_sound_rate=32768" LDFLAGS="-static-libgcc" KMS=0 ALSA=1 EVDEV=1 FBDEV=1 MUOS=1 \
+    DEFAULT_OPTIONS="gpsp_sound_rate=32768" LDFLAGS="-static-libgcc" KMS=0 ALSA=1 EVDEV=1 FBDEV=1 MUOS=1 PX_CORE=gpsp \
     > "$T/bin-muos.log" 2>&1 || { cat "$T/bin-muos.log"; exit 1; }
 MBIN=$T/bin-muos/pixelado-core-gpsp-muos
 check "pixelado-core-gpsp muOS build (FBDEV, MUOS, ALSA and evdev in)" '[ -x "$MBIN" ]'
@@ -53,6 +54,15 @@ mrc=0
     --save-dir "$T/muos" --log "$T/muos.log" "$T/linktest.gba" || mrc=$?
 check "muOS build: the ROM boots, draws and exits 0 ($(px "$T/muos.ppm" 320 200))" \
     '[ "$mrc" = 0 ] && [ "$(px "$T/muos.ppm" 320 200)" = "0000ff" ]'
+
+# --link-query: the same answers from both builds, the table read from this gpSP source (gba_over.h's FLAGS_SERIAL
+# entries, the Pokemon codes, unknown and bad codes; tests/linkq.py checks the header, the lines, the exit status)
+echo "=== --link-query on the real binaries (both builds)"
+for LB in "$BIN" "$MBIN"; do
+    echo "--- $(basename "$LB")"
+    python3 -I "$R/cores/gba/gpsp/tests/linkq.py" "$LB" "$T/gpsp/gba_over.h" gpsp > "$T/linkq.log" 2>&1 || fail=1
+    cat "$T/linkq.log"
+done
 
 # the ROM on one binary: alone, then two of it linked, the host opening its menu for 6 s once they are
 rom_tests() {

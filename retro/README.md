@@ -83,6 +83,7 @@ pixelado-core-<sys> [options] ROM
   --save-dir DIR  --save-name NAME  --system-dir DIR (the BIOS)  --option key=value (a core option)  --title TEXT
   --scale fit|integer  --set screen.scale=fit|integer  --screen top|bottom  --top CONNECTOR (BANANADS_TOP)  --video fbdev|kms|null  --audio alsa|null  --input evdev|none|script:F
   --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps
+  --link-query CODE [CODE ...]   first argument only: the link mode of each game code, then exit (common/README.md)
 ```
 
 (`--video fbdev` exists in builds with `FBDEV=1`; `PIXELADO_CORE_FB` names the framebuffer device, `/dev/fb0` by default.)
@@ -92,6 +93,6 @@ pixelado-core-<sys> [options] ROM
 ```sh
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a VERSION=0.1.1   # cores/gba/gpsp/build/ does this for the handhelds
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a KMS=0 FBDEV=1 MUOS=1   # the muOS (H700) build
-make -C retro fake test                                           # the loopback test with the fake core (a Mac too)
+make -C retro fake test                                           # the loopback, scale, pace and --link-query tests with the fake core (a Mac too)
 python3 retro/tests/party_room.py retro/build/pixelado-core-fake  # two cores with a scripted Party and room
 ```

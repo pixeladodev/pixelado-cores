@@ -157,4 +157,9 @@ void px_sys_conf_set(const char *key, const char *value);
 int px_sys_opts_tick(int *vol, int *bri);
 void px_sys_sound(int id);
 
+/* ---- link_<sys>.c: the core's answer to --link-query (common/README.md). A 4-character code, [A-Z0-9] checked by
+ * the caller: the link mode gpsp_serial=auto gives a cartridge with it: "none", "rfu", "mul_poke", "mul_aw1" or
+ * "mul_aw2". Prints nothing and changes no state. */
+const char *px_link_mode(const char *code);
+
 #endif
