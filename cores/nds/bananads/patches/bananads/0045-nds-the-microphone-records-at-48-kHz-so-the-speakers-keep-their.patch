@@ -1,0 +1,38 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the microphone records at 48 kHz so the speakers keep their rate on muOS
+
+The H700's codec has one PLL for capture and playback: a 44100 Hz capture left 48 kHz playback running 8% slow. The audio queue filled to its ceiling and the SPU's ring dropped samples (a crackle), then, with the drain, sounded wobbly.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/alsa.cpp b/bananads/src/alsa.cpp
+index 042a67d..bf1db86 100644
+--- a/bananads/src/alsa.cpp
++++ b/bananads/src/alsa.cpp
+@@ -406,11 +406,16 @@ static void out_thread(Alsa* a) {
+     else snd_pcm_close(pcm);
+ }
+ 
++// The capture's rate is the output's. On muOS (H700) the codec's capture and playback share one PLL: opened at
++// 44100 Hz, the microphone left the speakers running at 44.1/48 of their speed (8% slow and low, the queue growing
++// without end). Mic::push resamples from any rate.
++static constexpr unsigned kMicRate = 48000;
++
+ static void in_thread(Alsa* a) {
+     pthread_setname_np(pthread_self(), "bds-mic");
+     // After the output is open (see the top of this file).
+     std::this_thread::sleep_for(std::chrono::milliseconds(300));
+-    snd_pcm_t* pcm = open_pcm(a->in_dev, SND_PCM_STREAM_CAPTURE, 1, 44100, 100000);
++    snd_pcm_t* pcm = open_pcm(a->in_dev, SND_PCM_STREAM_CAPTURE, 1, kMicRate, 100000);
+     if (!pcm) {
+         Log(LogLevel::Warn, "[mic] no microphone; the menu's Blow still works\n");
+         return;
+@@ -455,7 +460,7 @@ static void in_thread(Alsa* a) {
+                 a->in_dev.c_str());
+             told = true;
+         }
+-        a->emu->mic().push(buf.data(), (int)n, 44100);
++        a->emu->mic().push(buf.data(), (int)n, kMicRate);
+     }
+     snd_pcm_close(pcm);
+ }
