@@ -1,0 +1,578 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: buttons still held when the in-game menu closes are ignored until released (PA-GAME-022)
+
+When Pixelado Party has the screen, the frontends do not read their input, so the menu's own
+presses and the closing button were queued and then replayed after the close. On the
+fbdev path the state kept from before the menu was stale, and the next read saw MENU or A
+as newly pressed, so the menu reopened or A reached the game. On the kms path the queued
+presses were processed as they came, including the press that closed the menu.
+
+Both frontends now take the input state from the kernel when a menu closes (fbdev: EVIOCGKEY
+and EVIOCGABS after the queue is read; kms: the queue is read and dropped, the lid and the
+touch state kept, then the keys, hat and left-stick directions and touch still down are
+recorded). Each code still down is ignored by the game and the menu trigger until it is
+released, per device, so one device's release does not free another's. Presses after the
+close pass at once. The mask lives in src/held_mask.h, which has no hardware dependency and
+is covered by tests/held_mask_test.cpp.
+
+Covered exits of open_menu: the live menu's close (Given, Quit, and the poll ending with the
+run flag down) on both frontends, and the paused menu's close (our menu, Party's menu, the
+wait screen and the menu test) at the end of the function. The pause failure returns before
+any menu is shown, so it has nothing to release.
+
+On kms the rest of an event batch read before the close is dropped too: it is older than the state taken there.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 7d3f9ac..c83a6aa 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -334,6 +334,11 @@ add_executable(bananads-menu-mode-test tests/menu_mode_test.cpp)
+ target_include_directories(bananads-menu-mode-test PRIVATE src)
+ add_test(NAME menu-mode COMMAND bananads-menu-mode-test)
+ 
++# The input held until released when a menu closes (PA-GAME-022): tests/held_mask_test.cpp, src/held_mask.h, header only
++add_executable(bananads-held-mask-test tests/held_mask_test.cpp)
++target_include_directories(bananads-held-mask-test PRIVATE src)
++add_test(NAME held-mask COMMAND bananads-held-mask-test)
++
+ # PIXELADO_DS_BUTTONS (tests/ds_buttons_test.cpp, PA-EMU-012)
+ add_executable(bananads-ds-buttons-test tests/ds_buttons_test.cpp src/ds_buttons.cpp)
+ target_include_directories(bananads-ds-buttons-test PRIVATE src)
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index e14088a..f8a3f15 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -58,6 +58,7 @@
+ #include "ds_buttons.h"
+ #include "ds_layout.h"
+ #include "menu_mode.h"
++#include "held_mask.h"
+ #include "ffspeed.h"
+ #include "lan_transport.h"
+ #include "stylus.h"
+@@ -228,6 +229,7 @@ bool bit_on(int fd, int type, int code) {
+ 
+ struct Input {
+     std::vector<Dev> devs;
++    HeldMask held;  // (PA-GAME-022) the codes a menu's close found down: ignored until each is released, per device
+     // merged state, recomputed by read_all()
+     bool btn[KEY_MAX] = {};
+     int hatx = 0, haty = 0;
+@@ -297,7 +299,74 @@ struct Input {
+         return std::clamp((float)(v - center) / half, -1.0f, 1.0f);
+     }
+ 
++    // what each device holds down, as the held mask reads it: keys, hat and left-stick directions (a pad), the touch
++    // (a touchscreen)
++    Pressed pressed_of(const Dev& dv) const {
++        Pressed p;
++        if (dv.touch) {
++            if (dv.tdown || dv.btn[BTN_TOUCH]) p.set(HeldCode::kTouch);
++            return p;
++        }
++        for (int c = 0; c < KEY_MAX; c++)
++            if (dv.btn[c]) p.set(c);
++        if (dv.hatx < 0) p.set(HeldCode::kHatLeft);
++        if (dv.hatx > 0) p.set(HeldCode::kHatRight);
++        if (dv.haty < 0) p.set(HeldCode::kHatUp);
++        if (dv.haty > 0) p.set(HeldCode::kHatDown);
++        if (dv.has_lstick) {
++            const float x = stick_norm(dv.lx, dv.lxc, dv.lxt, 0), y = stick_norm(dv.ly, dv.lyc, dv.lyt, 0);
++            if (x < 0) p.set(HeldCode::kStickLeft);
++            if (x > 0) p.set(HeldCode::kStickRight);
++            if (y < 0) p.set(HeldCode::kStickUp);
++            if (y > 0) p.set(HeldCode::kStickDown);
++        }
++        return p;
++    }
++
++    // the state of a pad as the kernel has it now (EVIOCGKEY, EVIOCGABS): after SYN_DROPPED, or a menu's close
++    void kernel_state(Dev& dv) {
++        unsigned char kb[(KEY_MAX + 7) / 8] = {};
++        if (ioctl(dv.fd, EVIOCGKEY(sizeof kb), kb) >= 0)
++            for (int c = 0; c < KEY_MAX; c++) dv.btn[c] = (kb[c / 8] >> (c % 8)) & 1;
++        input_absinfo a {};
++        if (ioctl(dv.fd, EVIOCGABS(ABS_HAT0X), &a) >= 0) dv.hatx = a.value;
++        a = {};
++        if (ioctl(dv.fd, EVIOCGABS(ABS_HAT0Y), &a) >= 0) dv.haty = a.value;
++        if (dv.has_lstick) {
++            a = {};
++            if (ioctl(dv.fd, EVIOCGABS(ABS_X), &a) >= 0) dv.lx = a.value;
++            a = {};
++            if (ioctl(dv.fd, EVIOCGABS(ABS_Y), &a) >= 0) dv.ly = a.value;
++        }
++        if (dv.has_rstick) {
++            a = {};
++            if (ioctl(dv.fd, EVIOCGABS(ABS_RX), &a) >= 0) dv.rx = a.value;
++            a = {};
++            if (ioctl(dv.fd, EVIOCGABS(ABS_RY), &a) >= 0) dv.ry = a.value;
++        }
++    }
++
++    // every read: the queued events, then the merge (a code ignored until released stays out of it, PA-GAME-022)
+     void read_all() {
++        apply_events();
++        for (size_t i = 0; i < devs.size(); i++) held.release_up((int)i, pressed_of(devs[i]));
++        merge();
++    }
++
++    // a menu closed (PA-GAME-022): the queued events are read, the kernel's state replaces the device state (what
++    // SYN_DROPPED may have lost, and the events read while Party had the screen), and whatever is still down on a
++    // device is ignored until it is released
++    void resync() {
++        apply_events();
++        for (size_t i = 0; i < devs.size(); i++) {
++            Dev& dv = devs[i];
++            if (!dv.touch) kernel_state(dv);
++            held.assign((int)i, pressed_of(dv));
++        }
++        merge();
++    }
++
++    void apply_events() {
+         input_event ev[64];
+         for (auto& dv : devs) {
+             ssize_t n;
+@@ -332,23 +401,34 @@ struct Input {
+         lstick_x = lstick_y = rstick_x = rstick_y = 0;
+         lstick_raw_x = lstick_raw_y = rstick_raw_x = rstick_raw_y = 0;
+         touch_down = false;
+-        for (const auto& dv : devs) {
++        for (size_t i = 0; i < devs.size(); i++) {
++            const Dev& dv = devs[i];
++            const int di = (int)i;
+             if (dv.touch) {
+-                if ((dv.tdown || dv.btn[BTN_TOUCH]) && !touch_down) {
++                if ((dv.tdown || dv.btn[BTN_TOUCH]) && !touch_down && !held.blocked(di, HeldCode::kTouch)) {
+                     touch_down = true;
+                     touch_px = dv.tmaxx > dv.tminx ? (dv.tx - dv.tminx) * 100000 / (dv.tmaxx - dv.tminx + 1) : dv.tx;
+                     touch_py = dv.tmaxy > dv.tminy ? (dv.ty - dv.tminy) * 100000 / (dv.tmaxy - dv.tminy + 1) : dv.ty;
+                 }
+                 continue;
+             }
+-            for (int c = 0; c < KEY_MAX; c++) if (dv.btn[c]) btn[c] = true;
+-            if (dv.hatx) hatx = dv.hatx;
+-            if (dv.haty) haty = dv.haty;
++            for (int c = 0; c < KEY_MAX; c++) if (dv.btn[c] && !held.blocked(di, c)) btn[c] = true;
++            // a hat direction ignored until released reads as centred
++            const int hx = (dv.hatx < 0 && held.blocked(di, HeldCode::kHatLeft)) || (dv.hatx > 0 && held.blocked(di, HeldCode::kHatRight)) ? 0 : dv.hatx;
++            const int hy = (dv.haty < 0 && held.blocked(di, HeldCode::kHatUp)) || (dv.haty > 0 && held.blocked(di, HeldCode::kHatDown)) ? 0 : dv.haty;
++            if (hx) hatx = hx;
++            if (hy) haty = hy;
+             if (dv.has_lstick) {
+-                lstick_x = stick_norm(dv.lx, dv.lxc, dv.lxt, 0);
+-                lstick_y = stick_norm(dv.ly, dv.lyc, dv.lyt, 0);
+-                lstick_raw_x = stick_raw(dv.lx, dv.lxc, dv.lxt);
+-                lstick_raw_y = stick_raw(dv.ly, dv.lyc, dv.lyt);
++                // a stick direction ignored until released reads as centred, on the stylus too
++                const auto axis = [&](float norm, float raw, int neg, int pos) {
++                    return ((norm < 0 && held.blocked(di, neg)) || (norm > 0 && held.blocked(di, pos))) ? 0.0f : raw;
++                };
++                const float nx = stick_norm(dv.lx, dv.lxc, dv.lxt, 0), ny = stick_norm(dv.ly, dv.lyc, dv.lyt, 0);
++                const float rx = stick_raw(dv.lx, dv.lxc, dv.lxt), ry = stick_raw(dv.ly, dv.lyc, dv.lyt);
++                lstick_x = axis(nx, nx, HeldCode::kStickLeft, HeldCode::kStickRight);
++                lstick_y = axis(ny, ny, HeldCode::kStickUp, HeldCode::kStickDown);
++                lstick_raw_x = axis(nx, rx, HeldCode::kStickLeft, HeldCode::kStickRight);
++                lstick_raw_y = axis(ny, ry, HeldCode::kStickUp, HeldCode::kStickDown);
+             }
+             if (dv.has_rstick && !has_rstick) {
+                 has_rstick = true;
+@@ -1438,6 +1518,7 @@ struct FbFrontend {
+                         else if (last_slot >= 0) present_slot(queue.slots[last_slot], false);
+                         else fb.present(shadow.data());
+                     }
++                    input.resync();   // (PA-GAME-022) what is still down at the close is ignored until released
+                     in_keys = 0;
+                     in_touch = -1;
+                     menu_prev_keys = 0;
+@@ -1507,6 +1588,7 @@ struct FbFrontend {
+             else if (last_slot >= 0) present_slot(queue.slots[last_slot], false);
+             else fb.present(shadow.data());
+         }
++        input.resync();   // (PA-GAME-022) what is still down at the close is ignored until released
+         in_keys = 0;
+         in_touch = -1;
+         menu_prev_keys = 0;
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 307566e..843d905 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -69,6 +69,7 @@
+ #include "ffspeed.h"
+ #include "frontend.h"
+ #include "menu_mode.h"
++#include "held_mask.h"
+ #ifdef BANANADS_GENGIS
+ #include "gengis_renderer.h"
+ #endif
+@@ -1809,6 +1810,16 @@ static uint32_t stick_dpad(int64_t x, int64_t y, int64_t half) {
+     return b;
+ }
+ 
++// the left stick's d-pad directions as the held mask lets them through (PA-GAME-022): a direction let go is free again
++static uint32_t stick_pass(HeldMask& m, int dev, uint32_t bits) {
++    uint32_t out = 0;
++    if (m.pass(dev, HeldCode::kStickLeft, (bits & KeyLeft) != 0)) out |= KeyLeft;
++    if (m.pass(dev, HeldCode::kStickRight, (bits & KeyRight) != 0)) out |= KeyRight;
++    if (m.pass(dev, HeldCode::kStickUp, (bits & KeyUp) != 0)) out |= KeyUp;
++    if (m.pass(dev, HeldCode::kStickDown, (bits & KeyDown) != 0)) out |= KeyDown;
++    return out;
++}
++
+ static std::vector<InputDev> open_inputs(const std::string& touch_name) {
+     std::vector<InputDev> devs;
+     DIR* d = opendir("/dev/input");
+@@ -3201,6 +3212,8 @@ int run_kms(Emu& emu, const Config& cfg) {
+     long long menu_quiet_until = 0;
+     uint32_t stick_keys = 0;    // the d-pad directions the left stick holds
+     uint32_t pad_down = 0;      // the pad's buttons held (P_*), each doing its input.<button> job
++    unsigned menu_closes = 0;   // counts menu closes: a batch of events read before one is stale after it
++    HeldMask hmask;             // (PA-GAME-022) what was down when a menu closed: ignored until released, per device
+     bool stylus_on = g_kms_stylus != StylusStick::Off;  // (Party's in-game menu can change it: see the stylus block)
+     StylusState stylus{};
+     float lstick_ax = 0, lstick_ay = 0, rstick_ax = 0, rstick_ay = 0;  // normalized -1..1 raw stick axes
+@@ -3224,6 +3237,62 @@ int run_kms(Emu& emu, const Config& cfg) {
+         }
+         return true;
+     };
++    // a menu closed (PA-GAME-022): what the queue holds since the menu took the screen is read and dropped, the lid and
++    // the touch state kept (the menu's own events never reach the game); then every key, hat and left-stick direction
++    // and touch still down is ignored until it is released, on its device alone. Nothing read here is replayed.
++    auto menu_input_close = [&]() {
++        menu_closes++;
++        for (size_t i = 0; i < devs.size(); i++) {
++            InputDev& d = devs[i];
++            input_event e[64];
++            ssize_t n;
++            while ((n = read(d.fd, e, sizeof e)) > 0) {
++                for (int j = 0; j < n / (int)sizeof(input_event); j++) {
++                    const input_event& x = e[j];
++                    if (x.type == EV_SW && x.code == SW_LID) in_lid = x.value != 0;
++                    else if (!d.touch) continue;
++                    else if (x.type == EV_ABS && (x.code == ABS_MT_POSITION_X || x.code == ABS_X)) d.x = x.value;
++                    else if (x.type == EV_ABS && (x.code == ABS_MT_POSITION_Y || x.code == ABS_Y)) d.y = x.value;
++                    else if (x.type == EV_ABS && x.code == ABS_MT_TRACKING_ID && x.value < 0) d.down = false;
++                    else if (x.type == EV_KEY && (x.code == BTN_TOUCH || (d.pointer && x.code == BTN_LEFT))) d.down = x.value != 0;
++                }
++            }
++            // the kernel's state now: what is down is ignored until let go
++            Pressed p;
++            if (d.touch) {
++                if (d.down) p.set(HeldCode::kTouch);
++            } else {
++                unsigned char kb[(KEY_MAX + 7) / 8] = {};
++                if (ioctl(d.fd, EVIOCGKEY(sizeof kb), kb) >= 0)
++                    for (int c = 0; c < KEY_MAX; c++)
++                        if ((kb[c / 8] >> (c % 8)) & 1) p.set(c);
++                input_absinfo hx {}, hy {};
++                if (ioctl(d.fd, EVIOCGABS(ABS_HAT0X), &hx) >= 0) {
++                    if (hx.value < 0) p.set(HeldCode::kHatLeft);
++                    if (hx.value > 0) p.set(HeldCode::kHatRight);
++                }
++                if (ioctl(d.fd, EVIOCGABS(ABS_HAT0Y), &hy) >= 0) {
++                    if (hy.value < 0) p.set(HeldCode::kHatUp);
++                    if (hy.value > 0) p.set(HeldCode::kHatDown);
++                }
++                if (d.lhalf > 0) {
++                    input_absinfo ax {}, ay {};
++                    if (ioctl(d.fd, EVIOCGABS(ABS_X), &ax) >= 0 && ioctl(d.fd, EVIOCGABS(ABS_Y), &ay) >= 0) {
++                        d.lx = ax.value - d.lcx;
++                        d.ly = ay.value - d.lcy;
++                        lstick_ax = std::clamp((float)d.lx / (float)d.lhalf, -1.0f, 1.0f);
++                        lstick_ay = std::clamp((float)d.ly / (float)d.lhalf, -1.0f, 1.0f);
++                    }
++                    const uint32_t dp_bits = stick_dpad(d.lx, d.ly, d.lhalf);
++                    if (dp_bits & KeyLeft) p.set(HeldCode::kStickLeft);
++                    if (dp_bits & KeyRight) p.set(HeldCode::kStickRight);
++                    if (dp_bits & KeyUp) p.set(HeldCode::kStickUp);
++                    if (dp_bits & KeyDown) p.set(HeldCode::kStickDown);
++                }
++            }
++            hmask.assign((int)i, p);
++        }
++    };
+     // start >= 0: our menu (its page); -1: another player's menu holds the room (the wait screen, from which ours opens)
+     auto open_menu = [&](int start) {
+         // Live menu (PA-GAME-016, PARTY-074): with others in the local wireless session our menu does not pause the
+@@ -3263,6 +3332,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 if (lr != PartyLive::Lost) {
+                     if (lr == PartyLive::Given) dp.show_game();
+                     dp.icon_plane_menu(false);
++                    menu_input_close();   // (PA-GAME-022)
+                     keys = 0;
+                     stick_keys = 0;
+                     pad_down = 0;
+@@ -3356,6 +3426,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+         }
+         if (!party_quit) dp.show_game();
+         dp.icon_plane_menu(false);
++        menu_input_close();   // (PA-GAME-022)
+         keys = 0;
+         stick_keys = 0;
+         pad_down = 0;
+@@ -3485,10 +3556,13 @@ int run_kms(Emu& emu, const Config& cfg) {
+         for (size_t i = 2; i < 2 + devs.size(); i++) {
+             if (!(pfd[i].revents & POLLIN)) continue;
+             InputDev& d = devs[i - 2];
++            const int di = (int)(i - 2);
+             input_event e[64];
+             ssize_t n;
+             while ((n = read(d.fd, e, sizeof e)) > 0) {
++                const unsigned closes_was = menu_closes;
+                 for (int j = 0; j < n / (int)sizeof(input_event); j++) {
++                    if (menu_closes != closes_was) break;   // a menu opened and closed meanwhile: the rest of the batch is older than it
+                     const input_event& x = e[j];
+                     if (d.touch) {
+                         if (x.type == EV_ABS && (x.code == ABS_MT_POSITION_X || x.code == ABS_X)) d.x = x.value;
+@@ -3497,6 +3571,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                         else if (x.type == EV_KEY && (x.code == BTN_TOUCH || (d.pointer && x.code == BTN_LEFT)))
+                             d.down = x.value != 0;
+                         else if (x.type == EV_SYN && x.code == SYN_REPORT) {
++                            hmask.observe(di, HeldCode::kTouch, d.down);   // (PA-GAME-022) a touch let go is free again
+                             if (d.panel != (dp.swapped ? 0 : 1)) {  // not the panel the DS's bottom screen is on
+                                 if (d.was) in_touch = -1;          // (a press held across F + SELECT: let go)
+                                 d.was = false;
+@@ -3516,7 +3591,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                                     continue;
+                                 }
+                             }
+-                            if (d.down) {
++                            if (d.down && !hmask.blocked(di, HeldCode::kTouch)) {   // (a touch held at a menu's close: not yet)
+                                 // the panel's pixel, then the DS's: where the bottom picture is on the panel
+                                 double px = d.maxx > d.minx ? (double)(d.x - d.minx) * dp.W / (d.maxx - d.minx + 1) : d.x;
+                                 double py = d.maxy > d.miny ? (double)(d.y - d.miny) * dp.H / (d.maxy - d.miny + 1) : d.y;
+@@ -3546,7 +3621,9 @@ int run_kms(Emu& emu, const Config& cfg) {
+                             lstick_ay = std::clamp((float)d.ly / (float)d.lhalf, -1.0f, 1.0f);
+                         }
+                         // when the left stick is the virtual stylus's stick it stops driving the D-pad
+-                        stick_keys = g_kms_stylus == StylusStick::Left ? 0 : stick_dpad(d.lx, d.ly, d.lhalf);
++                        // (a direction held at a menu's close is ignored until let go, PA-GAME-022)
++                        const uint32_t dpad_now = stick_pass(hmask, di, stick_dpad(d.lx, d.ly, d.lhalf));
++                        stick_keys = g_kms_stylus == StylusStick::Left ? 0 : dpad_now;
+                         continue;
+                     }
+                     if (x.type == EV_ABS && d.rhalf > 0 && (x.code == ABS_RX || x.code == ABS_RY)) {
+@@ -3559,12 +3636,13 @@ int run_kms(Emu& emu, const Config& cfg) {
+                         }
+                         continue;
+                     }
++                    // (a direction held at a menu's close is ignored until let go, PA-GAME-022)
+                     if (x.type == EV_ABS && x.code == ABS_HAT0X) {
+-                        pad_set(P_LEFT, x.value < 0);
+-                        pad_set(P_RIGHT, x.value > 0);
++                        pad_set(P_LEFT, hmask.pass(di, HeldCode::kHatLeft, x.value < 0));
++                        pad_set(P_RIGHT, hmask.pass(di, HeldCode::kHatRight, x.value > 0));
+                     } else if (x.type == EV_ABS && x.code == ABS_HAT0Y) {
+-                        pad_set(P_UP, x.value < 0);
+-                        pad_set(P_DOWN, x.value > 0);
++                        pad_set(P_UP, hmask.pass(di, HeldCode::kHatUp, x.value < 0));
++                        pad_set(P_DOWN, hmask.pass(di, HeldCode::kHatDown, x.value > 0));
+                     }
+                     // the lid (a shut lid when the game started counts from the next close: its first event is the open)
+                     if (x.type == EV_SW && x.code == SW_LID) {
+@@ -3572,6 +3650,13 @@ int run_kms(Emu& emu, const Config& cfg) {
+                         continue;
+                     }
+                     if (x.type != EV_KEY || x.value == 2) continue;
++                    // a key held at a menu's close (PA-GAME-022): neither its release nor a press reaches the game or the
++                    // menu trigger; its release frees it (its press was never seen here, so its release opens nothing)
++                    {
++                        const bool ignored = hmask.blocked(di, x.code);
++                        hmask.observe(di, x.code, x.value != 0);
++                        if (ignored) continue;
++                    }
+                     if (home_down && x.value && x.code != BTN_Z) home_used = true;  // HOME + something: not HOME alone
+                     if (x.code == BTN_Z) {  // HOME: the menu, on release (whatever F and the pad's buttons do), when let go on its own
+                         if (x.value) { home_down = now_us() >= menu_quiet_until; home_used = false; continue; }
+diff --git a/bananads/src/held_mask.h b/bananads/src/held_mask.h
+new file mode 100644
+index 0000000..de0ebab
+--- /dev/null
++++ b/bananads/src/held_mask.h
+@@ -0,0 +1,68 @@
++// Input held until released (PA-GAME-022): when a menu closes, every button, hat direction, left-stick direction and
++// touch still down is ignored by the game and by the menu trigger until it is released. Pure: no device, no display,
++// so the frontends (frontend_fbdev.cpp, frontend_kms.cpp) and tests/held_mask_test.cpp share it.
++#pragma once
++
++#include <bitset>
++
++namespace bananads {
++
++// The codes: the evdev key codes (below 0x300; KEY_MAX is 0x2ff), then the directions and the touch the frontends read
++// from the hat, the left stick and the touchscreen.
++namespace HeldCode {
++constexpr int kKeyCodes = 0x300;
++constexpr int kHatLeft = kKeyCodes, kHatRight = kKeyCodes + 1, kHatUp = kKeyCodes + 2, kHatDown = kKeyCodes + 3;
++constexpr int kStickLeft = kKeyCodes + 4, kStickRight = kKeyCodes + 5, kStickUp = kKeyCodes + 6, kStickDown = kKeyCodes + 7;
++constexpr int kTouch = kKeyCodes + 8;
++constexpr int kCount = kTouch + 1;
++}  // namespace HeldCode
++
++// the codes pressed on one device now
++using Pressed = std::bitset<HeldCode::kCount>;
++
++// Per device: the codes ignored until they are released. A device's release lets go of that device's codes only.
++class HeldMask {
++public:
++    static constexpr int kDevices = 32;
++
++    // ignored by the game and the menu trigger
++    bool blocked(int dev, int code) const { return ok(dev, code) && bits_[dev][code]; }
++
++    // a code's input as it is now: up lets go of its mask
++    void observe(int dev, int code, bool down) {
++        if (ok(dev, code) && !down) bits_[dev].reset(code);
++    }
++
++    // a code's press as the game may see it: true when it is down and not ignored. Up lets go of the mask
++    bool pass(int dev, int code, bool down) {
++        if (!ok(dev, code)) return down;
++        observe(dev, code, down);
++        return down && !bits_[dev][code];
++    }
++
++    // when a menu closes: exactly the codes down now are ignored, from here until each is released
++    void assign(int dev, const Pressed& down) {
++        if (dev >= 0 && dev < kDevices) bits_[dev] = down;
++    }
++
++    // on every read: a code that is up on its device is free again (the release may have been read elsewhere)
++    void release_up(int dev, const Pressed& down) {
++        if (dev >= 0 && dev < kDevices) bits_[dev] &= down;
++    }
++
++    void clear() {
++        for (auto& b : bits_) b.reset();
++    }
++
++    bool any() const {
++        for (const auto& b : bits_)
++            if (b.any()) return true;
++        return false;
++    }
++
++private:
++    static bool ok(int dev, int code) { return dev >= 0 && dev < kDevices && code >= 0 && code < HeldCode::kCount; }
++    std::bitset<HeldCode::kCount> bits_[kDevices];
++};
++
++}  // namespace bananads
+diff --git a/bananads/tests/held_mask_test.cpp b/bananads/tests/held_mask_test.cpp
+new file mode 100644
+index 0000000..cb58399
+--- /dev/null
++++ b/bananads/tests/held_mask_test.cpp
+@@ -0,0 +1,109 @@
++// Input held until released when a menu closes (PA-GAME-022): a code down at the close is ignored until it is
++// released, per device (tests/held_mask_test.cpp, src/held_mask.h)
++#include "held_mask.h"
++
++#include <cstdio>
++
++using namespace bananads;
++static int fails;
++#define CHECK(c) do { if (!(c)) { fails++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++namespace {
++const int kA = 0x130;     // BTN_SOUTH
++const int kMenu = 0x13c;  // BTN_MODE
++}
++
++int main() {
++    // A held at close, released, pressed again: ignored while held, free once released, then passes
++    {
++        HeldMask m;
++        Pressed down;
++        down.set(kA);
++        m.assign(0, down);
++        CHECK(m.blocked(0, kA));
++        CHECK(!m.pass(0, kA, true));       // still held: the game does not see it
++        CHECK(!m.pass(0, kA, false));      // released: nothing passes, the mask lets go
++        CHECK(!m.blocked(0, kA));
++        CHECK(m.pass(0, kA, true));        // pressed again: at once
++        CHECK(!m.any());
++    }
++    // MENU held at close: the menu trigger stays off while it is held, and its release does not reopen
++    {
++        HeldMask m;
++        Pressed down;
++        down.set(kMenu);
++        m.assign(0, down);
++        CHECK(m.blocked(0, kMenu));
++        m.release_up(0, Pressed());        // a read with nothing down: MENU is up
++        CHECK(!m.blocked(0, kMenu));
++    }
++    // two devices: one device's release does not unmask the other's
++    {
++        HeldMask m;
++        Pressed a, b;
++        a.set(kA);
++        b.set(kA);
++        m.assign(0, a);
++        m.assign(1, b);
++        m.observe(0, kA, false);           // device 0 released
++        CHECK(!m.blocked(0, kA));
++        CHECK(m.blocked(1, kA));           // device 1 still held
++        CHECK(!m.pass(1, kA, true));
++        m.observe(1, kA, false);
++        CHECK(m.pass(1, kA, true));
++    }
++    // a button pressed after the close passes at once (nothing was masked for it)
++    {
++        HeldMask m;
++        m.assign(0, Pressed());
++        CHECK(m.pass(0, kA, true));
++        CHECK(!m.blocked(0, kA));
++    }
++    // hat: a direction held at close is ignored until let go, the other directions pass
++    {
++        HeldMask m;
++        Pressed down;
++        down.set(HeldCode::kHatLeft);
++        m.assign(0, down);
++        CHECK(!m.pass(0, HeldCode::kHatLeft, true));
++        CHECK(m.pass(0, HeldCode::kHatRight, true));
++        CHECK(!m.pass(0, HeldCode::kHatLeft, false));
++        CHECK(m.pass(0, HeldCode::kHatLeft, true));
++    }
++    // nothing held: nothing is masked, nothing is blocked
++    {
++        HeldMask m;
++        m.assign(0, Pressed());
++        CHECK(!m.any());
++        CHECK(m.pass(0, kA, true));
++        CHECK(!m.blocked(0, kMenu));
++        m.release_up(0, Pressed());
++        CHECK(!m.any());
++    }
++    // a read that still finds a code down keeps its mask; a stick direction is one code like a button
++    {
++        HeldMask m;
++        Pressed down;
++        down.set(HeldCode::kStickUp);
++        down.set(kA);
++        m.assign(0, down);
++        Pressed still;
++        still.set(HeldCode::kStickUp);
++        m.release_up(0, still);
++        CHECK(m.blocked(0, HeldCode::kStickUp));
++        CHECK(!m.blocked(0, kA));
++    }
++    // a device out of range is never blocked and never masks
++    {
++        HeldMask m;
++        Pressed down;
++        down.set(kA);
++        m.assign(HeldMask::kDevices, down);
++        CHECK(!m.blocked(HeldMask::kDevices, kA));
++        CHECK(m.pass(HeldMask::kDevices, kA, true));
++    }
++
++    if (fails) { std::fprintf(stderr, "%d failure(s)\n", fails); return 1; }
++    std::printf("held_mask: ok\n");
++    return 0;
++}
