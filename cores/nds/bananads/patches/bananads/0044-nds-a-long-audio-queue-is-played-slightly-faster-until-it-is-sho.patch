@@ -1,0 +1,108 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: a long audio queue is played slightly faster until it is short again
+
+The sound thread could keep up to four targets queued (240 ms) and the rate servo's +0.5% could not clear it; on muOS the queue sat at its ceiling and the SPU's ring dropped samples. Past 1.75 targets the time stretch now plays it at tempo 1.03, pitch kept, down to 1.15 targets (audio.drain=0 turns it off). The queue's level, faster time and dropped frames are logged every 10 s.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/alsa.cpp b/bananads/src/alsa.cpp
+index b2764fb..042a67d 100644
+--- a/bananads/src/alsa.cpp
++++ b/bananads/src/alsa.cpp
+@@ -42,6 +42,7 @@ struct Alsa {
+     bool stretch;      // audio.stretch: the servo stretches time (pitch kept), not the resampler's rate
+     int servo_target;  // audio.servo_target: the SPU backlog it holds, in frames
+     int first_prime;   // the backlog the sound first waits for (audio.first_prime: twice the target, below)
++    bool drain;        // audio.drain: a long queue is played slightly faster until it is short again (below)
+     bool stats;        // audio.stats: a line every 10 s (short chunks, the servo's range)
+     // always-on diag counters for the frontend's [diag] line (event increments only; read via alsa_diag)
+     std::atomic<long> d_xruns{0}, d_short{0}, d_held{0}, d_stretched{0};
+@@ -159,6 +160,11 @@ static void out_thread(Alsa* a) {
+     FILE* dump_out = a->dump.empty() ? nullptr : fopen((a->dump + ".out.raw").c_str(), "wb");
+     long dumped = 0;
+     int hist[6] = {0}, hn = 0, dry = 0;
++    bool draining = false;
++    long since_primed = 0;  // frames written since the sound was last (re)primed
++    // the queue's log line, one every 10 s of sound: frames written, ticks, the queue's sum / min / max, frames at
++    // a tempo above 1, frames the SPU's ring dropped
++    long q_frames = 0, q_ticks = 0, q_sum = 0, q_min = 1 << 30, q_max = 0, q_fast = 0, q_drop = 0;
+     int64_t last_tick_us = 0, last_got_us = 0;
+     long st_frames = 0, st_pulls = 0;
+     long st_short = 0, st_held = 0, st_pre = 0;  // (st_pre: short chunks while not primed: the silence before the sound starts)
+@@ -253,11 +259,20 @@ static void out_thread(Alsa* a) {
+                 const double err = std::clamp((avg - a->servo_target) / a->servo_target, -1.0, 1.0);
+                 integ = std::clamp(integ + 0.00002 * err, -0.005, 0.005);
+                 rate = std::clamp(1.0 + integ + 0.002 * err, 0.995, 1.005);
++                // A queue that got long (a stall caught up, the start's cushion, a game that makes a little more
++                // than ALSA plays) is latency, and at its ceiling the SPU's ring drops samples: a crackle. The
++                // rate's +0.5% takes a minute to clear it, or never does. So past 1.75 targets the stretch plays
++                // it slightly faster (pitch kept) until it is back near the target; not in the first 5 s, whose
++                // cushion covers the start's uneven frames.
++                if (!a->drain || since_primed < 5 * 48000 || avg < 1.15 * a->servo_target) draining = false;
++                else if (avg > 1.75 * a->servo_target) draining = true;
+                 double want = 1.0;
+                 if ((tempo < 1.0 || avg < 0.25 * a->servo_target) && !(speed >= 0.985 && err > -0.5))
+                     want = std::clamp(speed * (1.0 + 0.25 * err), 0.6, 1.0);
++                else if (draining)
++                    want = 1.03;
+                 tempo += std::clamp(want - tempo, -0.0015, 0.0015);
+-                if (want == 1.0 && tempo > 0.998) tempo = 1.0;
++                if (want == 1.0 && std::fabs(tempo - 1.0) < 0.002) tempo = 1.0;
+                 skew = rate * tempo;
+                 if (std::fabs(rate - sent) >= 0.0002) {
+                     sent = rate;
+@@ -299,6 +314,21 @@ static void out_thread(Alsa* a) {
+                 }
+             }
+         }
++        since_primed = primed ? since_primed + n : 0;
++        if (primed && !hold) {
++            q_ticks++, q_sum += backlog;
++            q_min = std::min(q_min, (long)backlog), q_max = std::max(q_max, (long)backlog);
++            if (tempo > 1.0) q_fast += n;
++        }
++        q_drop += a->emu->audio_dropped();
++        if (hold) q_drop = 0;  // (fast-forward and pauses drop on purpose)
++        if ((q_frames += n) >= 480000) {
++            if (q_ticks)
++                Log(LogLevel::Info, "[diag] audio queue avg %ld ms min %ld max %ld, faster %.1f s, dropped %ld frames\n",
++                    q_sum / q_ticks / 48, q_min / 48, q_max / 48, q_fast / 48000.0, q_drop);
++            q_frames = q_ticks = q_sum = q_max = q_fast = q_drop = 0;
++            q_min = 1 << 30;
++        }
+         a->d_backlog = backlog;
+         a->d_skewm = (int)std::lround(skew * 1000.0);
+         if (tempo < 1.0) a->d_stretched++;
+@@ -448,6 +478,7 @@ Alsa* alsa_start(Emu& emu, const Config& cfg) {
+     // and New Super Mario Bros. resumes on the Plus, with kms.lowlat (nothing run ahead to cover them) and without.
+     // audio.first_prime (2): that many targets the first time; later primings (after a pause, a load) wait for one
+     a->first_prime = (int)(std::clamp(atof(cfg.str("audio.first_prime", "2").c_str()), 1.0, 4.0) * a->servo_target);
++    a->drain = cfg.flag("audio.drain", true);
+     a->stats = cfg.flag("audio.stats", false);
+     a->close_child = cfg.flag("audio.close_child", true);
+     a->mic_idle = cfg.flag("mic.idle_stop", true);
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 7929095..5d2c17b 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -3209,6 +3209,8 @@ void Emu::set_audio_rate(double hz) {
+     if (nds_) nds_->SPU.SetOutputSampleRate(hz);
+ }
+ 
++unsigned Emu::audio_dropped() { return nds_->SPU.TakeOutputDropped(); }
++
+ int Emu::audio_backlog() const { return nds_->SPU.GetOutputSize(); }
+ 
+ int Emu::audio(int16_t* stereo, int max_frames) {
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 33afd02..0a99d73 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -122,6 +122,7 @@ public:
+ 
+     int audio(int16_t* stereo, int max_frames);  // what the SPU made since the last call
+     void set_audio_rate(double hz);              // the SPU's output rate (48000: the DS's speed; kms.pace=display)
++    unsigned audio_dropped();                    // what the SPU's ring overwrote since the last call (not read in time)
+     int audio_backlog() const;                   // what the SPU made and audio() hasn't read yet, in stereo frames
+     // the sound's speed against the game's (audio.servo): below 1 stretches it (more samples per emulated second);
+     // any thread may ask, the emulator's thread applies it between frames (never inside the SPU's mix)
