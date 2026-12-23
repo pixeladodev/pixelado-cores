@@ -13,7 +13,6 @@ an older core still understand each other. Party hears the divider or the corner
 
 Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-
 ---
 diff --git a/bananads/src/ds_layout.cpp b/bananads/src/ds_layout.cpp
 index a96165a..341fd39 100644
