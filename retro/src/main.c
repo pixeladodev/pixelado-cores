@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include "px.h"
+#include "pixelado/line.h"
 #include "pixelado/partyctl.h"
 #include "pixelado/roomctl.h"
 
@@ -22,6 +23,9 @@
 #endif
 #ifndef PX_VERSION
 #define PX_VERSION "0.0.0"
+#endif
+#ifndef PX_CORE
+#define PX_CORE PX_SYS   /* the core's name in --link-query (gpsp, not the system gba) */
 #endif
 #ifndef PX_DEFAULT_OPTIONS
 #define PX_DEFAULT_OPTIONS ""
@@ -83,12 +87,51 @@ static int g_card_valid;
 static char g_pause_line[64];
 static int g_paused_ui;
 static int g_live;   /* the live menu: Party has the screen while the game keeps running (PA-GAME-016) */
+static int g_ff_on;  /* fast-forward: two core runs a loop, the last one's picture, the sound halved */
+static int16_t *g_ffbuf;
+static size_t g_ffcap, g_ffn;
+static const char *const FF_NAMES[] = {"none", "l2", "r2", "l3", "r3"};
 
 /* an active room session: the room's host/guest link is up (a solo game keeps the paused menu) */
 static int session_active(void)
 {
     const int st = px_link_state();
     return g_role != 0 && (st == PX_LINK_LISTENING || st == PX_LINK_CONNECTED);
+}
+
+/* fast-forward is not for a room: the others would run at another speed (a link, or the room's socket) */
+static int ff_blocked(const char *room_ctl)
+{
+    return g_role != 0 || (room_ctl && *room_ctl) || session_active();
+}
+
+static void ff_set(int on)
+{
+    g_ff_on = on ? 1 : 0;
+    px_log("[ff] %s", g_ff_on ? "on" : "off");
+}
+
+/* the stereo sound of one core run, halved: each pair of frames averaged (an odd last frame as it is), into g_ffbuf
+ * (grown when it must, never per frame) */
+static void ff_add(const int16_t *s, size_t n)
+{
+    const size_t out = (n + 1) / 2;
+    size_t i;
+    if (g_ffn + out > g_ffcap) {
+        size_t cap = g_ffcap ? g_ffcap : 4096;
+        int16_t *b;
+        while (cap < g_ffn + out) cap *= 2;
+        b = realloc(g_ffbuf, cap * 2 * sizeof *b);
+        if (!b) return;
+        g_ffbuf = b;
+        g_ffcap = cap;
+    }
+    for (i = 0; i < n; i += 2) {
+        const size_t j = i + 1 < n ? i + 1 : i;
+        int16_t *o = g_ffbuf + 2 * g_ffn++;
+        o[0] = (int16_t)((s[2 * i] + s[2 * j]) / 2);
+        o[1] = (int16_t)((s[2 * i + 1] + s[2 * j + 1]) / 2);
+    }
 }
 
 static void on_signal(int s) { (void)s; g_stop = 1; }
@@ -120,7 +163,39 @@ static void usage(void)
 #else
             "  --video kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
 #endif
-            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --test-present-ms N  --log FILE  --fps  --hud  --stats\n");
+            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --test-present-ms N  --log FILE  --fps  --hud  --stats\n"
+            "  --link-query CODE [CODE ...]  first argument only: the link mode of each game code, on stdout (up to 256), no game\n");
+}
+
+/* --link-query CODE [CODE ...] (argv[1], the first thing main does): LINKQ, one LINK line per code in the order asked
+ * (its link mode from px_link_mode; a code that is not 4 characters of [A-Z0-9] is none), LINK_END. Nothing else is
+ * written and no display, sound, input, file or network is touched (common/README.md). */
+#define PX_LINK_QUERY_MAX 256
+static int link_query(int n, char **codes)
+{
+    char ver[128];
+    int i;
+
+    if (n < 1 || n > PX_LINK_QUERY_MAX) {
+        fprintf(stderr, "pixelado-core-%s: --link-query takes 1 to %d codes\n", PX_SYS, PX_LINK_QUERY_MAX);
+        return RC_ERROR;
+    }
+    px_line_esc(ver, sizeof ver, PX_VERSION);
+    printf("LINKQ proto=1 core=%s version=%s\n", PX_CORE, ver);
+    for (i = 0; i < n; i++) {
+        const char *c = codes[i], *mode = "none";
+        size_t len = strlen(c), k;
+        int ok = len == 4;
+        char *esc = malloc(3 * len + 1);
+        if (!esc) return RC_ERROR;
+        for (k = 0; ok && k < len; k++) ok = (c[k] >= 'A' && c[k] <= 'Z') || (c[k] >= '0' && c[k] <= '9');
+        if (ok) mode = px_link_mode(c);
+        px_line_esc(esc, 3 * len + 1, c);
+        printf("LINK code=%s mode=%s\n", esc, mode);
+        free(esc);
+    }
+    printf("LINK_END n=%d\n", n);
+    return RC_QUIT;
 }
 
 /* ---- the card ---- */
@@ -213,6 +288,12 @@ static void h_opt_set(void *c, const char *k, int v)
 {
     (void)c;
     if (!strcmp(k, "volume")) px_sys_volume_set(v);
+    else if (!strcmp(k, "ff.button")) {
+        if (v >= PX_FF_NONE && v <= PX_FF_R3) {
+            px_input_ff_button(v);
+            px_log("[ff] button %s", FF_NAMES[v]);
+        }
+    }
     else if (!strcmp(k, "brightness")) px_sys_brightness_set(v);
     else if (!strcmp(k, "fps")) g_fps_on = v != 0;
     else if (!strcmp(k, "hud")) hud_apply(v != 0, 1);
@@ -228,12 +309,10 @@ static int h_stopping(void *c) { (void)c; return g_stop || px_room_poll(); }
 static void h_idle(void *c) { (void)c; px_link_service(0); room_track(); }
 static int h_lan(void *c, char *o, size_t cap) { (void)c; return px_link_lan_lines(o, cap); }
 static void h_log(void *c, const char *l) { (void)c; px_log("%s", l); }
-static void h_toast(void *c, const char *text, int tone, int ttl_ms) { (void)c; px_video_toast(text, tone, ttl_ms); }
-static void h_toast_clear(void *c) { (void)c; px_video_toast_clear(); }
 
 static px_party_host g_host = {NULL, h_drop, h_take, h_size, h_grab, h_repaint, h_hold, h_others, h_opts_open,
                                h_opt_set, h_tick, h_opts_close, h_sound, h_quit, h_held, h_stopping, h_idle, h_lan,
-                               NULL, h_log, h_hud_get, h_toast, h_toast_clear};
+                               NULL, h_log, h_hud_get};
 
 static void sleep_ms(int ms)
 {
@@ -345,6 +424,7 @@ static const char *base_name(const char *p)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--link-query")) return link_query(argc - 2, argv + 2);
     const char *rom = NULL, *save_dir = NULL, *save_name = NULL, *system_dir = NULL, *title = NULL;
     const char *video = NULL, *audio = NULL, *input = NULL, *logf = NULL, *addr = NULL, *dump = NULL;
     const char *party_fd = getenv("PIXELADO_PARTY_FD"), *room_ctl = getenv("PIXELADO_ROOM_CTL");
@@ -367,6 +447,13 @@ int main(int argc, char **argv)
 #endif
     if (!top || !*top) top = getenv("BANANADS_TOP");
     if (getenv("PIXELADO_ROOM_PLAYER")) g_player = atoi(getenv("PIXELADO_ROOM_PLAYER"));
+    {   /* the fast-forward button: none, l2, r2, l3 or r3; missing or unknown: r2 */
+        const char *ffb = getenv("PIXELADO_FF_BUTTON");
+        int b;
+        for (b = 0; ffb && b <= PX_FF_R3; b++)
+            if (!strcmp(ffb, FF_NAMES[b])) break;
+        px_input_ff_button(ffb && b <= PX_FF_R3 ? b : PX_FF_R2);
+    }
     /* the build's own option defaults first, the command line's over them */
     snprintf(defopts, sizeof defopts, "%s", PX_DEFAULT_OPTIONS);
     {
@@ -507,7 +594,7 @@ int main(int argc, char **argv)
     fps = px_core_fps();
 
     if (party_fd && *party_fd) {
-        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen,live-menu", g_title, 0, gid))
+        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen,live-menu,toast-image", g_title, 0, gid))
             px_log("[party] on Party's channel (fd %s)", party_fd);
         else
             px_log("[party] fd %s is no channel: our own pause", party_fd);
@@ -606,31 +693,50 @@ int main(int argc, char **argv)
             next = px_now_us();
             continue;
         }
-        {
-            const long long t0 = g_st.on ? px_now_us() : 0;
-            px_core_run();
-            if (g_st.on) st_add(&g_st.core_sum, &g_st.core_max, px_now_us() - t0);
+        if (px_input_ff_pressed()) {
+            if (g_ff_on) ff_set(0);
+            else if (!ff_blocked(room_ctl)) ff_set(1);
         }
-        g_frame++;
-        g_st.n++;
+        if (g_ff_on && ff_blocked(room_ctl)) ff_set(0);
         {
-            int w, h, pitch;
-            size_t n;
-            const uint16_t *f = px_core_frame(&w, &h, &pitch);
-            const int16_t *s = px_core_samples(&n);
-            if (f) {
+            /* one core run, or two with fast-forward: the first one's picture is not shown, the sound of both runs is
+             * halved to one buffer's length (ff_add), so the pace stays one period a loop */
+            const int runs = g_ff_on ? 2 : 1;
+            int k;
+            g_ffn = 0;
+            for (k = 0; k < runs; k++) {
                 const long long t0 = g_st.on ? px_now_us() : 0;
-                px_video_frame(f, w, h, pitch);
-                if (g_st.on) st_add(&g_st.video_sum, &g_st.video_max, px_now_us() - t0);
+                int w, h, pitch;
+                size_t n;
+                const int16_t *s;
+                px_core_run();
+                if (g_st.on) st_add(&g_st.core_sum, &g_st.core_max, px_now_us() - t0);
+                g_frame++;
+                g_st.n++;
+                fps_n++;
+                s = px_core_samples(&n);
+                if (runs == 2) ff_add(s, n);
+                if (k + 1 < runs) continue;
+                if (runs == 2) {
+                    s = g_ffbuf;
+                    n = g_ffn;
+                }
+                {
+                    const uint16_t *f = px_core_frame(&w, &h, &pitch);
+                    if (f) {
+                        const long long tv = g_st.on ? px_now_us() : 0;
+                        px_video_frame(f, w, h, pitch);
+                        if (g_st.on) st_add(&g_st.video_sum, &g_st.video_max, px_now_us() - tv);
+                    }
+                }
+                if (s && n) px_audio_write(s, n);
             }
-            if (s && n) px_audio_write(s, n);
         }
         if (dump && g_frame == dump_at) {
             px_video_dump_ppm(dump);
             px_log("[test] frame %lld dumped to %s", g_frame, dump);
         }
         px_core_save(0);
-        fps_n++;
         if (px_now_ms() - fps_t0 >= 1000) {
             g_fps10 = (int)(fps_n * 10000 / (px_now_ms() - fps_t0));
             px_video_hud_fps(g_fps10);
@@ -673,5 +779,6 @@ int main(int argc, char **argv)
     px_audio_close();
     px_input_close();
     px_video_close();
+    free(g_ffbuf);
     return rc;
 }

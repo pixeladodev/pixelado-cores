@@ -48,6 +48,15 @@ order (A south, B east); Home is `BTN_MODE` and L3 is not Home.
 | F alone, HOME, F2 or L3 (when let go) | the menu: Party's with Party, else the pause card on the second panel (BananaOS; on muOS with Party, and no second panel, F alone opens the menu; L3 is not Home) |
 | F + Start | quit |
 
+## `--link-query`
+
+`pixelado-core-gpsp --link-query CODE [CODE ...]` prints, on stdout and without starting anything, the link mode a
+cartridge with each 4-character game code gets (`gpsp_serial=auto`), one `LINK code=… mode=…` line per code and
+`LINK_END n=`; the contract is `common/README.md`. The mode is the code's `gba_over.h` entry with `FLAGS_SERIAL` (a GBA
+Player entry is `none`), else the Pokemon family by its 3-letter code (`AXV`/`AXP` the cable, `BPE`/`BPR`/`BPG` the
+Wireless Adapter). It is gpSP's `gamepak_code_serial_mode` (patch `patches/0001-link-mode-of-a-game-code.patch`), which
+reads the table and changes no state. `tests/in-container.sh` checks it on both builds against the table.
+
 ## Exit codes
 
 | Code | |

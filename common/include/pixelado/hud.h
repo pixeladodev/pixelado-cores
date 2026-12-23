@@ -7,8 +7,8 @@
  * the rate alone: the system's name is kept in the values but not drawn.
  *
  * Geometry is in pixels of a 480p panel (1 px per design unit) and doubles on the 1024x768 class (pxhud_scale). The
- * text is Geist Pixel Square baked in hud_font.h, one module per pixel: no antialiasing, every position an integer. The
- * glyphs are 13 px tall (the 19-module design resampled): the chip is 21 px, the glyphs with 4 px of air above and
+ * text is Pixelify Sans Medium baked in hud_font.h, one cell per pixel: no antialiasing, every position an integer. The
+ * glyphs are 13 px tall (the glyph box sampled into 13 cells): the chip is 21 px, the glyphs with 4 px of air above and
  * below and 6 px at each side, on an opaque night.950 plate with a 1 px night.600 frame at its edge and rounded
  * corners. The chip sits in the top-right corner of the box, 6 px in from its edges.
  *

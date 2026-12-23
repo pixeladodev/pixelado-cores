@@ -34,6 +34,8 @@ docker run --rm --platform "$PLATFORM" --cpus="$CPUS" \
     -e PIXELADO_CORE_TARGET="${PIXELADO_CORE_TARGET:-}" \
     -v "$ROOT:/core" -v "$CACHE:/opt" -v "$SRC:/tmp/vmac/src" -w /core \
     "$IMAGE" bash build/release-build.sh
+# the DS core carries copies of common's toast, fd and HUD sources: they must be common's own bytes
+sh "$ROOT/../../../common/tests/vendored.sh" "$SRC/bananads/src/pixelado"
 # On Linux the container writes dist/ as root: hand it back to this user so package.sh can write the zip
 # (Docker Desktop on a Mac maps ownership already)
 if [ -d "$ROOT/dist" ] && [ ! -w "$ROOT/dist" ]; then

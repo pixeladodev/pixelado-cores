@@ -1,117 +1,133 @@
-/* gen_hud_font: bakes the glyphs of the Pixelado HUD from Geist Pixel Square into src/hud_font.h.
+/* gen_hud_font: bakes the glyphs of the Pixelado HUD from Pixelify Sans Medium into src/hud_font.h.
  *
- * Geist Pixel Square is drawn on a module grid: every outline point lies on a multiple of MODULE font units (38 of
- * 1000 em, the cap height is 19 modules). Each glyph is therefore an exact set of modules, and the bitmap here is
- * that set, one bit per module, with no antialiasing and no rounding: one module is one pixel on the panel. The tool
- * refuses a font whose outlines leave the grid or carry curves, so a different font cannot be baked by accident.
+ * Pixelify Sans is not drawn on one module grid (its outline coordinates share no step), so each glyph is sampled:
+ * the glyph box (the lowest and highest outline points of the glyphs baked, -12 and 633 font units here) is cut into
+ * ROWS square cells of (height / ROWS) units, the columns start at ORIGIN_X font units (the grid's phase, chosen so
+ * the stems of 0, 1, 7, D, N and P take two columns each), and a cell is set when at least half of it is covered
+ * (non-zero winding, 8 x 8 samples). A glyph's columns are its advance in cells, rounded: the monospaced digits are
+ * 12 columns, the 1 is 8, the space 4, the em dash 10.
  *
- * With a row count below 19 (gen_hud_font FONT.ttf ROWS) the 19-module design is resampled to that many rows and
- * columns (a cell is set when at least half of the design modules it covers are set). That is the HUD's smaller text:
- * the family has no smaller native grid, so it is a resample, not a different font.
+ * The outlines must be straight: a curve is refused, since the sampling takes straight edges only.
  *
- * Built and run by gen_hud_font.sh (needs freetype: freetype-config). Output on stdout. */
+ * Usage: gen_hud_font FONT.ttf ROWS FONT_SHA256 > hud_font.h   (run by gen_hud_font.sh; needs freetype). */
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define MODULE 38L      /* font units per module (1000 units per em) */
-#define DESIGN_ROWS 19  /* cap height of the design in modules; the baseline is row 0 */
 #define MAX_COLS 32
+#define SUB 8
+#define ORIGIN_X (-36.0) /* font units: the left edge of column 0 */
 
 /* the characters the HUD paints: digits, F P S (FPS), N D S (NDS), G B A (GBA), the em dash for a missing value,
  * and the space */
 static const long CODES[] = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'F', 'P', 'S', 'N', 'D', 'G', 'B', 'A',
                              ' ', 0x2014};
+#define NCODES ((int)(sizeof CODES / sizeof CODES[0]))
 
 static FT_Outline *outline;
+
 static int fail(const char *msg, long code) {
     fprintf(stderr, "gen_hud_font: %s (U+%04lX)\n", msg, code);
     return 1;
 }
 
-/* even-odd test of the centre of module (i, j) against every contour */
-static int inside(long cx, long cy) {
-    int hit = 0, start = 0;
+/* non-zero winding number of the point (x, y) against every straight edge of the outline */
+static int winding(double x, double y) {
+    int w = 0, start = 0;
     for (int c = 0; c < outline->n_contours; c++) {
         const int end = outline->contours[c];
         for (int k = start; k <= end; k++) {
             const int nk = k == end ? start : k + 1;
-            const long x0 = outline->points[k].x, y0 = outline->points[k].y;
-            const long x1 = outline->points[nk].x, y1 = outline->points[nk].y;
-            if ((y0 > cy) != (y1 > cy)) {
-                /* the crossing's x, compared with cx without floats: (x1-x0)*(cy-y0) / (y1-y0) + x0 > cx */
-                const long num = (x1 - x0) * (cy - y0), den = y1 - y0;
-                const long lhs = (num + x0 * den) , rhs = cx * den;
-                if (den > 0 ? lhs > rhs : lhs < rhs) hit = !hit;
-            }
+            const double x0 = outline->points[k].x, y0 = outline->points[k].y;
+            const double x1 = outline->points[nk].x, y1 = outline->points[nk].y;
+            const double side = (x1 - x0) * (y - y0) - (x - x0) * (y1 - y0);
+            if (y0 <= y) {
+                if (y1 > y && side > 0) w++;
+            } else if (y1 <= y && side < 0)
+                w--;
         }
         start = end + 1;
     }
-    return hit;
+    return w;
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 && argc != 3) { fprintf(stderr, "usage: gen_hud_font FONT.ttf [ROWS] > hud_font.h\n"); return 2; }
-    const int rows = argc == 3 ? atoi(argv[2]) : DESIGN_ROWS;
-    if (rows < 6 || rows > DESIGN_ROWS) return fail("ROWS must be 6..19", rows);
+    if (argc != 4) {
+        fprintf(stderr, "usage: gen_hud_font FONT.ttf ROWS FONT_SHA256 > hud_font.h\n");
+        return 2;
+    }
+    const int rows = atoi(argv[2]);
+    if (rows < 6 || rows > 32) return fail("ROWS must be 6..32", rows);
     FT_Library lib;
     FT_Face face;
-    if (FT_Init_FreeType(&lib) || FT_New_Face(lib, argv[1], 0, &face)) { fprintf(stderr, "gen_hud_font: no font\n"); return 1; }
+    if (FT_Init_FreeType(&lib) || FT_New_Face(lib, argv[1], 0, &face)) {
+        fprintf(stderr, "gen_hud_font: no font\n");
+        return 1;
+    }
     if (face->units_per_EM != 1000) return fail("the font is not 1000 units per em", 0);
 
-    printf("/* GENERATED by pixelado-cores/common/tools/gen_hud_font.sh from Geist Pixel Square (SIL OFL 1.1, the brand's\n");
-    printf(" * copy). Do not edit: change the font or the tool, then run the script. One bit per module, bit 0 the\n");
-    if (rows == DESIGN_ROWS)
-        printf(" * leftmost column, row 0 the top (module row %d) and the last the baseline. */\n", rows - 1);
-    else
-        printf(" * leftmost column, row 0 the top: the %d-module design resampled to %d rows (a cell set when half its\n"
-               " * design modules are). */\n", DESIGN_ROWS, rows);
+    /* the box: the lowest and highest points of the glyphs baked */
+    long ymin = 0, ymax = 0;
+    for (size_t g = 0; g < NCODES; g++) {
+        const FT_UInt gi = FT_Get_Char_Index(face, (FT_ULong)CODES[g]);
+        if (!gi) return fail("the font has no glyph", CODES[g]);
+        if (FT_Load_Glyph(face, gi, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING)) return fail("cannot load", CODES[g]);
+        for (int p = 0; p < face->glyph->outline.n_points; p++) {
+            const long y = face->glyph->outline.points[p].y;
+            if (!(face->glyph->outline.tags[p] & 1)) return fail("a curve, not a straight edge", CODES[g]);
+            if (y < ymin) ymin = y;
+            if (y > ymax) ymax = y;
+        }
+    }
+    const double cell = (double)(ymax - ymin) / rows;
+
+    printf("/* GENERATED by pixelado-cores/common/tools/gen_hud_font.sh from Pixelify Sans Medium 1.000 (copyright 2021\n");
+    printf(" * The Pixelify Sans Project Authors, SIL OFL 1.1; the font's sha256 %s).\n", argv[3]);
+    printf(" * Do not edit: change the font or the tool, then run the script. One bit per cell, bit 0 the leftmost column,\n");
+    printf(" * row 0 the top. The glyph box (%ld to %ld font units) cut into %d square cells of %.2f units, a cell set when\n",
+           ymin, ymax, rows, cell);
+    printf(" * at least half of it is covered. */\n");
     printf("#ifndef PXHUD_FONT_H\n#define PXHUD_FONT_H\n\n#include <stdint.h>\n\n");
     printf("#define PXHUD_FONT_ROWS %d\n\n", rows);
     printf("typedef struct { uint32_t cp; uint8_t cols; uint32_t rows[PXHUD_FONT_ROWS]; } pxhud_glyph;\n\n");
     printf("static const pxhud_glyph PXHUD_GLYPHS[] = {\n");
 
-    for (size_t g = 0; g < sizeof CODES / sizeof CODES[0]; g++) {
+    /* the digits share the widest digit's columns (Pixelify's 1 is narrower, its ink stays where the font draws it),
+     * so a number does not move when its digits change */
+    int digit_cols = 0;
+    for (long d = '0'; d <= '9'; d++) {
+        if (FT_Load_Glyph(face, FT_Get_Char_Index(face, (FT_ULong)d), FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING))
+            return fail("cannot load", d);
+        const int c = (int)(face->glyph->metrics.horiAdvance / cell + 0.5);
+        if (c > digit_cols) digit_cols = c;
+    }
+
+    for (size_t g = 0; g < NCODES; g++) {
         const long code = CODES[g];
         const FT_UInt gi = FT_Get_Char_Index(face, (FT_ULong)code);
-        if (!gi) return fail("the font has no glyph", code);
         if (FT_Load_Glyph(face, gi, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING)) return fail("cannot load", code);
         outline = &face->glyph->outline;
         const long adv = face->glyph->metrics.horiAdvance;
-        if (adv % MODULE) return fail("the advance leaves the module grid", code);
-        for (int p = 0; p < outline->n_points; p++) {
-            if (outline->points[p].x % MODULE || outline->points[p].y % MODULE) return fail("a point leaves the grid", code);
-            if (!(outline->tags[p] & 1)) return fail("a curve, not a straight edge", code);
-        }
-        const int dcols = (int)(adv / MODULE);
-        if (dcols > MAX_COLS) return fail("wider than 32 modules", code);
-        /* the design, top row first: full[t][i] */
-        static uint8_t full[DESIGN_ROWS][MAX_COLS];
-        for (int t = 0; t < DESIGN_ROWS; t++) {
-            const int j = DESIGN_ROWS - 1 - t;   /* module row from the baseline */
-            for (int i = 0; i < dcols; i++)
-                full[t][i] = (uint8_t)inside(i * MODULE + MODULE / 2, j * MODULE + MODULE / 2);
-        }
-        /* the output grid: the design itself, or its resample to rows x cols (round(dcols * rows / 19)) */
-        const int cols = rows == DESIGN_ROWS ? dcols : (dcols * rows + DESIGN_ROWS / 2) / DESIGN_ROWS;
-        uint32_t out[DESIGN_ROWS];
+        const int cols = code >= '0' && code <= '9' ? digit_cols : (int)(adv / cell + 0.5);
+        if (cols < 1 || cols > MAX_COLS) return fail("the advance is not 1..32 cells", code);
+        uint32_t out[32];
         memset(out, 0, sizeof out);
-        for (int r = 0; r < rows; r++) {
-            const int t0 = rows == DESIGN_ROWS ? r : r * DESIGN_ROWS / rows;
-            const int t1 = rows == DESIGN_ROWS ? r + 1 : (r + 1) * DESIGN_ROWS / rows;
+        for (int r = 0; r < rows; r++)
             for (int c = 0; c < cols; c++) {
-                const int i0 = rows == DESIGN_ROWS ? c : c * dcols / cols;
-                const int i1 = rows == DESIGN_ROWS ? c + 1 : (c + 1) * dcols / cols;
-                int on = 0, all = 0;
-                for (int t = t0; t < t1; t++)
-                    for (int i = i0; i < i1; i++) { all++; on += full[t][i]; }
-                if (all && 2 * on >= all) out[r] |= 1u << c;
+                int on = 0;
+                for (int sy = 0; sy < SUB; sy++)
+                    for (int sx = 0; sx < SUB; sx++) {
+                        const double x = ORIGIN_X + (c + (sx + 0.5) / SUB) * cell;
+                        const double y = ymax - (r + (sy + 0.5) / SUB) * cell;
+                        if (winding(x, y) != 0) on++;
+                    }
+                if (2 * on >= SUB * SUB) out[r] |= 1u << c;
             }
-        }
         printf("    { 0x%04lXu, %d, {", code, cols);
         for (int r = 0; r < rows; r++) printf("%s0x%05Xu", r ? ", " : " ", (unsigned)out[r]);
         printf(" } },   /* %s */\n", code == ' ' ? "space" : code == 0x2014 ? "em dash" : (char[2]){(char)code, 0});

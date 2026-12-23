@@ -73,9 +73,9 @@ if [ "$CHECK" = 1 ]; then
     exit 1
 fi
 
-# apply them again on clean sources and compare with the tree
+# apply them again on clean sources and compare with the tree (-E: Apple's patch leaves a deleted file empty)
 V=$(mktemp -d); trap 'rm -rf "$OUT" "$V"' EXIT
-apply() { patch -F0 -g0 -p1 --no-backup-if-mismatch -d "$1" -t -N -s < "$2" \
+apply() { patch -E -F0 -g0 -p1 --no-backup-if-mismatch -d "$1" -t -N -s < "$2" \
           || { echo "dev/export.sh: $(basename "$2") does not apply to clean sources" >&2; exit 1; }; }
 mkdir -p "$V/b" "$V/m" "$V/hb" "$V/hm"
 g "$B" archive "$(g "$B" rev-list --max-parents=0 HEAD)" | tar -x -C "$V/b"

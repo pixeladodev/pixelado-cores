@@ -68,11 +68,6 @@ void px_video_panel_size(int *w, int *h);
  * corner of the panel. The counter card drops its own FPS while it is on. */
 void px_video_hud(int on);
 void px_video_hud_fps(int fps_x10);
-/* Party's TOAST/TOAST_CLEAR (pixelado/toast.h): the notices drawn bottom-left over the game while the core has the
- * screen, stacked three deep (a fourth evicts the oldest) and each gone after its own time or ttl_ms (0: the
- * common duration). The render happens on the next frame (and on a repaint). */
-void px_video_toast(const char *text, int tone, int ttl_ms);
-void px_video_toast_clear(void);
 int px_video_grab(int panel, uint32_t *dst, int w, int h);
 int px_video_drop_master(void);
 int px_video_take_master(int ms);
@@ -100,6 +95,10 @@ int px_input_menu_held_ms(void);       /* a menu button held now, ms */
 void px_input_regain(void);            /* the screen came back: keys down ignored until let go, menu keys quiet 250 ms */
 void px_input_neutral(int on);         /* the game sees no buttons (the live menu: Party has the screen) */
 int px_input_any_pressed(uint32_t mask);   /* 1 once per press of one of these pad bits (the own pause card) */
+/* the fast-forward button: PX_FF_* (the live menu's ff.button, PIXELADO_FF_BUTTON; default R2). The game never sees it. */
+enum { PX_FF_NONE, PX_FF_L2, PX_FF_R2, PX_FF_L3, PX_FF_R3 };
+void px_input_ff_button(int b);
+int px_input_ff_pressed(void);             /* 1 once per press of it (not while F is held, not in the live menu) */
 
 /* ---- link.c: the libretro netpacket interface over TCP between the handhelds ---- */
 enum { PX_LINK_OFF, PX_LINK_CONNECTING, PX_LINK_LISTENING, PX_LINK_CONNECTED, PX_LINK_FAILED, PX_LINK_LOST };
@@ -156,5 +155,10 @@ int px_sys_conf_get(const char *key, char *out, size_t cap);   /* 1: found */
 void px_sys_conf_set(const char *key, const char *value);
 int px_sys_opts_tick(int *vol, int *bri);
 void px_sys_sound(int id);
+
+/* ---- link_<sys>.c: the core's answer to --link-query (common/README.md). A 4-character code, [A-Z0-9] checked by
+ * the caller: the link mode gpsp_serial=auto gives a cartridge with it: "none", "rfu", "mul_poke", "mul_aw1" or
+ * "mul_aw2". Prints nothing and changes no state. */
+const char *px_link_mode(const char *code);
 
 #endif

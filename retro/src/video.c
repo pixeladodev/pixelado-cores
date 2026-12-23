@@ -16,6 +16,7 @@
 #include "px.h"
 
 #include "pixelado/hud.h"
+#include "pixelado/partyctl.h"
 #include "pixelado/toast.h"
 
 #include <errno.h>
@@ -61,7 +62,9 @@ static uint32_t g_lut[65536];
 static px_canvas g_card;
 static uint32_t *g_null_game;     /* null: the game panel as it would be shown */
 static int g_hud_on, g_hud_fps = -1;   /* Pixelado's HUD (px_video_hud) and the rate it shows */
-static pxtoast_queue g_toasts;         /* Party's floating notices (px_video_toast); touched by the loop, copied for the presenter */
+static pxtoast_queue *g_toasts;        /* Party's floating notices (px_party_toasts): the channel fills it, the loop and the presenter draw it (own lock) */
+
+static int g_trows[32];                /* per buffer: the rows from the bottom its last frame has toasts in */
 
 static void lut_init(void)
 {
@@ -125,7 +128,7 @@ int px_video_scale_get(void) { return g_scale_fit; }
 
 /* the HUD over the game's picture just drawn (the video area is redrawn whole each frame, so nothing is left behind);
  * the toasts go over the picture as well, bottom-left, never on the HUD's corner or band (toast.h's geometry) */
-static void hud_over(uint32_t *dst, int pitch, int fbdev, const pxtoast_queue *tq)
+static void hud_over(uint32_t *dst, int pitch, int fbdev, int buf)
 {
     const pxhud_values v = { "GBA", g_hud_fps };
     if (g_hud_on) {
@@ -135,7 +138,7 @@ static void hud_over(uint32_t *dst, int pitch, int fbdev, const pxtoast_queue *t
             pxhud_draw_band(dst, pitch, g_W, g_H, video, &v);
         }
     }
-    if (tq) pxtoast_draw(dst, pitch, g_W, g_H, tq);
+    g_trows[buf] = pxtoast_draw(g_toasts, dst, pitch, g_W, g_H);
 }
 
 /* a frame (src, g_fw wide, packed) into a panel-sized buffer (pitch in pixels); the border is left as it is. buf: which
@@ -148,7 +151,10 @@ static void render_into(uint32_t *dst, int pitch, int buf, const uint16_t *src)
     if (g_dirty & (1u << buf)) {
         clear(dst, pitch, 0xFF000000u);
         g_dirty &= ~(1u << buf);
-    }
+    } else if (g_trows[buf] > 0)   /* the toasts of this buffer's last frame may lie on the borders */
+        for (y = g_H - g_trows[buf]; y < g_H; y++)
+            for (x = 0; x < g_W; x++) dst[(size_t)y * (size_t)pitch + (size_t)x] = 0xFF000000u;
+    g_trows[buf] = 0;
     for (y = 0; y < g_oh; y++) {
         uint32_t *d = dst + (size_t)(g_oy + y) * (size_t)pitch + g_ox;
         if (y > 0 && g_ymap[y] == g_ymap[y - 1]) {
@@ -244,7 +250,7 @@ static int fbdev_open(const px_video_cfg *cfg)
 
 /* the frame, scaled, into the back buffer, then shown with FBIOPAN_DISPLAY (which returns at the panel's vsync). Only
  * the presenter's thread calls it (see below). */
-static void fbdev_present(const uint16_t *src, int hud_on, int hud_fps, const pxtoast_queue *tq)
+static void fbdev_present(const uint16_t *src, int hud_on, int hud_fps)
 {
     const int off = fbd.can_pan ? fbd.pan_y : 0;
     const int idx = fbd.can_pan && off ? 1 : 0;
@@ -254,7 +260,7 @@ static void fbdev_present(const uint16_t *src, int hud_on, int hud_fps, const px
         const pxhud_values v = { "GBA", hud_fps };
         pxhud_draw_corner(dst, fbd.line / 4, g_W, g_H, &v);
     }
-    if (tq) pxtoast_draw(dst, fbd.line / 4, g_W, g_H, tq);
+    g_trows[idx] = pxtoast_draw(g_toasts, dst, fbd.line / 4, g_W, g_H);
     if (fbd.can_pan) {
         struct fb_var_screeninfo var;
         if (ioctl(fbd.fd, FBIOGET_VSCREENINFO, &var) == 0) {
@@ -294,18 +300,17 @@ static void pr_lock_idle(void)
     while (pr.busy) pthread_cond_wait(&pr_idle, &pr_mu);
 }
 
-static void present_frame(const uint16_t *src, int hud_on, int hud_fps, const pxtoast_queue *tq)
+static void present_frame(const uint16_t *src, int hud_on, int hud_fps)
 {
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
-        fbdev_present(src, hud_on, hud_fps, tq);
+        fbdev_present(src, hud_on, hud_fps);
         return;
     }
 #endif
     (void)src;
     (void)hud_on;
     (void)hud_fps;
-    (void)tq;
     if (pr.test_ms > 0) {
         struct timespec t = {pr.test_ms / 1000, (long)(pr.test_ms % 1000) * 1000000L};
         nanosleep(&t, NULL);
@@ -334,10 +339,9 @@ static void *pr_run(void *arg)
         {
             const uint16_t *src = pr.last;
             const int on = g_hud_on, fps = g_hud_fps;
-            const pxtoast_queue tq = g_toasts;
             pr.busy = 1;
             pr_unlock();
-            present_frame(src, on, fps, &tq);
+            present_frame(src, on, fps);
             pr_lock();
             pr.busy = 0;
             pthread_cond_broadcast(&pr_idle);
@@ -412,23 +416,6 @@ void px_video_hud_fps(int fps_x10)
 {
     pr_lock();
     g_hud_fps = fps_x10;
-    pr_unlock();
-}
-
-/* Party's floating notices: kept here so the loop's poll and the presenter's frame see one stack; the lock is held
- * around the queue's change (the presenter copies it under the same lock before rendering) */
-void px_video_toast(const char *text, int tone, int ttl_ms)
-{
-    pr_lock();
-    pxtoast_tick(&g_toasts, px_now_ms());
-    pxtoast_push(&g_toasts, text, (pxtoast_tone)tone, ttl_ms, px_now_ms());
-    pr_unlock();
-}
-
-void px_video_toast_clear(void)
-{
-    pr_lock();
-    pxtoast_clear(&g_toasts);
     pr_unlock();
 }
 
@@ -675,9 +662,13 @@ static void kms_close(void)
 #endif /* PX_HAVE_KMS */
 
 /* ======================================== the frontend's side ======================================== */
+static void toast_log(const char *line) { px_log("%s", line); }
+
 int px_video_open(const px_video_cfg *cfg)
 {
     lut_init();
+    g_toasts = px_party_toasts();
+    pxtoast_set_log(toast_log);
     g_game = cfg->game_panel ? 1 : 0;
     g_kms = 0;
 #ifdef PX_HAVE_FBDEV
@@ -745,7 +736,8 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
 {
     int y;
     if (!src || w <= 0 || h <= 0) return;
-    pxtoast_tick(&g_toasts, px_now_ms());
+    pxtoast_tick(g_toasts, px_now_ms());
+    pxtoast_frame(g_toasts);
     if (w != g_fw || h != g_fh || !g_frame) {
         pr_lock_idle();   /* the presenter reads the layout and the buffers: not while it presents */
         free(g_frame);
@@ -784,14 +776,14 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
         }
         if (t < 0) return;   /* (can't happen with three buffers) */
         render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t, g_frame);
-        hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0, &g_toasts);
+        hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0, t);
         k_queued = t;
         k_flip_queued();
         return;
     }
 #endif
     render_into(g_null_game, g_W, 0, g_frame);
-    hud_over(g_null_game, g_W, 0, &g_toasts);
+    hud_over(g_null_game, g_W, 0, 0);
 }
 
 px_canvas *px_video_card(void) { return &g_card; }
@@ -833,15 +825,17 @@ int px_video_grab(int panel, uint32_t *dst, int w, int h)
         pr_lock_idle();
         clear(dst, w, 0xFF000000u);
         render_into(dst, w, 31, g_frame);
-        hud_over(dst, w, 1, &g_toasts);
+        hud_over(dst, w, 1, 31);
         pr_unlock();
         return 1;
     }
 #endif
-    if (panel == g_game || (g_kms && g_npanels < 2)) {
+    if (panel == g_game && !g_kms && g_null_game) {   /* (null: the picture as the panel would have it) */
+        memcpy(dst, g_null_game, (size_t)w * (size_t)h * 4);
+    } else if (panel == g_game || (g_kms && g_npanels < 2)) {
         clear(dst, w, 0xFF000000u);
         render_into(dst, w, 31, g_frame);
-        hud_over(dst, w, 0, &g_toasts);
+        hud_over(dst, w, 0, 31);
     } else
         memcpy(dst, g_card.px, (size_t)w * (size_t)h * 4);
     return 1;
@@ -903,7 +897,7 @@ void px_video_repaint(void)
         k_pend = k_queued = -1;
         planes_clean();
         render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t, g_frame);
-        hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0, &g_toasts);
+        hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0, t);
         if (setcrtc(game_i(), gbuf[t].fb)) px_log("[kms] repaint: the game panel (%s)", strerror(errno));
         k_front = t;
         if (g_npanels == 2) {

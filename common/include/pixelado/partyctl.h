@@ -17,6 +17,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "pixelado/toast.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -59,11 +61,6 @@ typedef struct px_party_host {
     /* the HUD setting (OPT key=hud, CMD op=set key=hud; the core draws Pixelado's HUD while it is on): 1 on, 0 off,
      * -1 for a core without it. May be NULL */
     int (*hud_get)(void *ctx);
-    /* TOAST/TOAST_CLEAR from Party (the room notices for a player in a game, PA-NOTICE-006): the text is UTF-8, already
-     * translated and with the names resolved; tone as in pixelado/toast.h (0 info, 1 ok, 2 warn, 3 error); ttl_ms 0:
-     * the core's own duration. May be NULL */
-    void (*toast)(void *ctx, const char *text, int tone, int ttl_ms);
-    void (*toast_clear)(void *ctx);
 } px_party_host;
 
 /* fd: the channel; engine: "ds", "gba"...; caps: e.g. "pause-own,screen"; title: the game's name as the menu shows it;
@@ -73,6 +70,12 @@ int px_party_open(int fd, const char *engine, const char *caps, const char *titl
 int px_party_up(void);    /* the channel is there and Party hasn't gone */
 void px_party_close(void);
 int px_party_fd(void);    /* -1: none */
+
+/* Party's floating notices (PA-NOTICE-007, pixelado/toast.h): TOAST_IMG lines are received into this queue by the
+ * channel, TOAST_CLEAR empties it, in every call that reads the channel (menu, live menu, poll). The core draws it
+ * over its picture (pxtoast_draw / pxtoast_draw_overlay) and calls pxtoast_tick once a frame. It outlives the channel:
+ * toasts up leave on their own time. Caps: "toast-image" only where the core can show them. */
+pxtoast_queue *px_party_toasts(void);
 
 typedef enum px_party_menu_result {
     PX_PARTY_UNAVAILABLE,  /* no channel, or Party gone: the screen was never let go of; open the core's own menu */

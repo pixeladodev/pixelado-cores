@@ -11,6 +11,7 @@
 CC ?= cc
 SYS ?= retro
 NAME ?= $(SYS)
+PX_CORE ?= $(NAME)
 VERSION ?= 0.0.0
 OUT ?= build
 CORE_LIB ?=
@@ -27,14 +28,17 @@ ALSA ?= 0
 EVDEV ?= 0
 endif
 
+# the core's px_link_mode (--link-query): src/link_<sys>.c, when there is one for the system (gba: gpSP's answer)
+LINK_SRC := $(wildcard src/link_$(SYS).c)
 SRC := src/main.c src/core.c src/video.c src/audio.c src/input.c src/link.c src/card.c src/system.c src/log.c \
-       ../common/src/line.c ../common/src/partyctl.c ../common/src/roomctl.c ../common/src/hud.c ../common/src/toast.c
+       ../common/src/line.c ../common/src/fdq.c ../common/src/partyctl.c ../common/src/roomctl.c ../common/src/hud.c ../common/src/toast.c \
+       $(LINK_SRC)
 HDR := $(wildcard src/*.h include/*.h ../common/include/pixelado/*.h)
 # (CFLAGS and LDFLAGS are the caller's, added after ours)
 CFLAGS ?=
 PXFLAGS = $(OPT) -std=c99 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra \
           -Wno-unused-parameter -Wno-missing-field-initializers -Iinclude -I../common/include \
-          -DPX_SYS='"$(SYS)"' -DPX_VERSION='"$(VERSION)"' -DPX_DEFAULT_OPTIONS='"$(DEFAULT_OPTIONS)"' \
+          -DPX_SYS='"$(SYS)"' -DPX_CORE='"$(PX_CORE)"' -DPX_VERSION='"$(VERSION)"' -DPX_DEFAULT_OPTIONS='"$(DEFAULT_OPTIONS)"' \
           -ffile-prefix-map=$(CURDIR)/=retro/ -ffile-prefix-map=$(abspath $(CURDIR)/..)/=
 LDFLAGS ?=
 LIBS := -lm -lpthread
@@ -80,6 +84,8 @@ test: $(OUT)/pixelado-core-fake
 	sh tests/scale.sh $(OUT)/pixelado-core-fake
 	sh tests/toast.sh $(OUT)/pixelado-core-fake
 	sh tests/pace.sh $(OUT)/pixelado-core-fake
+	sh tests/link_query.sh $(OUT)/pixelado-core-fake
+	sh tests/ff.sh $(OUT)/pixelado-core-fake
 
 clean:
 	rm -rf $(OUT)

@@ -1,7 +1,7 @@
 #!/bin/sh
-# Party's TOAST/TOAST_CLEAR on the null display (the fake core at 640x480): the plate lands bottom-left over the
-# game's picture, and TOAST_CLEAR takes it away again (ttl_ms long enough that only the clear can). The HUD's corner
-# (top-right) stays free.
+# Party's TOAST_IMG / TOAST_CLEAR on the null display (the fake core at 640x480): an image sent in an fd lands
+# bottom-left over the game's picture (6 px in, 6 px up); TOAST_CLEAR takes it away; a bad image is dropped and the
+# game goes on. The HUD's corner (top-right) stays free.
 #   tests/toast.sh build/pixelado-core-fake
 set -eu
 BIN=${1:?the frontend built with the fake core}
@@ -10,8 +10,10 @@ trap 'rm -rf "$T"' EXIT
 : > "$T/game.bin"
 export PIXELADO_CORE_CONFIG="$T/conf"
 python3 - "$BIN" "$T" <<'PY'
-import os, socket, subprocess, sys, threading, time
+import os, socket, struct, subprocess, sys, tempfile, threading, time
 BIN, T = sys.argv[1], sys.argv[2]
+AR24 = 0x34325241
+GREEN = (0x00, 0xFF, 0x00)
 fails = []
 def check(name, ok):
     print(("ok   " if ok else "FAIL ") + name)
@@ -21,9 +23,10 @@ def run(name, script):
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     fd = b.fileno()
     ppm = os.path.join(T, name + ".ppm")
+    logp = os.path.join(T, name + ".log")
     p = subprocess.Popen([BIN, "--video", "null", "--null-size", "640x480", "--audio", "null", "--input", "none",
                           "--party-fd", str(fd), "--frames", "110", "--dump-frame", "90:" + ppm,
-                          "--log", os.path.join(T, name + ".log"), os.path.join(T, "game.bin")],
+                          "--log", logp, os.path.join(T, "game.bin")],
                          pass_fds=[fd], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     b.close()
     def talk():
@@ -37,7 +40,7 @@ def run(name, script):
                 if not d: return
                 buf += d
             if b"HELLO" not in buf: return
-            script(a)
+            script(a, buf)
         except Exception as e:
             print("party error", repr(e))
     th = threading.Thread(target=talk, daemon=True)
@@ -45,18 +48,22 @@ def run(name, script):
     rc = p.wait(timeout=20)
     th.join(2)
     a.close()
-    return rc, ppm, p.stderr.read().decode()
+    log = open(logp, "rb").read().decode(errors="replace") if os.path.exists(logp) else ""
+    return rc, ppm, log
 
 def send(sock, line):
     sock.sendall((line + "\n").encode())
 
-def toast_shown(a):
-    send(a, "TOAST seq=1 text=Ana%20se%20uni%C3%B3%20a%20la%20sala tone=info ttl_ms=60000")
-
-def toast_cleared(a):
-    toast_shown(a)
-    time.sleep(0.25)
-    send(a, "TOAST_CLEAR")
+def send_img(sock, seq, w, h, ttl, hdr_seq=None):
+    """a TOAST_IMG: an unlinked file with the header and w*h opaque green pixels, its fd on the line"""
+    f = tempfile.TemporaryFile()
+    px = struct.pack("<I", 0xFF00FF00) * (w * h)
+    f.write(b"PXT1" + struct.pack("<7I", 32, seq if hdr_seq is None else hdr_seq, w, h, w * 4, AR24, 0) + px)
+    f.flush()
+    f.seek(0)
+    line = ("TOAST_IMG seq=%d w=%d h=%d ttl_ms=%d\n" % (seq, w, h, ttl)).encode()
+    socket.send_fds(sock, [line], [f.fileno()])
+    f.close()
 
 def pixel(ppm, x, y):
     d = open(ppm, "rb").read()
@@ -65,18 +72,45 @@ def pixel(ppm, x, y):
     o = (y * w + x) * 3
     return tuple(parts[3][o:o + 3])
 
-rc, ppm, err = run("shown", toast_shown)
+def shown(a, buf):
+    send_img(a, 1, 40, 12, 60000)
+
+def cleared(a, buf):
+    send_img(a, 1, 40, 12, 60000)
+    time.sleep(0.3)
+    send(a, "TOAST_CLEAR")
+
+def rejected(a, buf):
+    send_img(a, 2, 40, 12, 60000, hdr_seq=9)   # the header's seq is not the line's: dropped
+    time.sleep(0.3)
+
+rc, ppm, log = run("shown", shown)
 check("shown: exit 0", rc == 0)
 if rc == 0:
-    # the info plate's frame on the bottom row 10 px in from the left (past the rounded corner): accent.light
-    check("shown: the toast plate is at the bottom-left", pixel(ppm, 16, 473) == (0x9C, 0xBE, 0xFF))
-    check("shown: the plate is night.950 inside the frame", pixel(ppm, 16, 472) == (0x07, 0x0B, 0x17))
-    check("shown: the HUD corner stays free", pixel(ppm, 632, 8) != (0x9C, 0xBE, 0xFF))
+    check("shown: the toast lands bottom-left, 6 px in and 6 px up", pixel(ppm, 16, 470) == GREEN)
+    check("shown: the toast's top edge is 12 px above the bottom margin", pixel(ppm, 16, 461) != GREEN)
+    check("shown: nothing below the bottom margin", pixel(ppm, 16, 474) != GREEN)
+    check("shown: the HUD corner stays free", pixel(ppm, 632, 8) != GREEN)
 
-rc, ppm, err = run("cleared", toast_cleared)
+rc, ppm, log = run("cleared", cleared)
 check("cleared: exit 0", rc == 0)
 if rc == 0:
-    check("cleared: TOAST_CLEAR took the plate away", pixel(ppm, 16, 473) != (0x9C, 0xBE, 0xFF))
+    check("cleared: TOAST_CLEAR took the toast away", pixel(ppm, 16, 470) != GREEN)
+
+def expired(a, buf):
+    send_img(a, 1, 40, 12, 700)
+
+rc, ppm, log = run("expired", expired)
+check("expired: exit 0", rc == 0)
+if rc == 0:
+    check("expired: nothing of the toast is left on the border under the game", pixel(ppm, 16, 470) == (0, 0, 0))
+    check("expired: the frame times with and without it are logged once", log.count("[toast] with: frames=") == 1)
+
+rc, ppm, log = run("rejected", rejected)
+check("rejected: exit 0 (the game goes on)", rc == 0)
+if rc == 0:
+    check("rejected: no toast drawn", pixel(ppm, 16, 470) != GREEN)
+    check("rejected: one log line says why", "[toast] dropped: seq does not match the line" in log)
 
 print("toast: all passed" if not fails else "toast: %d FAILED" % len(fails))
 sys.exit(1 if fails else 0)

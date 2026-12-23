@@ -1,0 +1,370 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: A or X touch while the stylus's cursor is active, and Party's new defaults (PA-EMU-016)
+
+PIXELADO_DS_BUTTONS takes a=touch|none and x=touch|none. A press made while the cursor is
+shown is the touch until it is let go and never reaches the game; any other press is the
+game's. The cursor stays on screen during a touch. The defaults are Party's: L2 swap, R2
+fast-forward, L3 blow, R3 cycle, A touch. The words of an older Party mean what they did.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/ds_buttons.cpp b/bananads/src/ds_buttons.cpp
+index 1272f67..8fd947f 100644
+--- a/bananads/src/ds_buttons.cpp
++++ b/bananads/src/ds_buttons.cpp
+@@ -60,18 +60,37 @@ DsButtons ds_buttons_merge(const DsButtons& base, const DsButtons& over) {
+     DsButtons out = base;
+     for (int i = 0; i < DSB_COUNT; i++)
+         if (over.act[i] != DSB_DEFAULT) out.act[i] = over.act[i];
++    for (int i = 0; i < DSF_COUNT; i++)
++        if (over.face[i] != DSB_DEFAULT) out.face[i] = over.face[i];
+     return out;
+ }
+ 
+-DsButtons ds_buttons_fbdev_defaults() {
++DsButtons ds_buttons_defaults() {
+     DsButtons out;
+     out.act[DSB_L2] = DSB_SWAP;
+-    out.act[DSB_R2] = DSB_TOUCH;
++    out.act[DSB_R2] = DSB_FF;
+     out.act[DSB_L3] = DSB_BLOW;
+     out.act[DSB_R3] = DSB_CYCLE;
++    out.face[DSF_A] = DSB_TOUCH;
++    out.face[DSF_X] = DSB_NONE;
+     return out;
+ }
+ 
++bool ds_face_touches(const DsButtons& db, DsFaceId id) {
++    bool said = false;
++    for (const DsButtonAction a : db.act) said |= a != DSB_DEFAULT;
++    for (const DsButtonAction a : db.face) said |= a != DSB_DEFAULT;
++    return (said ? db.face[id] : ds_buttons_defaults().face[id]) == DSB_TOUCH;
++}
++
++uint32_t FaceTouch::step(uint32_t held, uint32_t mask, bool active) {
++    const uint32_t pressed = held & ~prev_;
++    prev_ = held;
++    touch_ &= held;
++    if (active) touch_ |= pressed & mask;
++    return held & ~touch_;
++}
++
+ DsButtons ds_buttons_parse(const char* env) {
+     DsButtons out;
+     if (!env || !*env) return out;
+@@ -91,6 +110,11 @@ DsButtons ds_buttons_parse(const char* env) {
+                     if (parse_one((DsButtonId)i, v, &a)) out.act[i] = a;
+                     break;
+                 }
++                for (int i = 0; i < DSF_COUNT; i++) {
++                    if (k != (i == DSF_A ? "a" : "x")) continue;
++                    if (v == "touch") out.face[i] = DSB_TOUCH;
++                    else if (v == "none") out.face[i] = DSB_NONE;
++                }
+             }
+         }
+         if (comma == std::string::npos) break;
+diff --git a/bananads/src/ds_buttons.h b/bananads/src/ds_buttons.h
+index 9fd8946..9c752d1 100644
+--- a/bananads/src/ds_buttons.h
++++ b/bananads/src/ds_buttons.h
+@@ -2,17 +2,23 @@
+ // environment when Party launches the engine: "l2=<...>,r2=<...>,l3=<...>,r3=<...>". The options are swap (swap
+ // the screens), ff (fast-forward toggle), blow (blow on the mic while held), touch (press the touch at the virtual
+ // stylus while held), menu (the in-game menu), cycle (cycle the screen layouts: fbdev/muOS only; KMS treats it as
+-// none), l (as the DS's L: L2 only), r (as the DS's R: R2 only) and none. A missing or invalid entry leaves that button's behaviour as it is without the variable (the
++// none), l (as the DS's L: L2 only), r (as the DS's R: R2 only) and none. The game's own A and X can touch too
++// (PA-EMU-016): "a=touch", "x=touch" (or none, the game's button and nothing else), and only while the stylus's
++// cursor is active (FaceTouch below); the same words from an older Party leave them out: A and X are the game's. A missing or invalid entry leaves that button's behaviour as it is without the variable (the
+ // frontends' own defaults or settings), and so does a missing or empty variable.
+ #pragma once
+ 
++#include <cstdint>
++
+ namespace bananads {
+ 
+-enum DsButtonId { DSB_L2 = 0, DSB_R2, DSB_L3, DSB_R3, DSB_COUNT };
++enum DsButtonId { DSB_L2 = 0, DSB_R2, DSB_L3, DSB_R3, DSB_COUNT };  // the buttons a DS game has no use for
++enum DsFaceId { DSF_A = 0, DSF_X, DSF_COUNT };                       // the game's buttons that can also touch
+ enum DsButtonAction { DSB_DEFAULT = 0, DSB_CYCLE, DSB_MENU, DSB_L, DSB_R, DSB_SWAP, DSB_FF, DSB_BLOW, DSB_TOUCH, DSB_NONE };
+ 
+ struct DsButtons {
+     DsButtonAction act[DSB_COUNT] = {DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT};
++    DsButtonAction face[DSF_COUNT] = {DSB_DEFAULT, DSB_DEFAULT};  // DSB_TOUCH, DSB_NONE or not said
+ };
+ 
+ // parses the variable's value; entries are separated by commas and may have spaces around them. Anything unknown,
+@@ -23,9 +29,28 @@ DsButtons ds_buttons_parse(const char* env);
+ // not default replaces base's, the others keep base's
+ DsButtons ds_buttons_merge(const DsButtons& base, const DsButtons& over);
+ 
+-// the fbdev/muOS defaults for the four buttons when no PIXELADO_DS_BUTTONS entry or setting says otherwise (product
+-// decision, 2026-12-22): l2=swap, r2=touch, l3=blow, r3=cycle. KMS keeps its own.
+-DsButtons ds_buttons_fbdev_defaults();
++// the defaults, Party's own (product decision, 2026-12-23): l2=swap, r2=ff, l3=blow, r3=cycle, a=touch. The layouts
++// are fbdev/muOS only: on KMS cycle is nothing.
++DsButtons ds_buttons_defaults();
++
++// whether a face button touches: as said, or the default when nothing at all was said. An older Party says the four
++// buttons and no face: they stay the game's.
++bool ds_face_touches(const DsButtons& db, DsFaceId id);
++
++// A or X as the touch (PA-EMU-016, product decision 2026-12-23). A press made while the stylus's cursor is active is
++// the touch until the button is let go, however long (a drag), and the game never sees it; any other press is the
++// game's until it is let go, even if the cursor comes back meanwhile. So a press never changes hands halfway.
++class FaceTouch {
++public:
++    // held: the DS keys down now; mask: the keys that can touch; active: the cursor is active
++    // (stylus_visible). Returns the keys the game gets.
++    uint32_t step(uint32_t held, uint32_t mask, bool active);
++    bool touching() const { return touch_ != 0; }
++    void reset() { prev_ = touch_ = 0; }
++
++private:
++    uint32_t prev_ = 0, touch_ = 0;
++};
+ 
+ const char* ds_buttons_name(DsButtonId id);
+ const char* ds_buttons_action_name(DsButtonAction a);
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index ce5d15f..d942d2c 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -18,8 +18,8 @@
+ // fbdev.layout_button (l2 | r2 | l3 | r3 | none: cycle the layout; default r3), fbdev.ff_speed (2 | 3 | max),
+ // fbdev.stats (log every N presented frames), kms.fps (the FPS counter in the panel's top-right
+ // corner: BananaOS's key and menu row, the same setting; Party's menu has the row too).
+-// PIXELADO_DS_BUTTONS (PA-EMU-012) chooses L2, R2, L3 and R3 (touch included); its defaults here (muOS, product
+-// decision 2026-12-22) are L2 swap, R2 touch, L3 blow, R3 cycle. PIXELADO_DS_STYLUS=left|right|off selects the
++// PIXELADO_DS_BUTTONS (PA-EMU-016) chooses L2, R2, L3 and R3 (touch included) and whether A or X touch while the
++// stylus's cursor is active; the defaults (ds_buttons.h) are L2 swap, R2 fast-forward, L3 blow, R3 cycle, A touch. PIXELADO_DS_STYLUS=left|right|off selects the
+ // virtual stylus's stick (default left).
+ #include <algorithm>
+ #include <atomic>
+@@ -715,7 +715,7 @@ struct FbFrontend {
+     std::string swap_how = "l2";
+     std::string layout_how = "r3";
+     // L2, R2, L3, R3 jobs (PIXELADO_DS_BUTTONS, PA-EMU-012). The default is the frontend's own (ds_buttons.h, the
+-    // muOS defaults): L2 swaps the screens, R2 touches, L3 blows, R3 cycles the layouts (and fbdev.menu/swap/
++    // defaults): L2 swaps the screens, R2 fast-forwards, L3 blows, R3 cycles the layouts (and fbdev.menu/swap/
+     // layout_button can move menu, swap and layout to another button); a valid entry in PIXELADO_DS_BUTTONS overrides.
+     enum ButtonJob { BJ_NONE, BJ_CYCLE, BJ_SWAP, BJ_MENU, BJ_L, BJ_R, BJ_FF, BJ_BLOW, BJ_TOUCH };
+     ButtonJob btn_job[DSB_COUNT] = {BJ_NONE, BJ_NONE, BJ_NONE, BJ_NONE};
+@@ -735,7 +735,10 @@ struct FbFrontend {
+         }
+     }
+     DsButtons ds_env;  // PIXELADO_DS_BUTTONS as it came, then as Party changed it in its in-game menu (ds.buttons)
++    uint32_t face_mask = 0;  // A and X when they touch (PA-EMU-016)
++    FaceTouch face_touch;
+     void apply_ds_buttons(const DsButtons& db) {
++        face_mask = (ds_face_touches(db, DSF_A) ? KeyA : 0) | (ds_face_touches(db, DSF_X) ? KeyX : 0);
+         const auto from_name = [](const std::string& b) -> int {
+             if (b == "l2") return DSB_L2;
+             if (b == "r2") return DSB_R2;
+@@ -756,9 +759,9 @@ struct FbFrontend {
+                 default: return BJ_NONE;
+             }
+         };
+-        // The muOS/fbdev defaults (ds_buttons.h, product decision 2026-12-22). fbdev.menu/swap/layout_button can move
++        // The defaults (ds_buttons.h, product decision 2026-12-23). fbdev.menu/swap/layout_button can move
+         // menu, swap and layout to another button.
+-        const DsButtons defs = ds_buttons_fbdev_defaults();
++        const DsButtons defs = ds_buttons_defaults();
+         for (int i = 0; i < DSB_COUNT; i++) btn_job[i] = job_of(defs.act[i]);
+         const auto set_cfg = [&](const std::string& how, ButtonJob job) {
+             const int i = from_name(how);
+@@ -1928,7 +1931,9 @@ struct FbFrontend {
+                 for (int i = 0; i < DSB_COUNT; i++)
+                     if (btn_job[i] == BJ_SWAP && (bm & (1u << i))) swap_down = true;
+                 holds_tick(now, swap_down);
+-                in_keys = ds_keys_eff(true) & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
++                // (the cursor as the player last saw it: a press on it is a touch, any other is the game's)
++                const bool cursor = stylus_on && stylus_visible(stylus, now);
++                in_keys = face_touch.step(ds_keys_eff(true), face_mask, cursor) & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
+                 bool blow_now = false;
+                 for (int i = 0; i < DSB_COUNT; i++) {
+                     if (btn_job[i] == BJ_BLOW && (bm & (1u << i))) blow_now = true;
+@@ -1953,6 +1958,7 @@ struct FbFrontend {
+             } else {
+                 holds_cancel();   // (the menu's chord: a divider hold ends without a swap, PA-GAME-023)
+                 in_keys = 0;
++                face_touch.reset();
+                 if (blow_latched) {
+                     blow_latched = false;
+                     emu.mic().blow(0);
+@@ -1976,10 +1982,11 @@ struct FbFrontend {
+                 const int dx = std::clamp((px - r.x) * 256 / std::max(1, r.w), 0, 255);
+                 const int dy = std::clamp((py - r.y) * 192 / std::max(1, r.h), 0, 191);
+                 in_touch = (dy << 16) | dx;
+-            } else if (stylus_on && touch_button_down()) {
++            } else if (stylus_on && (touch_button_down() || face_touch.touching())) {
+                 in_touch = (stylus_touch_y(stylus) << 16) | stylus_touch_x(stylus);
+             } else
+                 in_touch = -1;
++            stylus.touching = stylus_on && (touch_button_down() || face_touch.touching());
+             const bool stylus_draw_now = stylus_on && stylus_visible(stylus, now);
+ 
+             if (menu_on && emu.room_hold_others() > 0) { open_menu(-1); continue; }
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 6c20d77..ade24c5 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -1766,7 +1766,9 @@ static void pad_init(const Config& cfg) {
+     pad_ds_apply(g_ds_env);
+ }
+ // L2, R2, L3 and R3 as a DS button set (the environment at start, Party's in-game menu after)
++static uint32_t g_face_mask = 0;  // A and X when they touch at the stylus's cursor (PA-EMU-016)
+ static void pad_ds_apply(const DsButtons& db) {
++    g_face_mask = (ds_face_touches(db, DSF_A) ? KeyA : 0) | (ds_face_touches(db, DSF_X) ? KeyX : 0);
+     static const int idx[DSB_COUNT] = {P_L2, P_R2, P_L3, P_R3};
+     for (int i = 0; i < DSB_COUNT; i++) {
+         int t = -1;
+@@ -3208,6 +3210,8 @@ int run_kms(Emu& emu, const Config& cfg) {
+     StylusState stylus{};
+     float lstick_ax = 0, lstick_ay = 0, rstick_ax = 0, rstick_ay = 0;  // normalized -1..1 raw stick axes
+     long long stylus_last_ms = now_us() / 1000;
++    FaceTouch face_touch;     // A or X as the touch, while the cursor is active (PA-EMU-016)
++    uint32_t game_keys = 0;   // the pad's keys without the one that is touching
+     bool virtual_touch_was = false;
+     dp.stylus_on = stylus_on;
+     // the menu: the game paused at its next frame, the flips in flight done, then the menu until it closes; the
+@@ -3710,6 +3714,9 @@ int run_kms(Emu& emu, const Config& cfg) {
+             bool real_touch = false;
+             for (const auto& d : devs)
+                 if (d.touch && d.panel == (dp.swapped ? 0 : 1) && d.down) real_touch = true;
++            game_keys = face_touch.step(hot ? 0 : keys, g_face_mask, stylus_on && !dp.comp.on() && stylus_visible(stylus, nowms));
++            touch_btn = touch_btn || face_touch.touching();
++            stylus.touching = stylus_on && touch_btn;
+             const bool virt = stylus_on && touch_btn && !real_touch && !dp.comp.on();
+             if (virt) {
+                 in_touch = (stylus_touch_y(stylus) << 16) | stylus_touch_x(stylus);
+@@ -3721,7 +3728,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             dp.stylus = stylus;
+             dp.stylus_on = stylus_on;
+         }
+-        in_keys = hot ? 0 : keys | stick_keys;  // while F is held the game sees no buttons
++        in_keys = hot ? 0 : game_keys | stick_keys;  // while F is held the game sees no buttons
+         if (menu_on && !g_quit && emu.room_hold_others() > 0) open_menu(-1);   // another player's menu: the room paused
+         if (menu_test > 0 && !menu_tested && now_us() - t_start > 3000000) {
+             menu_tested = true;
+diff --git a/bananads/src/stylus.cpp b/bananads/src/stylus.cpp
+index 38d5f59..97ae46a 100644
+--- a/bananads/src/stylus.cpp
++++ b/bananads/src/stylus.cpp
+@@ -58,7 +58,7 @@ bool stylus_step(StylusState& st, float ax, float ay, double dt_s, long long now
+ }
+ 
+ bool stylus_visible(const StylusState& st, long long now_ms) {
+-    return now_ms >= st.last_active_ms && now_ms - st.last_active_ms <= kStylusIdleMs;
++    return st.touching || (now_ms >= st.last_active_ms && now_ms - st.last_active_ms <= kStylusIdleMs);
+ }
+ 
+ int stylus_touch_x(const StylusState& st) { return std::clamp((int)std::lround(st.x), 0, 255); }
+diff --git a/bananads/src/stylus.h b/bananads/src/stylus.h
+index ec11a62..3820fed 100644
+--- a/bananads/src/stylus.h
++++ b/bananads/src/stylus.h
+@@ -2,7 +2,8 @@
+ // crosshair over the bottom screen (left or right stick, or off: PIXELADO_DS_STYLUS=left|right|off; the frontend
+ // chooses the default: left on muOS/fbdev, off on BananaOS/kms, which has a real touchscreen), and a button whose
+ // job is touch (PIXELADO_DS_BUTTONS, "touch") presses the touch at the crosshair while held (drag works while held).
+-// The crosshair is shown for kStylusIdleMs after the stick last moved. Coordinates are the DS's touch coordinates
++// The game's A or X can be that button too, only while the cursor is active (ds_buttons.h, FaceTouch).
++// The cursor is active, and shown, for kStylusIdleMs after the stick last moved, and while it is touching. Coordinates are the DS's touch coordinates
+ // (0..255 x 0..191), clamped; the frontend maps them into the rect where the bottom screen is drawn.
+ #pragma once
+ 
+@@ -30,6 +31,7 @@ struct StylusState {
+     float x = 128.0f, y = 96.0f;   // DS touch coordinates (0..255 x 0..191)
+     float hold_s = 0.0f;           // how long the stick has been deflected continuously (for acceleration)
+     long long last_active_ms = -(1LL << 60);
++    bool touching = false;         // a button is touching at the cursor: it stays shown (set by the frontend)
+ };
+ 
+ // Moves the crosshair by the normalized stick axes (-1..1) over dt_s; returns true while past the deadzone
+@@ -37,7 +39,7 @@ struct StylusState {
+ // while held, and the result is clamped to 0..255 x 0..191).
+ bool stylus_step(StylusState& st, float ax, float ay, double dt_s, long long now_ms);
+ 
+-// True while the crosshair is to be drawn (the stick moved within kStylusIdleMs).
++// True while the cursor is active, which is when it is drawn: the stick moved within kStylusIdleMs, or it is touching.
+ bool stylus_visible(const StylusState& st, long long now_ms);
+ 
+ // The DS touch coordinates sent to the emulator (rounded and clamped to 0..255 x 0..191).
+diff --git a/bananads/tests/ds_buttons_test.cpp b/bananads/tests/ds_buttons_test.cpp
+index 6c55f89..a9654c6 100644
+--- a/bananads/tests/ds_buttons_test.cpp
++++ b/bananads/tests/ds_buttons_test.cpp
+@@ -55,17 +55,17 @@ int main() {
+         CHECK(ds_buttons_parse("l2=none,l2=cycle").act[DSB_L2] == DSB_CYCLE);
+         CHECK(ds_buttons_parse("l2=none,l2=bad").act[DSB_L2] == DSB_NONE);
+     }
+-    // the muOS/fbdev defaults (product decision 2026-12-22): L2 swap, R2 touch, L3 blow, R3 cycle
++    // the defaults, Party's own (product decision 2026-12-23): L2 swap, R2 fast-forward, L3 blow, R3 cycle, A touch
+     {
+-        const DsButtons d = ds_buttons_fbdev_defaults();
++        const DsButtons d = ds_buttons_defaults();
+         CHECK(d.act[DSB_L2] == DSB_SWAP);
+-        CHECK(d.act[DSB_R2] == DSB_TOUCH);
++        CHECK(d.act[DSB_R2] == DSB_FF);
+         CHECK(d.act[DSB_L3] == DSB_BLOW);
+         CHECK(d.act[DSB_R3] == DSB_CYCLE);
+     }
+     // the runtime set (CMD op=set key=ds.buttons): a full value replaces all four, a partial one keeps the rest
+     {
+-        const DsButtons base = ds_buttons_fbdev_defaults();
++        const DsButtons base = ds_buttons_defaults();
+         const DsButtons full = ds_buttons_parse("l2=menu,r2=ff,l3=none,r3=swap");
+         const DsButtons m = ds_buttons_merge(base, full);
+         CHECK(m.act[DSB_L2] == DSB_MENU && m.act[DSB_R2] == DSB_FF && m.act[DSB_L3] == DSB_NONE && m.act[DSB_R3] == DSB_SWAP);
+@@ -76,6 +76,35 @@ int main() {
+         const DsButtons bad = ds_buttons_parse("l2=bogus");
+         CHECK(ds_buttons_merge(base, bad).act[DSB_L2] == DSB_SWAP);
+     }
++    // A and X as the touch (PA-EMU-016)
++    {
++        const auto face = [](const char* env, DsFaceId id) { return ds_face_touches(ds_buttons_parse(env), id); };
++        CHECK(face(nullptr, DSF_A) && !face(nullptr, DSF_X));                    // nothing said: the default, A
++        CHECK(!face("l2=swap,r2=touch,l3=blow,r3=cycle", DSF_A));                // an older Party: A is the game's
++        CHECK(!face("l2=swap,a=none,x=touch", DSF_A) && face("l2=swap,a=none,x=touch", DSF_X));
++        CHECK(face("a=touch", DSF_A) && !face("l2=swap,a=ff", DSF_A));           // A only touches: no other job
++        const DsButtons live = ds_buttons_merge(ds_buttons_parse("l2=swap,a=touch,x=none"), ds_buttons_parse("a=none,x=touch"));
++        CHECK(!ds_face_touches(live, DSF_A) && ds_face_touches(live, DSF_X) && live.act[DSB_L2] == DSB_SWAP);
++    }
++    // a press never changes hands halfway: the game's A stays the game's, the touch stays the touch
++    {
++        const uint32_t A = 1, B = 2, X = 1u << 10;
++        FaceTouch t;
++        CHECK(t.step(A | B, A, false) == (A | B) && !t.touching());   // no cursor: the game's A
++        CHECK(t.step(A | B, A, true) == (A | B) && !t.touching());    // the cursor comes while it is held: still the game's
++        CHECK(t.step(B, A, true) == B && !t.touching());
++        CHECK(t.step(A | B, A, true) == B && t.touching());           // pressed on the cursor: a touch, B goes on
++        CHECK(t.step(A, A, false) == 0 && t.touching());              // a long drag: a touch until it is let go
++        CHECK(t.step(0, A, false) == 0 && !t.touching());
++        CHECK(t.step(A, A, false) == A && !t.touching());             // the cursor went: the game's A again
++        t.reset();
++        CHECK(t.step(X, A, true) == X && !t.touching());              // X is not the chosen one
++        CHECK(t.step(X | A, 0, true) == (X | A) && !t.touching());    // none chosen: never a touch
++        int seen = 0;                                                 // a game that uses A gets every press of it
++        t.reset();
++        for (int i = 0; i < 100; i++) { seen += t.step(A, A, false) == A; t.step(0, A, false); }
++        CHECK(seen == 100);
++    }
+     if (fails) { std::fprintf(stderr, "ds_buttons: %d failure(s)\n", fails); return 1; }
+     std::printf("ds_buttons: all passed\n");
+     return 0;
+diff --git a/bananads/tests/stylus_test.cpp b/bananads/tests/stylus_test.cpp
+index bc59b39..0e194d0 100644
+--- a/bananads/tests/stylus_test.cpp
++++ b/bananads/tests/stylus_test.cpp
+@@ -76,6 +76,10 @@ int main() {
+         CHECK(stylus_visible(st, 5000 + kStylusIdleMs));
+         CHECK(!stylus_visible(st, 5000 + kStylusIdleMs + 1));
+         CHECK(!stylus_visible(StylusState{}, 0));
++        st.touching = true;                                     // a long touch keeps the cursor on screen
++        CHECK(stylus_visible(st, 5000 + 10 * kStylusIdleMs));
++        st.touching = false;                                    // let go: hidden, the button is the game's again
++        CHECK(!stylus_visible(st, 5000 + 10 * kStylusIdleMs));
+     }
+     // layout transform: the 256x192 touch space maps onto the rect where the bottom screen is drawn (any layout)
+     {

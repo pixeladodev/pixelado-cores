@@ -35,8 +35,14 @@ channel (`common/`). About 3,000 lines of C99.
 - **Sound:** ALSA `default` at the core's rate (the GBA core asks gpSP for 32768 Hz), stereo, 64 ms of buffer.
 - **Buttons:** every pad and keyboard under `/dev/input`, read, never grabbed. A east and B south (Nintendo layout),
   X, Y, L, R, Start, Select, the d-pad, the hat and the left stick as the d-pad. F + Start quits; F alone, HOME, F2 or
-  L3 open the menu when let go (and only if pressed while the game had the screen). On muOS (`PX_MUOS`): muOS-Keys
-  order, A south and B east; Home is `BTN_MODE` (F) and L3 is not Home.
+  L3 open the menu when let go (and only if pressed while the game had the screen; not L3 when it is the fast-forward
+  button). On muOS (`PX_MUOS`): muOS-Keys order, A south and B east; Home is `BTN_MODE` (F) and L3 is not Home.
+- **Fast-forward:** one button toggles 2x speed: `PIXELADO_FF_BUTTON` = `none`, `l2`, `r2`, `l3` or `r3` (default `r2`;
+  missing, empty or unknown: `r2`). Party's menu changes it live with `CMD op=set key=ff.button value=0..4` (0 none,
+  1 L2, 2 R2, 3 L3, 4 R3; other values ignored); the core does not save it. Each loop runs two core frames and shows
+  the last one; the sound of both is halved to one buffer's length, and the pace stays one period a loop. Never in a
+  room (a session role, or `--room-ctl`): it is off there. The game never sees L2, R2, L3 or R3. F held, or the live
+  menu, does not toggle it.
 - **On muOS (fbdev):** the one panel of `/dev/fb0` (XRGB8888), its size from `FBIOGET_VSCREENINFO`; the mode and the
   frame as found are saved on open and put back on close (MUOS-APPS §7.6). While Party has the screen nothing is
   presented (`drop_master`); `repaint` shows the last frame again. `XDG_RUNTIME_DIR` and `PIPEWIRE_RUNTIME_DIR`
@@ -83,6 +89,7 @@ pixelado-core-<sys> [options] ROM
   --save-dir DIR  --save-name NAME  --system-dir DIR (the BIOS)  --option key=value (a core option)  --title TEXT
   --scale fit|integer  --set screen.scale=fit|integer  --screen top|bottom  --top CONNECTOR (BANANADS_TOP)  --video fbdev|kms|null  --audio alsa|null  --input evdev|none|script:F
   --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps
+  --link-query CODE [CODE ...]   first argument only: the link mode of each game code, then exit (common/README.md)
 ```
 
 (`--video fbdev` exists in builds with `FBDEV=1`; `PIXELADO_CORE_FB` names the framebuffer device, `/dev/fb0` by default.)
@@ -92,6 +99,6 @@ pixelado-core-<sys> [options] ROM
 ```sh
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a VERSION=0.1.1   # cores/gba/gpsp/build/ does this for the handhelds
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a KMS=0 FBDEV=1 MUOS=1   # the muOS (H700) build
-make -C retro fake test                                           # the loopback test with the fake core (a Mac too)
+make -C retro fake test                                           # the loopback, scale, pace and --link-query tests with the fake core (a Mac too)
 python3 retro/tests/party_room.py retro/build/pixelado-core-fake  # two cores with a scripted Party and room
 ```

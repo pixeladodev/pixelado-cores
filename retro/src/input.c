@@ -5,8 +5,10 @@
  * pressed while the game had the screen (ROOM-PROTOCOL §12.7: the F that closes Party's menu must not open ours).
  * On muOS (PX_MUOS) the pad is muOS-Keys in Xbox order: A is BTN_SOUTH, B is BTN_EAST (X/Y, L/R, Start, Select as
  * labelled); Home is BTN_MODE and L3 (BTN_THUMBL) is not Home (PARTY-024).
- * For tests (script:<file>): lines "<frame> <keys>", keys a,b,x,y,l,r,start,select,up,down,left,right, "-" (none),
- * "menu" or "quit". */
+ * The fast-forward button (PX_FF_*: L2, R2, L3 or R3) toggles fast-forward on its press; L3 then does not open the
+ * menu, and the game never sees L2, R2, L3 or R3 (px_input_pad).
+ * For tests (script:<file>): lines "<frame> <keys>", keys a,b,x,y,l,r,l2,r2,l3,r3,start,select,up,down,left,right, "-"
+ * (none), "menu" or "quit". */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -28,7 +30,15 @@
 #define J(id) (1u << RETRO_DEVICE_ID_JOYPAD_##id)
 
 static uint32_t g_pad, g_pressed_edges;
-static int g_menu_ev, g_quit_ev, g_neutral;
+static int g_menu_ev, g_quit_ev, g_neutral, g_ff_ev;
+static int g_ff_btn = PX_FF_R2;
+/* the fast-forward button's pad bit (the script's keys and the pad the game does not see) */
+#define PAD_HIDDEN (J(L2) | J(R2) | J(L3) | J(R3))
+static uint32_t ff_bit(void)
+{
+    static const uint32_t B[] = {0, J(L2), J(R2), J(L3), J(R3)};
+    return B[g_ff_btn];
+}
 
 /* ---- script ---- */
 typedef struct sev {
@@ -43,6 +53,7 @@ static uint32_t key_bit(const char *k)
 {
     static const struct { const char *n; uint32_t b; } T[] = {
         {"a", J(A)}, {"b", J(B)}, {"x", J(X)}, {"y", J(Y)}, {"l", J(L)}, {"r", J(R)}, {"start", J(START)},
+        {"l2", J(L2)}, {"r2", J(R2)}, {"l3", J(L3)}, {"r3", J(R3)},
         {"select", J(SELECT)}, {"up", J(UP)}, {"down", J(DOWN)}, {"left", J(LEFT)}, {"right", J(RIGHT)}};
     size_t i;
     for (i = 0; i < sizeof T / sizeof T[0]; i++)
@@ -80,6 +91,7 @@ static void script_poll(long long frame)
     while (g_iscript < g_nscript && g_script[g_iscript].frame <= frame) {
         const sev *e = &g_script[g_iscript++];
         g_pressed_edges |= e->pad & ~g_pad;
+        if ((e->pad & ff_bit()) && !(g_pad & ff_bit())) g_ff_ev = 1;
         g_pad = e->pad;
         if (e->menu) g_menu_ev = 1;
         if (e->quit) g_quit_ev = 1;
@@ -145,6 +157,13 @@ static int evdev_open(void)
     return 1;
 }
 
+/* the fast-forward button's code (-1: none) */
+static int ff_code(void)
+{
+    static const int C[] = {-1, BTN_TL2, BTN_TR2, BTN_THUMBL, BTN_THUMBR};
+    return C[g_ff_btn];
+}
+
 static uint32_t code_bit(int c)
 {
     switch (c) {
@@ -172,9 +191,15 @@ static uint32_t code_bit(int c)
 }
 static int is_f(int c) { return c == BTN_MODE || c == KEY_F1; }
 #ifdef PX_MUOS
-static int is_menu(int c) { return c == BTN_Z || c == KEY_F2; }   /* (L3, BTN_THUMBL, is not Home on muOS) */
+static int is_menu(int c)   /* (L3, BTN_THUMBL, is not Home on muOS) */
+{
+    return c == BTN_Z || c == KEY_F2;
+}
 #else
-static int is_menu(int c) { return c == BTN_Z || c == KEY_F2 || c == BTN_THUMBL; }
+static int is_menu(int c)   /* (L3 opens the menu unless it is the fast-forward button) */
+{
+    return c == BTN_Z || c == KEY_F2 || (c == BTN_THUMBL && g_ff_btn != PX_FF_L3);
+}
 #endif
 
 static void key(int c, int v)
@@ -196,6 +221,8 @@ static void key(int c, int v)
     } else if (v && (g_down[BTN_MODE] || g_down[KEY_F1])) {
         g_f_used = 1;
         if (code_bit(c) == J(START)) g_quit_ev = 1;
+    } else if (v && c == ff_code()) {
+        g_ff_ev = 1;
     }
 }
 
@@ -232,11 +259,8 @@ static void evdev_poll(void)
     if (g_down[BTN_MODE] || g_down[KEY_F1]) pad = 0;   /* (F + a button is a hotkey, not the game's) */
     g_pressed_edges |= pad & ~g_pad;
     g_pad = pad;
-#ifdef PX_MUOS
-    if (g_down[BTN_MODE] || g_down[KEY_F1] || g_down[BTN_Z] || g_down[KEY_F2]) {
-#else
-    if (g_down[BTN_MODE] || g_down[KEY_F1] || g_down[BTN_Z] || g_down[KEY_F2] || g_down[BTN_THUMBL]) {
-#endif
+    if (g_down[BTN_MODE] || g_down[KEY_F1] || g_down[BTN_Z] || g_down[KEY_F2] ||
+        (g_down[BTN_THUMBL] && is_menu(BTN_THUMBL))) {
         if (!g_menu_since) g_menu_since = px_now_ms();
     } else
         g_menu_since = 0;
@@ -279,7 +303,7 @@ void px_input_poll(long long frame)
     (void)frame;
 }
 
-uint32_t px_input_pad(void) { return g_neutral ? 0 : g_pad; }
+uint32_t px_input_pad(void) { return g_neutral ? 0 : g_pad & ~PAD_HIDDEN; }
 
 int px_input_menu(void)
 {
@@ -299,7 +323,7 @@ void px_input_neutral(int on)
 {
     g_neutral = on ? 1 : 0;
     if (g_neutral) {
-        g_menu_ev = g_quit_ev = 0;
+        g_menu_ev = g_quit_ev = g_ff_ev = 0;
         g_pressed_edges = 0;
     }
 }
@@ -331,6 +355,7 @@ void px_input_regain(void)
 #endif
     g_menu_ev = 0;
     g_quit_ev = 0;
+    g_ff_ev = 0;
     g_pressed_edges = 0;
 }
 
@@ -339,4 +364,16 @@ int px_input_any_pressed(uint32_t mask)
     const uint32_t e = g_pressed_edges & mask;
     g_pressed_edges &= ~mask;
     return g_neutral ? 0 : e != 0;
+}
+
+void px_input_ff_button(int b)
+{
+    if (b >= PX_FF_NONE && b <= PX_FF_R3) g_ff_btn = b;
+}
+
+int px_input_ff_pressed(void)
+{
+    const int e = g_ff_ev;
+    g_ff_ev = 0;
+    return g_neutral ? 0 : e;
 }
