@@ -1,0 +1,19 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: no BananaDS swap pop-up under Pixelado Party
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index ef5e3be..b608b51 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -1924,7 +1924,8 @@ static void swap_toggle(Display& dp, const std::string& rom) {
+         rename((path + ".new").c_str(), path.c_str());
+     }
+     Log(LogLevel::Info, "[kms] F + SELECT: screens %s\n", on ? "swapped" : "back as they were");
+-    bmenu_popup(on ? "Screens swapped" : "Screens back", on ? "F + SELECT puts them back" : "F + SELECT swaps them again", 1800);
++    // under Pixelado Party the notices are Party's (partyctl.h): no BananaDS pop-up
++    if (!party_up()) bmenu_popup(on ? "Screens swapped" : "Screens back", on ? "F + SELECT puts them back" : "F + SELECT swaps them again", 1800);
+ }
+ 
+ // ---- the in-game menu's host (menu.h): the panels, the input, the emulator, while the game is paused -----------
