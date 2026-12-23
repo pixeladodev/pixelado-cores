@@ -1,0 +1,54 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] SPU: count the output frames the ring overwrites
+
+The frontend logs them: samples dropped because it did not read in time (Pixelado's audio queue line).
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+---
+diff --git a/src/SPU.cpp b/src/SPU.cpp
+index fa9a130..d163896 100644
+--- a/src/SPU.cpp
++++ b/src/SPU.cpp
+@@ -1470,11 +1470,21 @@ void SPU::BufferAudio()
+             // advance the read position too, to avoid losing the entire FIFO
+             OutputBufferReadPos += 2;
+             OutputBufferReadPos &= ((2*OutputBufferSize)-1);
++            OutputDropped++;
+         }
+     }
+     Platform::Mutex_Unlock(AudioLock);
+ }
+ 
++u32 SPU::TakeOutputDropped()
++{
++    Platform::Mutex_Lock(AudioLock);
++    const u32 ret = OutputDropped;
++    OutputDropped = 0;
++    Platform::Mutex_Unlock(AudioLock);
++    return ret;
++}
++
+ void SPU::TrimOutput()
+ {
+     Platform::Mutex_Lock(AudioLock);
+diff --git a/src/SPU.h b/src/SPU.h
+index 6553b61..6bac5de 100644
+--- a/src/SPU.h
++++ b/src/SPU.h
+@@ -282,6 +282,8 @@ public:
+     int ReadOutput(s16* data, int samples);
+     void SetOutputSampleRate(double rate);
+     void SetOutputSkew(double skew);
++    // output frames the ring overwrote since the last call (the frontend read too little): for its log
++    u32 TakeOutputDropped();
+ 
+     u8 Read8(u32 addr);
+     u16 Read16(u32 addr);
+@@ -294,6 +296,7 @@ private:
+     u32 OutputBufferSize = 0;
+     double OutputSampleRate;
+     double OutputSkew = 1.0;
++    u32 OutputDropped = 0;
+     melonDS::NDS& NDS;
+ 
+     blip_t* BlipLeft;
