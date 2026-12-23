@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #endif
 #include "px.h"
+#include "pixelado/line.h"
 #include "pixelado/partyctl.h"
 #include "pixelado/roomctl.h"
 
@@ -22,6 +23,9 @@
 #endif
 #ifndef PX_VERSION
 #define PX_VERSION "0.0.0"
+#endif
+#ifndef PX_CORE
+#define PX_CORE PX_SYS   /* the core's name in --link-query (gpsp, not the system gba) */
 #endif
 #ifndef PX_DEFAULT_OPTIONS
 #define PX_DEFAULT_OPTIONS ""
@@ -120,7 +124,39 @@ static void usage(void)
 #else
             "  --video kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
 #endif
-            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --test-present-ms N  --log FILE  --fps  --hud  --stats\n");
+            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --test-present-ms N  --log FILE  --fps  --hud  --stats\n"
+            "  --link-query CODE [CODE ...]  first argument only: the link mode of each game code, on stdout (up to 256), no game\n");
+}
+
+/* --link-query CODE [CODE ...] (argv[1], the first thing main does): LINKQ, one LINK line per code in the order asked
+ * (its link mode from px_link_mode; a code that is not 4 characters of [A-Z0-9] is none), LINK_END. Nothing else is
+ * written and no display, sound, input, file or network is touched (common/README.md). */
+#define PX_LINK_QUERY_MAX 256
+static int link_query(int n, char **codes)
+{
+    char ver[128];
+    int i;
+
+    if (n < 1 || n > PX_LINK_QUERY_MAX) {
+        fprintf(stderr, "pixelado-core-%s: --link-query takes 1 to %d codes\n", PX_SYS, PX_LINK_QUERY_MAX);
+        return RC_ERROR;
+    }
+    px_line_esc(ver, sizeof ver, PX_VERSION);
+    printf("LINKQ proto=1 core=%s version=%s\n", PX_CORE, ver);
+    for (i = 0; i < n; i++) {
+        const char *c = codes[i], *mode = "none";
+        size_t len = strlen(c), k;
+        int ok = len == 4;
+        char *esc = malloc(3 * len + 1);
+        if (!esc) return RC_ERROR;
+        for (k = 0; ok && k < len; k++) ok = (c[k] >= 'A' && c[k] <= 'Z') || (c[k] >= '0' && c[k] <= '9');
+        if (ok) mode = px_link_mode(c);
+        px_line_esc(esc, 3 * len + 1, c);
+        printf("LINK code=%s mode=%s\n", esc, mode);
+        free(esc);
+    }
+    printf("LINK_END n=%d\n", n);
+    return RC_QUIT;
 }
 
 /* ---- the card ---- */
@@ -343,6 +379,7 @@ static const char *base_name(const char *p)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--link-query")) return link_query(argc - 2, argv + 2);
     const char *rom = NULL, *save_dir = NULL, *save_name = NULL, *system_dir = NULL, *title = NULL;
     const char *video = NULL, *audio = NULL, *input = NULL, *logf = NULL, *addr = NULL, *dump = NULL;
     const char *party_fd = getenv("PIXELADO_PARTY_FD"), *room_ctl = getenv("PIXELADO_ROOM_CTL");

@@ -129,3 +129,13 @@ void retro_unload_game(void) {}
 unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
 void *retro_get_memory_data(unsigned id) { return id == RETRO_MEMORY_SAVE_RAM ? sram : NULL; }
 size_t retro_get_memory_size(unsigned id) { return id == RETRO_MEMORY_SAVE_RAM ? sizeof sram : 0; }
+
+/* the --link-query answer (px_link_mode, retro/src/px.h): made-up codes for tests/link_query.sh; anything else is none */
+const char *px_link_mode(const char *code)
+{
+    if (!strcmp(code, "TSTR")) return "rfu";
+    if (!strcmp(code, "TSTP")) return "mul_poke";
+    if (!strcmp(code, "TSTA")) return "mul_aw1";
+    if (!strcmp(code, "TSTB")) return "mul_aw2";
+    return "none";
+}

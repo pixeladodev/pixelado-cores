@@ -130,6 +130,33 @@ closed.
 listens), `SESSION state=connected` (a guest, once in the host's session), `SESSION state=failed|lost reason=`, and
 `GAME state=ended reason=quit|end|error` as it exits. `END` from the room ends the game (exit code 10).
 
+## `--link-query`: the link mode of a game code
+
+Party asks a core, before it starts a game, what link mode a cartridge with a game code gets (for the GBA, the mode
+`gpsp_serial=auto` gives it), so that a room can tell which members can link. It is the core's first argument only,
+and the core does nothing else:
+
+```
+pixelado-core-<sys> --link-query CODE [CODE ...]     1 to 256 codes
+```
+
+```
+LINKQ proto=1 core=gpsp version=<the core's version>
+LINK code=BPRE mode=rfu
+LINK code=A%20B mode=none
+LINK_END n=2
+```
+
+- **Stdout only**, exit 0: no display, sound, input, file or network is touched, and nothing is printed to stderr.
+- One `LINK` line per code, in the order asked. The code and the version are written with the line escapes above.
+  `mode` is `none`, `rfu`, `mul_poke`, `mul_aw1` or `mul_aw2`. A code that is not 4 characters of `[A-Z0-9]` is `none`.
+- Exit 2 with nothing on stdout for a usage error (no code, more than 256 codes, or the option not first).
+- A core without it answers `unknown option` and exits non-zero: Party treats that as **unknown**, never as `none`.
+
+The frontend (`retro/src/main.c`) does the parsing and the output; the mode comes from the core's `px_link_mode`
+(`retro/src/px.h`), in `retro/src/link_<sys>.c` for each system (the GBA's: gpSP's `gamepak_code_serial_mode`, our patch
+`cores/gba/gpsp/patches/0001-…`). The fake core (`retro/tests/fake_core.c`) answers `TSTR` rfu and `TSTP` mul_poke.
+
 ## The GBA core in Pixelado Party (integration)
 
 What Party needs to run `pixelado-core-gpsp` (`gba/`), the same way it runs the DS core. Party-side changes, nothing

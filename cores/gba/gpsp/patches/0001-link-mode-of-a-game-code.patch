@@ -1,0 +1,52 @@
+--- a/gba_memory.c
++++ b/gba_memory.c
+@@ -1937,7 +1937,39 @@
+         translation_gate_target_pc[translation_gate_targets] = gbaover[i].translation_gate_target_3;
+         translation_gate_targets++;
+      }
++  }
++}
++
++/* The serial mode gpsp_serial=auto gives an unmodified cartridge with this 4-character game code (SERIAL_MODE_*,
++ * SERIAL_MODE_DISABLED for none), by the rules of load_gamepak: the code's gba_over.h entry with FLAGS_SERIAL (a GBA
++ * Player entry is none), else the Pokemon family by its 3-letter code. Reads the table only: it changes no state, so
++ * a frontend can ask about any code without loading a game (pixelado-core-gpsp --link-query). */
++int gamepak_code_serial_mode(const char *code)
++{
++  unsigned i;
++
++  if (strlen(code) != 4)
++     return SERIAL_MODE_DISABLED;
++
++  for (i = 0; i < sizeof(gbaover)/sizeof(gbaover[0]); i++)
++  {
++     u32 m;
++
++     if (strcmp(gbaover[i].gamepak_code, code) != 0)
++        continue;
++     if (!(gbaover[i].flags & FLAGS_SERIAL))
++        break;
++
++     m = gbaover[i].flags & FLAGS_SERIAL_MASK;
++     return m ? (int)m + 1 : SERIAL_MODE_DISABLED;   /* FLAGS_GBA_PLAYER (0) is none */
+   }
++
++  if (strncmp(code, "AXV", 3) == 0 || strncmp(code, "AXP", 3) == 0)   /* Ruby, Sapphire: the cable */
++     return SERIAL_MODE_SERIAL_POKE;
++  if (strncmp(code, "BPE", 3) == 0 || strncmp(code, "BPR", 3) == 0 || strncmp(code, "BPG", 3) == 0)
++     return SERIAL_MODE_RFU;                                             /* Emerald, FireRed, LeafGreen */
++
++  return SERIAL_MODE_DISABLED;
+ }
+ 
+ // DMA memory regions can be one of the following:
+--- a/gba_memory.h
++++ b/gba_memory.h
+@@ -326,6 +326,7 @@
+ u8 *memory_region(u32 address, u32 *memory_limit);
+ u32 load_gamepak(const struct retro_game_info* info, const char *name,
+                  int force_rtc, int force_rumble, int force_serial);
++int gamepak_code_serial_mode(const char *code);
+ s32 load_bios(char *name);
+ void init_memory(void);
+ void init_gamepak_buffer(void);
