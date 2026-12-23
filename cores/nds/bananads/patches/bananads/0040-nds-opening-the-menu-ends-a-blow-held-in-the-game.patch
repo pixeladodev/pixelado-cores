@@ -1,0 +1,21 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: opening the menu ends a blow held in the game
+
+On KMS a game blow (Blow held, 60 s at most) stayed latched after opening the menu or waiting on another
+player's pause, because the pad reset at close never saw the release. open_menu now calls mic().blow(0) on
+entry, like fbdev; the menu's own Blow still sets its short blow, which survives closing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index ade24c5..ef5e3be 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -3289,6 +3289,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+     };
+     // start >= 0: our menu (its page); -1: another player's menu holds the room (the wait screen, from which ours opens)
+     auto open_menu = [&](int start) {
++        mh.emu->mic().blow(0);  // a game blow held when the menu opens ends here (the menu's own Blow sets a new one)
+         // Live menu (PA-GAME-016, PARTY-074): with others in the local wireless session our menu does not pause the
+         // game, whether or not the game is in MP mode now. Party draws the menu while the emulator keeps running behind
+         // it with neutral input and its sound ducked; no hold of the room is sent. Solo play (or Party gone) keeps the
