@@ -16,6 +16,7 @@ make -s -C "$R/retro" fake OUT="$T/retro" >/dev/null
 sh "$R/retro/tests/loopback.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|loopback)' || fail=1
 sh "$R/retro/tests/scale.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|scale)' || fail=1
 sh "$R/retro/tests/pace.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|pace)' || fail=1
+sh "$R/retro/tests/toast.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|toast)' || fail=1
 python3 "$R/retro/tests/party_room.py" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|party_room)' || fail=1
 sh "$R/retro/tests/link_query.sh" "$T/retro/pixelado-core-fake" | grep -E '^(ok|FAIL|link_query)' || fail=1
 
