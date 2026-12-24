@@ -1,0 +1,45 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the log names the servers a game looks up
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/bananads/src/wifi.cpp b/bananads/src/wifi.cpp
+index 6238433..f38dd11 100644
+--- a/bananads/src/wifi.cpp
++++ b/bananads/src/wifi.cpp
+@@ -251,6 +251,14 @@ int WfcDns::SendPacket(melonDS::u8* data, int len) noexcept {
+     const uint8_t* dns = udp + 8;
+     int dnslen = std::min<int>(rd16(udp + 4) - 8, len - 14 - ihl - 8);
+     if (dnslen < 12) return len;
++    {   // the name asked for, once each
++        std::string name;
++        for (int i = 12; i < dnslen && dns[i] && i + 1 + dns[i] <= dnslen; i += 1 + dns[i]) {
++            if (!name.empty()) name += '.';
++            for (int c = 1; c <= dns[i]; c++) name += isgraph(dns[i + c]) ? (char)dns[i + c] : '?';
++        }
++        if (asked_.size() < 32 && asked_.insert(name).second) Log(LogLevel::Info, "[gs] looks up %s\n", name.c_str());
++    }
+     Pending p;
+     memcpy(p.mac, data + 6, 6);
+     p.ip = rd32(ip + 12);
+diff --git a/bananads/src/wifi.h b/bananads/src/wifi.h
+index 22a6621..5a37db1 100644
+--- a/bananads/src/wifi.h
++++ b/bananads/src/wifi.h
+@@ -23,6 +23,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <set>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -83,6 +84,7 @@ private:
+     melonDS::Platform::SendPacketCallback to_ds_;
+     int sock_ = -1;
+     std::map<uint16_t, Pending> pending_;  // by DNS id
++    std::set<std::string> asked_;          // names already in the log
+     uint16_t ipid_ = 1;
+ };
+ 

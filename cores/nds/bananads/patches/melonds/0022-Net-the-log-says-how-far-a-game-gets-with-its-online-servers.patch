@@ -1,0 +1,209 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] Net: the log says how far a game gets with its online servers
+
+The connections it opens, the friends server's messages by kind and the matchmaking ones: never an address, an id, a name or a key.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/src/net/Net_Slirp.cpp b/src/net/Net_Slirp.cpp
+index 2a353c6..f378229 100644
+--- a/src/net/Net_Slirp.cpp
++++ b/src/net/Net_Slirp.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <stdio.h>
+ #include <string.h>
++#include <algorithm>
+ #include "Net.h"
+ #include "Net_Slirp.h"
+ #include "FIFO.h"
+@@ -85,7 +86,7 @@ ssize_t Net_Slirp::SlirpCbSendPacket(const void* buf, size_t len, void* opaque)
+     Log(LogLevel::Debug, "slirp: response packet of %zu bytes, type %04X\n", len, ntohs(((u16*)buf)[6]));
+ 
+     Net_Slirp& self = *static_cast<Net_Slirp*>(opaque);
+-    self.TraceNatneg((const u8*)buf, (int)len, false);
++    self.Trace((const u8*)buf, (int)len, false);
+     if (self.Callback)
+     {
+         self.Callback((const u8*)buf, len);
+@@ -198,7 +199,9 @@ void Net_Slirp::Start(const GuestNet& net) noexcept
+ {
+     if (Ctx) slirp_cleanup(Ctx);
+     Guest = net;
+-    TraceLeft = 200;
++    TraceLeft = 400;
++    TraceSeen.clear();
++    TraceFriends.clear();
+     SeenNeighbour[0] = SeenNeighbour[1] = false;
+ 
+     SlirpConfig cfg {};
+@@ -233,6 +236,128 @@ const char* Net_Slirp::AddressKind(u32 ip) const noexcept
+     return "a public address";
+ }
+ 
++// True the first time; then only counts (the next line written says how many)
++bool Net_Slirp::TraceOnce(const std::string& key) noexcept
++{
++    if (TraceLeft <= 0 || TraceSeen[key]++) return false;
++    TraceLeft--;
++    return true;
++}
++
++static const char* ServerName(u16 port)
++{
++    switch (port)
++    {
++    case 80: return "web";
++    case 443: return "login (https)";
++    case 27900: return "matchmaking";
++    case 27901: return "NAT negotiation";
++    case 28910: return "server list";
++    case 29900: return "friends";
++    case 29901: return "player search";
++    case 29920: return "statistics";
++    }
++    return nullptr;
++}
++
++void Net_Slirp::Trace(const u8* data, int len, bool fromds) noexcept
++{
++    if (TraceLeft <= 0 || len < 0x2A || data[0xC] != 0x08 || data[0xD] != 0x00) return;
++    const int ip = 0xE, l4 = ip + (data[ip] & 0xF) * 4;
++    const int end = std::min(len, ip + ((data[ip+2] << 8) | data[ip+3]));  // (without the Ethernet padding)
++    if (l4 + 8 > end) return;
++    if (data[ip+9] == 6)
++        TraceTCP(&data[l4], end - l4, fromds);
++    else if (data[ip+9] == 17)
++    {
++        TraceNatneg(data, end, fromds);
++        const u16 port = fromds ? (data[l4+2] << 8) | data[l4+3] : (data[l4] << 8) | data[l4+1];
++        if (port == 27900 && end > l4 + 8)
++        {
++            // 03 heartbeat, 08 still here, 06 a peer's message (matchmaking), 09 is the game online, 0A registered
++            const u8* p = &data[l4+8];
++            const int type = !fromds && p[0] == 0xFE && end > l4 + 10 ? p[2] : p[0];
++            char line[80];
++            snprintf(line, sizeof(line), "matchmaking %s %02X", fromds ? "sent" : "got", type);
++            if (TraceOnce(line)) Log(LogLevel::Info, "[gs] %s\n", line);
++        }
++    }
++}
++
++void Net_Slirp::TraceTCP(const u8* tcp, int len, bool fromds) noexcept
++{
++    if (len < 20) return;
++    const u16 port = fromds ? (tcp[2] << 8) | tcp[3] : (tcp[0] << 8) | tcp[1];
++    const char* name = ServerName(port);
++    if (!name) return;
++    const u8 flags = tcp[13];
++    const char* what = fromds && (flags & 0x02) ? "connecting" : !fromds && (flags & 0x12) == 0x12 ? "connected"
++                     : flags & 0x04 ? (fromds ? "dropped by the game" : "REFUSED or dropped") : flags & 0x01
++                     ? (fromds ? "closed by the game" : "closed by the server") : nullptr;
++    if (what && (port == 29900 || TraceSeen[std::string(name) + what] < 3))
++    {
++        TraceSeen[std::string(name) + what]++;
++        TraceLeft--;
++        Log(LogLevel::Info, "[gs] %s: %s\n", name, what);
++    }
++    const int head = (tcp[12] >> 4) * 4;
++    if (port == 29900 && head >= 20 && len > head) TraceBuddies(std::string((const char*)&tcp[head], len - head), fromds);
++}
++
++// The friends server (GameSpy's GPCM): \\key\\value\\...\\final\\ messages, in the clear
++void Net_Slirp::TraceBuddies(const std::string& data, bool fromds) noexcept
++{
++    auto value = [](const std::string& m, const char* key) -> std::string {
++        const std::string k = std::string("\\") + key + "\\";
++        const size_t at = m.find(k);
++        if (at == std::string::npos) return "";
++        const size_t from = at + k.size();
++        return m.substr(from, m.find('\\', from) - from);
++    };
++    auto who = [this](const std::string& id) {
++        if (id.empty()) return std::string("?");
++        int& n = TraceFriends[id];
++        if (!n) n = (int)TraceFriends.size();
++        return "#" + std::to_string(n);
++    };
++    auto digits = [](const std::string& s) { return s.substr(0, std::min<size_t>(s.find_first_not_of("0123456789-"), 6)); };
++    for (size_t at = 0; at < data.size();)
++    {
++        size_t end = data.find("\\final\\", at);
++        const std::string m = data.substr(at, end == std::string::npos ? end : end - at);
++        at = end == std::string::npos ? data.size() : end + 7;
++        if (m.size() < 3 || m[0] != '\\') continue;
++        const std::string cmd = m.substr(1, std::min<size_t>(m.find('\\', 1), 14) - 1);
++        std::string line = cmd;
++        if (cmd == "ka") continue;
++        else if (cmd == "lc") line = value(m, "lc") == "2" ? "logged in" : "greeting";
++        else if (cmd == "error") line = "ERROR " + digits(value(m, "err"));
++        else if (cmd == "bdy") line = "the server knows " + digits(value(m, "bdy")) + " friend(s) of ours";
++        else if (cmd == "blk") continue;
++        else if (cmd == "addbuddy") line = "asks to be friends with " + who(value(m, "newprofileid"));
++        else if (cmd == "authadd") line = "accepts " + who(value(m, "fromprofileid")) + " as a friend";
++        else if (cmd == "delbuddy") line = "removes the friend " + who(value(m, "delprofileid"));
++        else if (cmd == "status") line = "our state is " + digits(value(m, "status"));
++        else if (cmd == "bm")
++        {
++            const std::string type = digits(value(m, "bm")), msg = value(m, "msg"), peer = who(value(m, fromds ? "t" : "f"));
++            const size_t mat = msg.find("MAT"), st = msg.find("|s|");
++            if (type == "100") line = "the friend " + peer + " is in state " + (st == std::string::npos ? "?" : digits(msg.substr(st + 3)));
++            else if (type == "2") line = peer + " asks to be friends";
++            else if (type == "4") line = peer + " accepted us";
++            else if (mat != std::string::npos && mat + 3 < msg.size())
++                line = "matchmaking message " + std::to_string((int)(u8)msg[mat + 3]) + (fromds ? " to " : " from ") + peer;
++            else line = "message of type " + type + (fromds ? " to " : " from ") + peer;
++        }
++        else
++        {
++            for (char& c : line) if (c < 'a' || c > 'z') c = '?';
++        }
++        if (cmd != "status" && cmd != "bm" ? TraceOnce(line) : TraceSeen[line]++ < 6 && TraceLeft-- > 0)
++            Log(LogLevel::Info, "[gs] friends, %s: %s\n", fromds ? "sent" : "got", line.c_str());
++    }
++}
++
+ // What the game's NAT negotiation (GameSpy) says and where its peer is, by kind: public addresses aren't written.
+ void Net_Slirp::TraceNatneg(const u8* data, int len, bool fromds) noexcept
+ {
+@@ -488,10 +613,10 @@ int Net_Slirp::SendPacket(u8* data, int len) noexcept
+ 
+     if (ethertype == 0x800)
+     {
++        Trace(data, len, true);
+         u8 protocol = data[0x17];
+         if (protocol == 0x11) // UDP
+         {
+-            TraceNatneg(data, len, true);
+             if (len >= 0x2A && ntohs(*(u16*)&data[0x24]) == 67) // the DS asks for an address
+             {
+                 const GuestNet now = HostNet();
+diff --git a/src/net/Net_Slirp.h b/src/net/Net_Slirp.h
+index 07b14e7..0aae73d 100644
+--- a/src/net/Net_Slirp.h
++++ b/src/net/Net_Slirp.h
+@@ -25,6 +25,8 @@
+ #include "NetDriver.h"
+ 
+ #include <libslirp.h>
++#include <map>
++#include <string>
+ 
+ #ifdef __WIN32__
+     #include <ws2tcpip.h>
+@@ -63,7 +65,14 @@ private:
+     static GuestNet HostNet() noexcept;
+     void Start(const GuestNet& net) noexcept;
+     const char* AddressKind(u32 ip) const noexcept;
++    // Pixelado: what the game does with its online servers, by kind of message: never an address, an id, a name or a key
++    void Trace(const u8* data, int len, bool fromds) noexcept;
+     void TraceNatneg(const u8* data, int len, bool fromds) noexcept;
++    void TraceTCP(const u8* tcp, int len, bool fromds) noexcept;
++    void TraceBuddies(const std::string& data, bool fromds) noexcept;
++    bool TraceOnce(const std::string& key) noexcept;
++    std::map<std::string, int> TraceSeen;    // a line already written, and how many times it came
++    std::map<std::string, int> TraceFriends; // a profile id's number in the log
+     GuestNet Guest {};
+     int TraceLeft = 0;
+     bool SeenNeighbour[2] {};
