@@ -1,0 +1,194 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the layout the player cycles in the game goes to Party at once
+
+Party learned the layout only when its menu opened, so a change made in
+the game and left with MENU + START was lost. The cycle button now sends
+the same OPT screen.layout line that screen.split and the PiP corner
+already send when they move, only when the value really changed, and not
+for Party's own screen.layout request (no echo).
+
+The line never waits: it goes out with one non-blocking send from the
+presenter's loop, and what the socket doesn't take waits in a pending
+buffer for the next call (whole lines only; a full buffer drops the new
+line). Party reads its engine socket whether its menu is open or not.
+
+Covered by a host test (tests/party_tools_test.cpp) on a socket pair that
+is filled up, then drained.
+
+PA-GAME-027
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 48e4b37..908e9d4 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -1961,8 +1961,12 @@ struct FbFrontend {
+                         }
+                     }
+                     if (btn_job[i] & DSB_CYCLE) {
++                        // PA-GAME-027: the player's own change goes to Party at once (not Party's screen.layout, which
++                        // comes through set_layout alone: no echo), and only when the value really changed
++                        const int before = layout;
+                         set_layout(layout_next(layout, pip_hold.corner()));
+                         Log(LogLevel::Info, "[fbdev] layout %s\n", kLayoutNames[layout]);
++                        if (layout != before) party_send_layout(layout);
+                     }
+                     if (btn_job[i] & DSB_FF) {
+                         if (ff_blocked()) ff_speed = 0;
+diff --git a/bananads/src/party_line.h b/bananads/src/party_line.h
+new file mode 100644
+index 0000000..f1cf2e4
+--- /dev/null
++++ b/bananads/src/party_line.h
+@@ -0,0 +1,35 @@
++// A line to Party that must never wait: the emulator's own changes (the layout cycled in the game) are sent from the
++// presenter's loop. One non-blocking send per call; what the socket didn't take stays in `pending` and goes first
++// on the next call, in order, whole lines only. A full pending buffer (Party not reading at all) drops the new line.
++#pragma once
++
++#include <cerrno>
++#include <cstddef>
++#include <string>
++
++#include <sys/socket.h>
++#include <sys/types.h>
++
++// queue one line (the newline added) and send what the socket takes now. true when everything queued went out.
++// *dead is set when the socket is gone.
++inline bool party_line_nowait(int fd, const char* line, std::string& pending, bool* dead) {
++    if (fd < 0) {
++        pending.clear();
++        return false;
++    }
++    if (pending.size() > 4096) {   // Party isn't reading: keep the older lines, drop this one
++        return false;
++    }
++    pending += line;
++    pending += '\n';
++    const ssize_t w = send(fd, pending.data(), pending.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
++    if (w < 0) {
++        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
++            *dead = true;
++            pending.clear();
++        }
++        return false;
++    }
++    pending.erase(0, static_cast<size_t>(w));
++    return pending.empty();
++}
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index 5c28e90..d100a0d 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -6,6 +6,7 @@
+ #include "lan_transport.h"
+ #include "pixelado/fdq.h"
+ #include "pixelado/toast.h"
++#include "party_line.h"
+ 
+ #include <cerrno>
+ #include <cstdarg>
+@@ -410,11 +411,15 @@ void party_send_split_stacked(int value) {
+     send_raw(b);
+ }
+ 
+-void party_send_layout(int value) {
+-    if (!party_up()) return;
++static std::string g_layout_pending;   // what the socket didn't take yet (party_line.h)
++void party_send_layout(int value) {   // (never waits: the presenter sends it on the cycle, see party_line.h)
++    if (!party_up()) {
++        g_layout_pending.clear();
++        return;
++    }
+     char b[96];
+     snprintf(b, sizeof b, "OPT key=screen.layout type=int value=%d min=0 max=7", value);
+-    send_raw(b);
++    party_line_nowait(g_fd, b, g_layout_pending, &g_dead);
+ }
+ 
+ bool party_open(int fd, const std::string& title, int resume, const std::string& gid) {
+diff --git a/bananads/tests/party_tools_test.cpp b/bananads/tests/party_tools_test.cpp
+index e15addf..a7357ee 100644
+--- a/bananads/tests/party_tools_test.cpp
++++ b/bananads/tests/party_tools_test.cpp
+@@ -1,13 +1,16 @@
+ // The DS core's Party-side tools without a display or an emulator: the LAN line's transport token (lan_transport.h) and the floating toasts (pixelado/toast.h: the image from an fd, the stack, the expiry, the overlay).
+ #include "lan_transport.h"
+ #include "pixelado/toast.h"
++#include "party_line.h"
+ 
+ #include <cstdio>
+ #include <cstring>
+ #include <cstdlib>
++#include <string>
+ #include <vector>
+ 
+ #include <fcntl.h>
++#include <sys/socket.h>
+ #include <unistd.h>
+ 
+ using namespace bananads;
+@@ -77,6 +80,62 @@ int main() {
+         }
+         pxtoast_destroy(&q);
+     }
++    // PA-GAME-027: a line to Party that never waits (party_line.h): sent when there is room; with a full socket it
++    // is dropped at once and nothing is sent; the reader then gets exactly the lines that were sent, whole
++    {
++        int sv[2];
++        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
++        // (macOS ignores MSG_DONTWAIT on unix sockets: the sender end is non-blocking too; Linux honours both)
++        CHECK(fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL, 0) | O_NONBLOCK) == 0);
++        bool dead = false;
++        std::string pend;
++        CHECK(party_line_nowait(sv[0], "OPT key=screen.layout type=int value=2 min=0 max=7", pend, &dead));
++        CHECK(pend.empty());
++        // fill the socket until it would block (the reader does not read)
++        const char pad[1024] = {0};
++        int filled = 0;
++        for (;;) {   // whole blocks, then single bytes: the socket is full when no byte fits
++            const ssize_t w = send(sv[0], pad, sizeof pad, MSG_DONTWAIT | MSG_NOSIGNAL);
++            if (w < 0) break;
++            filled += (int)w;
++            if (filled > 1 << 24) break;
++        }
++        for (;;) {
++            const ssize_t w = send(sv[0], pad, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
++            if (w < 0) break;
++            filled += 1;
++        }
++        CHECK(filled > 0);
++        const bool sent = party_line_nowait(sv[0], "OPT key=screen.layout type=int value=5 min=0 max=7", pend, &dead);
++        CHECK(!sent);
++        CHECK(!dead);
++        CHECK(!pend.empty());   // kept for the next call
++        // drain the reader's side, then the line goes through
++        static char buf[65536];
++        std::string got;
++        for (;;) {
++            const ssize_t r = recv(sv[1], buf, sizeof buf, MSG_DONTWAIT);
++            if (r <= 0) break;
++            got.append(buf, static_cast<size_t>(r));
++        }
++        CHECK(got.size() >= static_cast<size_t>(filled));
++        CHECK(party_line_nowait(sv[0], "OPT key=screen.layout type=int value=7 min=0 max=7", pend, &dead));
++        CHECK(pend.empty());
++        std::string tail;
++        for (;;) {
++            const ssize_t r = recv(sv[1], buf, sizeof buf, MSG_DONTWAIT);
++            if (r <= 0) break;
++            tail.append(buf, static_cast<size_t>(r));
++        }
++        // the line that waited goes first, then the new one; the whole of each line, in order
++        const std::string want = "OPT key=screen.layout type=int value=5 min=0 max=7\nOPT key=screen.layout type=int value=7 min=0 max=7\n";
++        CHECK(tail.size() >= want.size() && tail.compare(tail.size() - want.size(), want.size(), want) == 0);
++        // a closed reader is a dead socket
++        close(sv[1]);
++        CHECK(!party_line_nowait(sv[0], "x", pend, &dead));
++        CHECK(dead);
++        close(sv[0]);
++    }
+     if (fails) { std::fprintf(stderr, "party_tools: %d failure(s)\n", fails); return 1; }
+     std::printf("party_tools: all passed\n");
+     return 0;
