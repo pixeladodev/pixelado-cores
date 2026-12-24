@@ -1,0 +1,158 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the HUD's plane goes with the next frame, so no frame waits for it
+
+Each time the rate's number moved, the presenter made a blocking commit for the HUD alone and stood still for a refresh or two: the queue overflowed, and 5 to 10 of a hundred frames were dropped on the RG DS.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 582ec45..587058b 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -547,8 +547,10 @@ struct Display {
+     // Pixelado's HUD on a plane of its own (kms.hud, the hw path: the plane scales a DS-sized picture, so a module drawn in
+     // it would be 2.5 px on the panel). An ARGB overlay the top panel's width and the HUD's band tall, at the panel's own
+     // pixels: 1 px modules. Found once after the panels open (hud_plane_find), off where there is none: the FPS counter
+-    // stays. Redrawn only when the rate's text changes (a buffer the plane doesn't show), applied by a blocking commit of
+-    // its own (once a second at most): the frames' commits don't carry it, so no frame waits on it (hud_update, presenter).
++    // stays. Redrawn only when the rate's text changes (a buffer the plane doesn't show), and it goes with the next frame's own
++    // commit. (A blocking commit of its own, as it was, held the presenter for a refresh or two each time the number
++    // moved: the frames waiting overflowed the queue, and 5 to 10 of a hundred were dropped.) Only turning the plane on
++    // or off, with a menu or the last toast, is a commit of its own (hud_update, presenter).
+     struct HudPlane {
+         bool on = false; uint32_t crtc = 0, fb = 0; int x = 0, y = 0, w = 0, h = 0;
+         bool operator==(const HudPlane& o) const {
+@@ -559,7 +561,9 @@ struct Display {
+     Buf hbuf[2];
+     bool hud_ok = false;         // a spare plane was found and no commit has refused it (hw path)
+     int hval = -2;               // the rate's whole number (-1: a dash) the buffer of hud_applied shows (-2: none yet)
+-    HudPlane hud_applied;        // (presenter) what the kernel has on the plane
++    HudPlane hud_applied;        // (presenter) what the kernel has on the plane, or gets with the commit in flight
++    HudPlane hud_next;           // (presenter) the plane as the next frame's commit takes it, when hud_pend
++    bool hud_pend = false;
+     unsigned long long hud_sig = 0;   // what hbuf[hud_redraw_t] holds: HUD rate and toast stack
+     bool hud_have = false;            // hbuf[hud_redraw_t] holds the current hud_sig
+     pxtoast_queue* toasts = bananads::party_toasts();   // Party's floating notices (PA-NOTICE-007): drawn bottom-left (or blended in frames)
+@@ -647,6 +651,7 @@ struct Display {
+         Log(LogLevel::Warn, "[kms] HUD: the overlay plane refused a commit (%s): the FPS counter instead\n", strerror(e));
+         hud_ok = false;
+         hud_applied = HudPlane();
++        hud_pend = false;
+         hud_have = false;
+         bmenu_hud(0);
+     }
+@@ -654,6 +659,7 @@ struct Display {
+     void hud_update() {
+         pxtoast_tick(toasts, now_us() / 1000);
+         pxtoast_frame(toasts);   // (once per presented frame: the toasts' measurements, PA-NOTICE-007)
++        hud_pend = false;
+         if (!hud_ok) return;
+         HudPlane q;
+         const int v = bmenu_hud_value();
+@@ -661,6 +667,10 @@ struct Display {
+         if (want) {
+             const unsigned long long sig = overlay_sig(v);
+             if (!hud_have || sig != hud_sig) {
++                {   // (a commit in flight: the buffer it takes off the panel may still be on it)
++                    Lock l(mu);
++                    if (pending && hud_applied.on) return;
++                }
+                 const int t = hud_applied.on && hud_applied.fb == hbuf[0].fb ? 1 : 0;   // (never the one on the plane)
+                 hval = v;
+                 hud_draw(t);
+@@ -676,6 +686,11 @@ struct Display {
+             hud_have = false;
+         }
+         if (q == hud_applied) return;
++        if (q.on && hud_applied.on) {
++            hud_next = q;
++            hud_pend = true;
++            return;
++        }
+         drmModeAtomicReq* r = drmModeAtomicAlloc();
+         add_hud(r, q);
+         const int ret = drmModeAtomicCommit(fd, r, 0, nullptr);
+@@ -1292,6 +1307,8 @@ struct Display {
+     const Buf* cout_[2] = {nullptr, nullptr};
+     IconPlane cip_;   // (the companion's icon plane, with cout_)
+     bool cip_send_ = false;
++    HudPlane chud_;
++    bool chud_send_ = false;
+     void committer() {
+         sched_param sp{};
+         sp.sched_priority = 6;   // (above the presenter's 5, below the sound's 10; it sleeps in the kernel almost always)
+@@ -1300,7 +1317,8 @@ struct Display {
+         for (;;) {
+             const Buf* o[2];
+             IconPlane q;
+-            bool send_icon = false;
++            bool send_icon = false, send_hud = false;
++            HudPlane hq;
+             {
+                 std::unique_lock<std::mutex> l(cm);
+                 ccv.wait(l, [&] { return creq || cquit; });
+@@ -1310,12 +1328,25 @@ struct Display {
+                 q = cip_;
+                 creq = false;
+                 send_icon = cip_send_;
++                hq = chud_;
++                send_hud = chud_send_;
+             }
+             drmModeAtomicReq* r = drmModeAtomicAlloc();
+             for (int i = 0; i < 2; i++) add_plane(r, p[i], *o[i]);
+             if (send_icon) add_icon(r, q);
++            if (send_hud) add_hud(r, hq);
+             int ret = drmModeAtomicCommit(fd, r, DRM_MODE_PAGE_FLIP_EVENT, this);
+             drmModeAtomicFree(r);
++            if (ret && send_hud) {   // the HUD's plane refused: the frame goes without it (hud_refused)
++                const int e = errno;
++                r = drmModeAtomicAlloc();
++                for (int i = 0; i < 2; i++) add_plane(r, p[i], *o[i]);
++                if (send_icon) add_icon(r, q);
++                ret = drmModeAtomicCommit(fd, r, DRM_MODE_PAGE_FLIP_EVENT, this);
++                drmModeAtomicFree(r);
++                Lock l(mu);
++                hud_refused(e);
++            }
+             if (ret && send_icon) {   // the icon's plane refused: the frame goes without it (icon_refused)
+                 const int e = errno;
+                 r = drmModeAtomicAlloc();
+@@ -1364,6 +1395,8 @@ struct Display {
+                 cout_[1] = out[1];
+                 cip_ = ip;
+                 cip_send_ = icon_changed();
++                chud_ = hud_next;
++                chud_send_ = hud_pend;
+                 creq = true;
+             }
+             ccv.notify_one();
+@@ -1372,8 +1405,17 @@ struct Display {
+             for (int i = 0; i < 2; i++) add_plane(r, p[i], *out[i]);
+             const bool with_icon = icon_changed();
+             if (with_icon) add_icon(r, ip);
++            if (hud_pend) add_hud(r, hud_next);
+             int ret = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, this);
+             drmModeAtomicFree(r);
++            if (ret && hud_pend && errno != EBUSY) {   // the HUD's plane refused: the frame goes without it
++                hud_refused(errno);
++                r = drmModeAtomicAlloc();
++                for (int i = 0; i < 2; i++) add_plane(r, p[i], *out[i]);
++                if (with_icon) add_icon(r, ip);
++                ret = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, this);
++                drmModeAtomicFree(r);
++            }
+             if (ret && with_icon && errno != EBUSY) {   // the icon's plane refused: the frame goes without it
+                 icon_refused(errno);
+                 r = drmModeAtomicAlloc();
+@@ -1401,6 +1443,10 @@ struct Display {
+         ip_committed = ip;
+         ip_sent = ip;
+         ip_known = true;
++        if (hud_pend) {
++            hud_applied = hud_next;
++            hud_pend = false;
++        }
+         pending = 2;
+         const long long t = now_us();
+         commit_us = t;
