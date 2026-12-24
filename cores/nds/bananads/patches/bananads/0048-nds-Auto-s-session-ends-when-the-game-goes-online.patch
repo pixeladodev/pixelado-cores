@@ -1,0 +1,82 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: Auto's session ends when the game goes online
+
+Auto became Host or Guest after 2 s and stopped looking at the game, which reaches Nintendo WFC later: the session stayed open for as long as it was online.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 2d3a206..99d61ba 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -382,6 +382,7 @@ void Emu::lan_apply_one(const LanReq& r) {
+         if (!auto_on_) {  // (already on: nothing to do; a session it hosts has Host's size, wifi.local_players)
+             lan_stop();
+             auto_on_ = true;
++            auto_promoted_ = false;
+             auto_read_config();
+             auto_tick_us_ = 0;
+             {
+@@ -399,6 +400,7 @@ void Emu::lan_apply_one(const LanReq& r) {
+         return;
+     }
+     auto_on_ = false;
++    auto_promoted_ = false;
+     lan_stop();
+     if (link_direct_) {
+         if (r.mode == LanMode::Off) {  // the home Wi-Fi back
+@@ -1086,6 +1088,7 @@ void Emu::lan_conf_set(const char* value) {
+ 
+ void Emu::lan_promote(LanMode mode, const std::string& addr) {
+     auto_on_ = false;
++    auto_promoted_ = true;
+     {
+         std::lock_guard<std::mutex> l(lan_mu_);
+         lan_st_.mode = mode;
+@@ -1194,10 +1197,23 @@ void Emu::lan_tag_update() {
+ }
+ 
+ void Emu::lan_auto_tick() {
+-    if (!auto_on_ || !nds_) return;
++    if ((!auto_on_ && !auto_promoted_) || !nds_) return;
+     const uint64_t t = now_us();
+     if (t - auto_tick_us_ < 100000) return;
+     auto_tick_us_ = t;
++    if (!auto_on_) {
++        // Auto looks for 2 s and becomes Host or Guest; a game takes longer than that to reach Nintendo WFC, so the
++        // session stayed open for as long as it was online. It ends here, and it is Auto's again.
++        if (!local_ || !nds_->Wifi.IsPoweredOn() || !wifi_on_wfc(nds_.get()) || mp_active()) return;
++        auto_promoted_ = false;
++        auto_on_ = true;
++        auto_wifi_off_frames_ = 0;
++        lan_stop();
++        Log(LogLevel::Info, "[wifi] local wireless auto: the game is online (Nintendo WFC): the session ends\n");
++        lan_conf_set(auto_join_only_ ? "autojoin" : "auto");
++        lan_auto_phase(AutoPhase::Online);
++        return;
++    }
+     const bool wifi = auto_wifi_on(), wfc = nds_->Wifi.IsPoweredOn() && wifi_on_wfc(nds_.get());
+     // the game's wifi off for 3 s of its own time (frames run: the paused menu doesn't count): it has left its
+     // multiplayer mode, so it isn't in a local wireless game. MKDS turns it off and on again between its own
+@@ -3073,7 +3089,7 @@ void Emu::run_frame() {
+         std::lock_guard<std::mutex> g(net_mu_);
+         lan_net_check(false);
+     }
+-    if (auto_on_ && now_us() - auto_tick_us_ >= 100000) {  // Auto's steps (wifi.local = auto)
++    if ((auto_on_ || auto_promoted_) && now_us() - auto_tick_us_ >= 100000) {  // Auto's steps (wifi.local = auto)
+         std::lock_guard<std::mutex> g(net_mu_);
+         lan_auto_tick();
+     }
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 61982db..ba71f20 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -376,6 +376,7 @@ private:
+     char gamecode_[4] = {'#', '#', '#', '#'};  // the cart header's game code (the LAN beacon's tag)
+     // Auto (emulator thread)
+     bool auto_on_ = false;
++    bool auto_promoted_ = false;  // Host or Guest because Auto became it, not by hand: a game that goes online ends it
+     bool auto_join_only_ = false;             // Auto Join: Auto that never hosts (it keeps looking instead)
+     bool game_wifi_ = false;  // the game's antenna last frame (host/join: Begin when it turns on)
+     bool auto_now_ = false;                   // wifi.local_auto_start = now: no wait for the game's wifi (tests)

@@ -1,0 +1,327 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] Net: the DS has this device's own address, so two in one house find each other online
+
+Every device gave its DS 10.64.0.16: behind one router, a game's server hands the peers' inner addresses to each other and each called itself. On a home network the DS now has the device's address there (read when it asks for one), its neighbours are answered for and reached as they are, and a UDP socket keeps the game's own port when it is free. BANANADS_NET_GUEST=virtual keeps the old network. The log says where the NAT negotiation sends the game, by kind of address; public ones aren't written.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/src/net/Net_Slirp.cpp b/src/net/Net_Slirp.cpp
+index 128a79d..2a353c6 100644
+--- a/src/net/Net_Slirp.cpp
++++ b/src/net/Net_Slirp.cpp
+@@ -32,6 +32,9 @@
+ 	#include <netdb.h>
+ 	#include <poll.h>
+ 	#include <time.h>
++	#include <stdlib.h>
++	#include <net/if.h>
++	#include <ifaddrs.h>
+ #endif
+ 
+ namespace melonDS
+@@ -82,6 +85,7 @@ ssize_t Net_Slirp::SlirpCbSendPacket(const void* buf, size_t len, void* opaque)
+     Log(LogLevel::Debug, "slirp: response packet of %zu bytes, type %04X\n", len, ntohs(((u16*)buf)[6]));
+ 
+     Net_Slirp& self = *static_cast<Net_Slirp*>(opaque);
++    self.TraceNatneg((const u8*)buf, (int)len, false);
+     if (self.Callback)
+     {
+         self.Callback((const u8*)buf, len);
+@@ -143,21 +147,126 @@ const SlirpCb Net_Slirp::cb =
+     .notify = SlirpCbNotify
+ };
+ 
+-Net_Slirp::Net_Slirp(const Platform::SendPacketCallback& callback) noexcept : Callback(callback)
++Net_Slirp::GuestNet Net_Slirp::HostNet() noexcept
++{
++    GuestNet none {}, net {};
++#ifdef __linux__
++    const char* off = getenv("BANANADS_NET_GUEST");  // virtual: melonDS's own network, always
++    if (off && !strcmp(off, "virtual")) return none;
++
++    // of the default routes, the one with the lowest metric whose interface is on a home network: a private address,
++    // a usual size, its gateway in it, and neither of them melonDS's DNS address (a VPN's route has no such gateway)
++    struct ifaddrs* ifs = nullptr;
++    FILE* f = fopen("/proc/net/route", "re");
++    if (!f) return none;
++    if (getifaddrs(&ifs) != 0)
++    {
++        fclose(f);
++        return none;
++    }
++    char line[256], name[IF_NAMESIZE + 1];
++    u32 best = 0xFFFFFFFF;
++    while (fgets(line, sizeof(line), f))
++    {
++        unsigned dst, gw, flags, metric, mask;
++        if (sscanf(line, "%16s %x %x %x %*d %*d %u %x", name, &dst, &gw, &flags, &metric, &mask) != 6) continue;
++        if (dst || mask || (flags & 0x3) != 0x3 || metric >= best) continue;  // (RTF_UP and RTF_GATEWAY)
++        for (struct ifaddrs* i = ifs; i; i = i->ifa_next)
++        {
++            if (!i->ifa_addr || !i->ifa_netmask || i->ifa_addr->sa_family != AF_INET || strcmp(i->ifa_name, name)) continue;
++            const GuestNet c = {ntohl(((struct sockaddr_in*)i->ifa_addr)->sin_addr.s_addr),
++                                ntohl(((struct sockaddr_in*)i->ifa_netmask)->sin_addr.s_addr), ntohl(gw)};
++            const bool home = (c.IP >> 24) == 10 || (c.IP >> 20) == 0xAC1 || (c.IP >> 16) == 0xC0A8;
++            const u32 hosts = ~c.Mask;
++            if (!home || c.Mask < 0xFF000000 || hosts < 3 || (hosts & (hosts + 1))) continue;
++            if ((c.Gateway & c.Mask) != (c.IP & c.Mask) || c.Gateway == c.IP) continue;
++            if (c.IP == kDNSIP || c.Gateway == kDNSIP) continue;
++            net = c;
++            best = metric;
++            break;
++        }
++    }
++    fclose(f);
++    freeifaddrs(ifs);
++    return net;
++#else
++    return none;
++#endif
++}
++
++void Net_Slirp::Start(const GuestNet& net) noexcept
+ {
++    if (Ctx) slirp_cleanup(Ctx);
++    Guest = net;
++    TraceLeft = 200;
++    SeenNeighbour[0] = SeenNeighbour[1] = false;
++
+     SlirpConfig cfg {};
+     memset(&cfg, 0, sizeof(cfg));
+     cfg.version = 1;
+ 
+     cfg.in_enabled = true;
+-    *(u32*)&cfg.vnetwork = htonl(kSubnet);
+-    *(u32*)&cfg.vnetmask = htonl(0xFFFFFF00);
+-    *(u32*)&cfg.vhost = htonl(kServerIP);
++    *(u32*)&cfg.vnetwork = htonl(net.IP ? net.IP & net.Mask : kSubnet);
++    *(u32*)&cfg.vnetmask = htonl(net.IP ? net.Mask : 0xFFFFFF00);
++    *(u32*)&cfg.vhost = htonl(net.IP ? net.Gateway : kServerIP);
+     cfg.vhostname = "melonServer";
+-    *(u32*)&cfg.vdhcp_start = htonl(kClientIP);
+-    *(u32*)&cfg.vnameserver = htonl(kDNSIP);
++    *(u32*)&cfg.vdhcp_start = htonl(net.IP ? net.IP : kClientIP);
++    *(u32*)&cfg.vnameserver = htonl(kDNSIP);  // (outside a real network: HandleDNSFrame answers it)
+ 
+     Ctx = slirp_new(&cfg, &cb, this);
++    if (Ctx) slirp_set_on_lan(Ctx, net.IP != 0);
++    Log(LogLevel::Info, "[wifi] the DS's address on the internet side: %s\n",
++        net.IP ? "this device's own in the network" : "melonDS's 10.64.0.16");
++}
++
++Net_Slirp::Net_Slirp(const Platform::SendPacketCallback& callback) noexcept : Callback(callback)
++{
++    Start(HostNet());
++}
++
++const char* Net_Slirp::AddressKind(u32 ip) const noexcept
++{
++    const u32 own = Guest.IP ? Guest.IP : kClientIP, mask = Guest.IP ? Guest.Mask : 0xFFFFFF00;
++    if (ip == own) return "OUR OWN address";
++    if ((ip & mask) == (own & mask)) return "a neighbour's address";
++    if ((ip >> 24) == 10 || (ip >> 20) == 0xAC1 || (ip >> 16) == 0xC0A8) return "another private address";
++    return "a public address";
++}
++
++// What the game's NAT negotiation (GameSpy) says and where its peer is, by kind: public addresses aren't written.
++void Net_Slirp::TraceNatneg(const u8* data, int len, bool fromds) noexcept
++{
++    if (len < 0x2A || data[0xC] != 0x08 || data[0xD] != 0x00 || data[0x17] != 0x11) return;
++    const int udp = 0xE + (data[0xE] & 0xF) * 4;
++    if (len < udp + 8) return;
++    auto rd32 = [data](int o) { return ((u32)data[o] << 24) | (data[o+1] << 16) | (data[o+2] << 8) | data[o+3]; };
++    const char* peer = AddressKind(rd32(fromds ? 0x1E : 0x1A));
++
++    if (peer[2] == 'n' && !SeenNeighbour[fromds])  // ("a neighbour's address")
++    {
++        const u16 port = (data[udp] << 8) | data[udp+1];
++        if (port != 67 && port != 68)
++        {
++            SeenNeighbour[fromds] = true;
++            Log(LogLevel::Info, "[wifi] the game %s another device of this network\n", fromds ? "writes to" : "hears");
++        }
++    }
++
++    static const u8 magic[6] = {0xFD, 0xFC, 0x1E, 0x66, 0x6A, 0xB2};
++    const u8* p = &data[udp + 8];
++    const int n = len - (udp + 8);
++    if (n < 12 || memcmp(p, magic, 6) || TraceLeft <= 0) return;
++    TraceLeft--;
++    const char* way = fromds ? "sent to" : "from";
++    if (p[7] == 0x00 && n >= 21)
++        Log(LogLevel::Info, "[natneg] INIT %s %s: says it is %s\n", way, peer, AddressKind(rd32(udp + 8 + 15)));
++    else if (p[7] == 0x05 && n >= 18)
++        Log(LogLevel::Info, "[natneg] CONNECT %s %s: the peer is at %s, port %d\n", way, peer,
++            AddressKind(rd32(udp + 8 + 12)), (p[16] << 8) | p[17]);
++    else if (p[7] == 0x0D && n >= 15)
++        Log(LogLevel::Info, "[natneg] REPORT %s %s: %02X %02X %02X\n", way, peer, p[12], p[13], p[14]);
++    else
++        Log(LogLevel::Info, "[natneg] %02X %s %s\n", p[7], way, peer);
+ }
+ 
+ Net_Slirp::~Net_Slirp() noexcept
+@@ -382,6 +491,13 @@ int Net_Slirp::SendPacket(u8* data, int len) noexcept
+         u8 protocol = data[0x17];
+         if (protocol == 0x11) // UDP
+         {
++            TraceNatneg(data, len, true);
++            if (len >= 0x2A && ntohs(*(u16*)&data[0x24]) == 67) // the DS asks for an address
++            {
++                const GuestNet now = HostNet();
++                if (now.IP != Guest.IP || now.Mask != Guest.Mask || now.Gateway != Guest.Gateway) Start(now);
++                if (!Ctx) return 0;
++            }
+             u16 dstport = ntohs(*(u16*)&data[0x24]);
+             if (dstport == 53 && htonl(*(u32*)&data[0x1E]) == kDNSIP) // DNS
+             {
+diff --git a/src/net/Net_Slirp.h b/src/net/Net_Slirp.h
+index 09a82d8..07b14e7 100644
+--- a/src/net/Net_Slirp.h
++++ b/src/net/Net_Slirp.h
+@@ -56,6 +56,18 @@ private:
+     static ssize_t SlirpCbSendPacket(const void* buf, size_t len, void* opaque) noexcept;
+     void HandleDNSFrame(u8* data, int len) noexcept;
+ 
++    // Pixelado: the DS has this device's own address when it is on a home network, so two devices in one house
++    // don't both say they are 10.64.0.16 to the game's server (and then call themselves instead of each other).
++    // Read again each time the DS asks for an address.
++    struct GuestNet { u32 IP, Mask, Gateway; };  // host order; IP 0: melonDS's own 10.64.0.0/24
++    static GuestNet HostNet() noexcept;
++    void Start(const GuestNet& net) noexcept;
++    const char* AddressKind(u32 ip) const noexcept;
++    void TraceNatneg(const u8* data, int len, bool fromds) noexcept;
++    GuestNet Guest {};
++    int TraceLeft = 0;
++    bool SeenNeighbour[2] {};
++
+     Platform::SendPacketCallback Callback;
+     pollfd PollList[PollListMax] {};
+     int PollListSize = 0;
+diff --git a/src/net/libslirp/src/libslirp.h b/src/net/libslirp/src/libslirp.h
+index 68f7edf..783e599 100644
+--- a/src/net/libslirp/src/libslirp.h
++++ b/src/net/libslirp/src/libslirp.h
+@@ -220,6 +220,12 @@ Slirp *slirp_init(int restricted, bool in_enabled, struct in_addr vnetwork,
+ SLIRP_EXPORT
+ void slirp_cleanup(Slirp *slirp);
+ 
++/* Pixelado: vnetwork is the network this device is really on and vdhcp_start the device's
++ * own address: the other addresses of the network are answered for (ARP) and reached as they
++ * are, and an answer keeps its sender's address. */
++SLIRP_EXPORT
++void slirp_set_on_lan(Slirp *slirp, bool on);
++
+ /* This is called by the application when it is about to sleep through poll().
+  * *timeout is set to the amount of virtual time (in ms) that the application intends to
+  * wait (UINT32_MAX if infinite). slirp_pollfds_fill updates it according to
+diff --git a/src/net/libslirp/src/slirp.c b/src/net/libslirp/src/slirp.c
+index fd68f63..0ee8278 100644
+--- a/src/net/libslirp/src/slirp.c
++++ b/src/net/libslirp/src/slirp.c
+@@ -1106,6 +1106,11 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
+     if_start(slirp);
+ }
+ 
++void slirp_set_on_lan(Slirp *slirp, bool on)
++{
++    slirp->on_lan = on;
++}
++
+ static void arp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
+ {
+     const struct slirp_arphdr *ah =
+@@ -1138,6 +1143,12 @@ static void arp_input(Slirp *slirp, const uint8_t *pkt, int pkt_len)
+             if (ah->ar_tip == slirp->vnameserver_addr.s_addr ||
+                 ah->ar_tip == slirp->vhost_addr.s_addr)
+                 goto arp_ok;
++            /* Pixelado: a neighbour is reached through us. Never the guest's own address (its
++             * check that nobody has it), nor the network's own two. */
++            if (slirp->on_lan && ah->ar_tip != slirp->vdhcp_startaddr.s_addr &&
++                ah->ar_tip != slirp->vnetwork_addr.s_addr &&
++                (ah->ar_tip | slirp->vnetwork_mask.s_addr) != 0xffffffff)
++                goto arp_ok;
+             /* TODO: IPv6 */
+             for (ex_ptr = slirp->guestfwd_list; ex_ptr;
+                  ex_ptr = ex_ptr->ex_next) {
+diff --git a/src/net/libslirp/src/slirp.h b/src/net/libslirp/src/slirp.h
+index 2715353..1d09002 100644
+--- a/src/net/libslirp/src/slirp.h
++++ b/src/net/libslirp/src/slirp.h
+@@ -136,6 +136,9 @@ struct Slirp {
+     bool in_enabled, in6_enabled;
+ 
+     /* virtual network configuration */
++    /* Pixelado: vnetwork is the network this device is really on, and the guest has the
++     * device's own address in it (slirp_set_on_lan). */
++    bool on_lan;
+     struct in_addr vnetwork_addr;
+     struct in_addr vnetwork_mask;
+     struct in_addr vhost_addr;
+diff --git a/src/net/libslirp/src/socket.c b/src/net/libslirp/src/socket.c
+index 51a1364..5644573 100644
+--- a/src/net/libslirp/src/socket.c
++++ b/src/net/libslirp/src/socket.c
+@@ -971,7 +971,8 @@ static bool sotranslate_out4(Slirp *s, struct socket *so, struct sockaddr_in *si
+         return so->so_fport == htons(53) && get_dns_addr(&sin->sin_addr) >= 0;
+     }
+ 
+-    if (so->so_faddr.s_addr == s->vhost_addr.s_addr ||
++    /* (Pixelado: on the real network vhost is the router, not this device) */
++    if ((so->so_faddr.s_addr == s->vhost_addr.s_addr && !s->on_lan) ||
+         so->so_faddr.s_addr == 0xffffffff) {
+         if (s->disable_host_loopback) {
+             return false;
+@@ -1036,6 +1037,13 @@ void sotranslate_in(struct socket *so, struct sockaddr_storage *addr)
+ 
+     switch (addr->ss_family) {
+     case AF_INET:
++        /* Pixelado: on the real network a neighbour's address is its own: one UDP socket hears
++         * a server and a neighbour, and the last one written to isn't always the one answering */
++        if (slirp->on_lan) {
++            if (so->so_faddr.s_addr == slirp->vnameserver_addr.s_addr)
++                sin->sin_addr = so->so_faddr;
++            break;
++        }
+         if ((so->so_faddr.s_addr & slirp->vnetwork_mask.s_addr) ==
+             slirp->vnetwork_addr.s_addr) {
+             uint32_t inv_mask = ~slirp->vnetwork_mask.s_addr;
+diff --git a/src/net/libslirp/src/udp.c b/src/net/libslirp/src/udp.c
+index 2965b18..dbd4fd5 100644
+--- a/src/net/libslirp/src/udp.c
++++ b/src/net/libslirp/src/udp.c
+@@ -60,6 +60,26 @@ void udp_cleanup(Slirp *slirp)
+     }
+ }
+ 
++/*
++ * Pixelado: the socket sends from the guest's own port when this device has it free, so the port a
++ * game tells its peers (GameSpy's NAT negotiation) is the one that hears them. Taken, or one of the
++ * room's own (7063-7067): any port, as before.
++ */
++static void udp_keep_port(struct socket *so)
++{
++    struct sockaddr_in sin;
++    const uint16_t port = ntohs(so->so_lport);
++
++    if (port < 1024 || (port >= 7063 && port <= 7067) || so->slirp->outbound_addr)
++        return;
++    memset(&sin, 0, sizeof(sin));
++    sin.sin_family = AF_INET;
++    sin.sin_addr.s_addr = htonl(INADDR_ANY);
++    sin.sin_port = so->so_lport;
++    if (bind(so->s, (struct sockaddr *)&sin, sizeof(sin)) != 0)
++        DEBUG_MISC("udp port %d taken", port);
++}
++
+ /* m->m_data  points at ip packet header
+  * m->m_len   length ip packet
+  * ip->ip_len length data (IPDU)
+@@ -190,6 +210,7 @@ void udp_input(register struct mbuf *m, int iphlen)
+         so->so_lfamily = AF_INET;
+         so->so_laddr = ip->ip_src;
+         so->so_lport = uh->uh_sport;
++        udp_keep_port(so);
+ 
+         if ((so->so_iptos = udp_tos(so)) == 0)
+             so->so_iptos = ip->ip_tos;
