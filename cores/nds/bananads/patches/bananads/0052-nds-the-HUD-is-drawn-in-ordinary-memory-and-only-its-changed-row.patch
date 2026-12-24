@@ -1,0 +1,51 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: the HUD is drawn in ordinary memory and only its changed rows are copied
+
+It was cleared, drawn and read back over the whole panel in the display's memory, twice a second on the presenter's thread: 10 to 25 frames dropped every 5 s on the RG DS with the HUD on, none with it off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index a4fd59a..76d82dd 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -626,18 +626,30 @@ struct Display {
+         Log(LogLevel::Info, "[kms] HUD: %s\n", hud_ok ? "on a display plane of its own (the top panel's corner)" : "no spare overlay plane: the FPS counter");
+     }
+     bool hud_drawable() const { return hud_ok || !hw; }   // (the buffer path: the panels' pictures are panel-sized)
+-    // the overlay's buffer: the HUD's chips top-right and the toasts bottom-left, opaque; the rest transparent
++    // the overlay's buffer: the HUD's chips top-right and the toasts bottom-left, opaque; the rest transparent.
++    // Drawn in ordinary memory, and only the rows that differ from what the buffer holds are copied to it: the display's
++    // memory is very slow to read back, and clearing, drawing and reading the whole panel there, twice a second on the
++    // presenter's thread, cost a refresh or two each time (10 to 25 frames dropped every 5 s on the RG DS)
++    std::vector<uint32_t> hud_px, hud_held[2];   // the picture being drawn, and what each buffer has
+     void hud_draw(int t) {
+         Buf& b = hbuf[t];
+-        for (uint32_t y = 0; y < b.h; y++) memset(b.map + (size_t)y * b.pitch, 0, (size_t)b.w * 4);
++        const size_t w = b.w, h = b.h;
++        hud_px.assign(w * h, 0);
+         if (bmenu_hud_on()) {
+-            bmenu_hud_band((uint32_t*)b.map, (int)(b.pitch / 4), (int)b.w, (int)b.h);
+-            for (uint32_t y = 0; y < b.h; y++) {
+-                uint32_t* d = (uint32_t*)(b.map + (size_t)y * b.pitch);
+-                for (uint32_t x = 0; x < b.w; x++) if (d[x]) d[x] |= 0xFF000000u;
+-            }
++            bmenu_hud_band(hud_px.data(), (int)w, (int)w, (int)h);
++            const size_t rows = std::min(h, (size_t)std::max(0, bmenu_hud_rows((int)w, (int)h)));
++            for (size_t i = 0; i < w * rows; i++) if (hud_px[i]) hud_px[i] |= 0xFF000000u;
++        }
++        if (pxtoast_count(toasts) > 0) pxtoast_draw_overlay(toasts, hud_px.data(), (int)w, (int)w, (int)h);
++        const bool all = hud_held[t].size() != w * h;   // (a new buffer: what it holds isn't known)
++        if (all) hud_held[t].assign(w * h, 0);
++        for (size_t y = 0; y < h; y++) {
++            const uint32_t* row = &hud_px[y * w];
++            uint32_t* held = &hud_held[t][y * w];
++            if (!all && !memcmp(row, held, w * 4)) continue;
++            memcpy(held, row, w * 4);
++            memcpy(b.map + y * b.pitch, row, w * 4);
+         }
+-        if (pxtoast_count(toasts) > 0) pxtoast_draw_overlay(toasts, (uint32_t*)b.map, (int)(b.pitch / 4), (int)b.w, (int)b.h);
+     }
+     // a signature of what the overlay shows: the HUD's rate and every active toast's text and tone
+     unsigned long long overlay_sig(int v) const {
