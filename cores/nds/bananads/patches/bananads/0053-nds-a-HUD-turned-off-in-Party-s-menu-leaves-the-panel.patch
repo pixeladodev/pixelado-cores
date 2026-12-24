@@ -1,0 +1,30 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: a HUD turned off in Party's menu leaves the panel
+
+Its plane was still on as the game took the panels back, while the core counted it as off: the last number stayed there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 76d82dd..8e463a9 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -853,6 +853,9 @@ struct Display {
+         drmModeAtomicReq* r = drmModeAtomicAlloc();
+         add_modeset(r);
+         for (int i = 0; i < 2; i++) add_plane(r, p[i], *o[i]);
++        // (the HUD's plane is still as it was before Party's menu: off here, or a HUD turned off there stayed on the
++        // panel with its last number, as hud_applied below says nothing is on it)
++        add_hud(r, HudPlane());
+         int ret = drmModeAtomicCommit(fd, r, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+         drmModeAtomicFree(r);
+         if (ret) Log(LogLevel::Warn, "[kms] the game's frame back after Party: %s\n", strerror(errno));
+@@ -863,6 +866,7 @@ struct Display {
+         Lock l(mu);
+         const int t = swapped ? 1 : 0;   // (what each panel showed; the game's buffers, as swapped, before a first commit)
+         if (scanout >= 0) commit_now(0, 1, scanout_out[0] ? scanout_out[0] : slot(t, scanout), scanout_out[1] ? scanout_out[1] : slot(t ^ 1, scanout));
++        hud_off();
+         hud_applied = HudPlane();
+         hud_have = false;
+     }
