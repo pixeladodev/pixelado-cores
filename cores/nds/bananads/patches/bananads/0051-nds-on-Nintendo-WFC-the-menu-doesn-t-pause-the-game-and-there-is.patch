@@ -1,0 +1,178 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: on Nintendo WFC the menu doesn't pause the game, and there is no fast-forward
+
+The other players don't wait: a menu open in an online race left them without us until the game ended the match.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 99d61ba..c44f614 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -3069,6 +3069,7 @@ void Emu::run_frame() {
+         update_mp_active();
+         lan_refresh(false);
+     }
++    online_.store(nds_->Wifi.IsPoweredOn() && wifi_on_wfc(nds_.get()), std::memory_order_relaxed);
+ #ifdef BANANADS_LAN
+     // A host or join opened before the game turned its antenna on: melonDS's MP_Begin
+     // otherwise tells the session there is no link, and the others drop it. Auto is left as it is.
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index ba71f20..286d75a 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -156,6 +156,9 @@ public:
+     bool mp_active() const { return mp_active_.load(std::memory_order_relaxed); }
+     // PARTY-074: other players are in the local wireless session (LAN's players, not only the game's MP mode). Cached
+     // with mp_active on the emulator's thread; any thread may ask. The in-game menu is live with them (menu_mode.h)
++    // the game is connected to Nintendo WFC (as Auto sees it): a pause or fast-forward would cut it from its opponents.
++    // Set on the emulator's thread each frame; any thread may ask
++    bool online() const { return online_.load(std::memory_order_relaxed); }
+     bool session_has_others() const { return others_in_session_.load(std::memory_order_relaxed); }
+ 
+     // ---- the room's pause (wifi.local, Pixelado): a player whose menu is open pauses the game for everyone ----
+@@ -346,6 +349,7 @@ private:
+     bool shut_ = false;  // shutdown() done
+     bool local_ = false;
+     std::atomic<bool> mp_active_{false};
++    std::atomic<bool> online_{false};
+     std::atomic<bool> others_in_session_{false};   // (session_has_others)
+     std::atomic<bool> my_hold_{false};
+     std::atomic<long long> paused_us_{0};
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 908e9d4..0111746 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -787,7 +787,7 @@ struct FbFrontend {
+         return k;
+     }
+     bool ff_blocked() const {  // PA-EMU-012: never in a room/multiplayer session
+-        if (room_session || emu.mp_active()) return true;
++        if (room_session || emu.mp_active() || emu.online()) return true;
+         const Emu::LanStatus l = emu.lan_status();
+         return l.link_state == DS_LINK_UP;
+     }
+@@ -1611,13 +1611,14 @@ struct FbFrontend {
+         // keeps the paused menu below.
+         const bool others = emu.session_has_others();
+         const bool mpa = emu.mp_active();
++        const bool wfc = emu.online();
+         const bool pu = start >= 0 && party_up();
+         menu_hold = !others;   // with others the paused menu pauses only here (no room hold)
+-        const MenuMode mm = menu_mode(start, pu, others, mpa);
++        const MenuMode mm = menu_mode(start, pu, others, mpa, wfc);
+         if (mm == MenuMode::Live)
+-            Log(LogLevel::Info, "[fbdev] menu: live (others=%d mp=%d party=%d)\n", others ? 1 : 0, mpa ? 1 : 0, pu ? 1 : 0);
++            Log(LogLevel::Info, "[fbdev] menu: live (others=%d mp=%d online=%d party=%d)\n", others ? 1 : 0, mpa ? 1 : 0, wfc ? 1 : 0, pu ? 1 : 0);
+         else
+-            Log(LogLevel::Info, "[fbdev] menu: paused (%s)\n", menu_mode_reason(start, pu, others, mpa));
++            Log(LogLevel::Info, "[fbdev] menu: paused (%s)\n", menu_mode_reason(start, pu, others, mpa, wfc));
+         if (mm == MenuMode::Live) {
+             quit = false;
+             nosave = false;
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 587058b..a4fd59a 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -3348,13 +3348,14 @@ int run_kms(Emu& emu, const Config& cfg) {
+         // paused menu below.
+         const bool others = emu.session_has_others();
+         const bool mpa = emu.mp_active();
++        const bool wfc = emu.online();
+         const bool pu = start >= 0 && party_up();
+         mh.hold = !others;   // with others the paused menu pauses only here (no room hold)
+-        const MenuMode mm = menu_mode(start, pu, others, mpa);
++        const MenuMode mm = menu_mode(start, pu, others, mpa, wfc);
+         if (mm == MenuMode::Live)
+-            Log(LogLevel::Info, "[kms] menu: live (others=%d mp=%d party=%d)\n", others ? 1 : 0, mpa ? 1 : 0, pu ? 1 : 0);
++            Log(LogLevel::Info, "[kms] menu: live (others=%d mp=%d online=%d party=%d)\n", others ? 1 : 0, mpa ? 1 : 0, wfc ? 1 : 0, pu ? 1 : 0);
+         else
+-            Log(LogLevel::Info, "[kms] menu: paused (%s)\n", menu_mode_reason(start, pu, others, mpa));
++            Log(LogLevel::Info, "[kms] menu: paused (%s)\n", menu_mode_reason(start, pu, others, mpa, wfc));
+         if (mm == MenuMode::Live) {
+             mh.quit = false;
+             mh.nosave = false;
+@@ -3563,7 +3564,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+         if (g_quit) break;
+         {   // PA-EMU-012: fast-forward never works while a room/multiplayer session is active
+             const Emu::LanStatus ls = emu.lan_status();
+-            const bool locked = party_room || emu.mp_active() || ls.link_state == DS_LINK_UP;
++            const bool locked = party_room || emu.mp_active() || emu.online() || ls.link_state == DS_LINK_UP;
+             g_ff_blocked.store(locked, std::memory_order_relaxed);
+             if (locked && (g_ff.load() || ff_held)) {
+                 g_ff = 0;
+diff --git a/bananads/src/menu_mode.h b/bananads/src/menu_mode.h
+index 7c62580..6ba3740 100644
+--- a/bananads/src/menu_mode.h
++++ b/bananads/src/menu_mode.h
+@@ -7,17 +7,18 @@ enum class MenuMode { Paused, Live };
+ 
+ // start >= 0: our menu (-1: another player's menu holds the room, the wait screen, always paused); party_up: Pixelado
+ // Party runs us and answers; others: other players are in the local wireless session or the room (whether or not the
+-// game is in MP mode now); mp_active: the game is in a local wireless game now. Live: Party draws the menu while the
+-// game goes on, and no hold of the room is sent. Solo play, or Party gone, keeps the paused menu.
+-inline MenuMode menu_mode(int start, bool party_up, bool others, bool mp_active) {
+-    return (start >= 0 && party_up && (others || mp_active)) ? MenuMode::Live : MenuMode::Paused;
++// game is in MP mode now); mp_active: the game is in a local wireless game now; online: it is on Nintendo WFC, where a
++// pause leaves its opponents without us (Mario Kart DS ends the race). Live: Party draws the menu while the game goes
++// on, and no hold of the room is sent. Solo play, or Party gone, keeps the paused menu.
++inline MenuMode menu_mode(int start, bool party_up, bool others, bool mp_active, bool online) {
++    return (start >= 0 && party_up && (others || mp_active || online)) ? MenuMode::Live : MenuMode::Paused;
+ }
+ 
+ // why the menu is paused (for the log): "not ours", "party down", "solo"; "live" when it is live
+-inline const char* menu_mode_reason(int start, bool party_up, bool others, bool mp_active) {
++inline const char* menu_mode_reason(int start, bool party_up, bool others, bool mp_active, bool online) {
+     if (start < 0) return "not ours";
+     if (!party_up) return "party down";
+-    if (!others && !mp_active) return "solo";
++    if (!others && !mp_active && !online) return "solo";
+     return "live";
+ }
+ 
+diff --git a/bananads/tests/menu_mode_test.cpp b/bananads/tests/menu_mode_test.cpp
+index 6db6ef7..984c833 100644
+--- a/bananads/tests/menu_mode_test.cpp
++++ b/bananads/tests/menu_mode_test.cpp
+@@ -11,23 +11,28 @@ static int fails;
+ 
+ int main() {
+     // others in the session, the game not in MP mode now (menus before a race, between races): live, no hold
+-    CHECK(menu_mode(0, true, true, false) == MenuMode::Live);
+-    CHECK(menu_mode(0, true, true, true) == MenuMode::Live);
++    CHECK(menu_mode(0, true, true, false, false) == MenuMode::Live);
++    CHECK(menu_mode(0, true, true, true, false) == MenuMode::Live);
+     // the game in MP mode with nobody else connected: live, as before
+-    CHECK(menu_mode(0, true, false, true) == MenuMode::Live);
++    CHECK(menu_mode(0, true, false, true, false) == MenuMode::Live);
++    // on Nintendo WFC, alone in this console's session: live, and paused still without Party
++    CHECK(menu_mode(0, true, false, false, true) == MenuMode::Live);
++    CHECK(menu_mode(0, false, false, false, true) == MenuMode::Paused);
++    CHECK(menu_mode(-1, true, false, false, true) == MenuMode::Paused);
++    CHECK(std::string(menu_mode_reason(0, true, false, false, true)) == "live");
+     // solo play keeps the paused menu
+-    CHECK(menu_mode(0, true, false, false) == MenuMode::Paused);
++    CHECK(menu_mode(0, true, false, false, false) == MenuMode::Paused);
+     // Party down: paused, even with others
+-    CHECK(menu_mode(0, false, true, true) == MenuMode::Paused);
+-    CHECK(menu_mode(0, false, false, false) == MenuMode::Paused);
++    CHECK(menu_mode(0, false, true, true, false) == MenuMode::Paused);
++    CHECK(menu_mode(0, false, false, false, false) == MenuMode::Paused);
+     // start < 0 (another player's menu, the wait screen): paused, as today
+-    CHECK(menu_mode(-1, true, true, true) == MenuMode::Paused);
+-    CHECK(menu_mode(-1, true, true, false) == MenuMode::Paused);
++    CHECK(menu_mode(-1, true, true, true, false) == MenuMode::Paused);
++    CHECK(menu_mode(-1, true, true, false, false) == MenuMode::Paused);
+ 
+-    CHECK(std::string(menu_mode_reason(0, true, true, false)) == "live");
+-    CHECK(std::string(menu_mode_reason(0, true, false, false)) == "solo");
+-    CHECK(std::string(menu_mode_reason(0, false, true, false)) == "party down");
+-    CHECK(std::string(menu_mode_reason(-1, true, true, true)) == "not ours");
++    CHECK(std::string(menu_mode_reason(0, true, true, false, false)) == "live");
++    CHECK(std::string(menu_mode_reason(0, true, false, false, false)) == "solo");
++    CHECK(std::string(menu_mode_reason(0, false, true, false, false)) == "party down");
++    CHECK(std::string(menu_mode_reason(-1, true, true, true, false)) == "not ours");
+ 
+     if (fails) { std::fprintf(stderr, "%d failure(s)\n", fails); return 1; }
+     std::printf("menu_mode: ok\n");
