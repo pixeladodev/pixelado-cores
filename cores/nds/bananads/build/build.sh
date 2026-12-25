@@ -25,6 +25,16 @@ JOBS=${PIXELADO_CORE_JOBS:-$(( NCPU * 8 / 10 > 0 ? NCPU * 8 / 10 : 1 ))}
 CPUS=${PIXELADO_CORE_CPUS:-$JOBS}
 mkdir -p "$CACHE"
 
+# On Linux the container writes dist/ and the sources as root. Hand them back to this user, so package.sh can write the zip
+# and the next build (the other target, or one after a failure) can replace the sources. Docker Desktop on a Mac maps
+# ownership already: nothing to do there.
+own() {
+    for d in "$ROOT/dist" "$SRC"; do
+        [ -d "$d" ] && [ -n "$(find "$d" ! -user "$(id -u)" -print -quit)" ] || continue
+        docker run --rm --platform "$PLATFORM" -v "$d:/own" "$IMAGE" chown -R "$(id -u):$(id -g)" /own
+    done
+}
+own
 sh "$ROOT/build/fetch-sources.sh" "$SRC"
 docker run --rm --platform "$PLATFORM" --cpus="$CPUS" \
     -e PIXELADO_CORE_JOBS="$JOBS" -e PIXELADO_CORE_DRAFT="${PIXELADO_CORE_DRAFT:-}" -e PIXELADO_CORE_UNSTRIPPED="${PIXELADO_CORE_UNSTRIPPED:-}" \
@@ -33,11 +43,7 @@ docker run --rm --platform "$PLATFORM" --cpus="$CPUS" \
     "$IMAGE" bash build/release-build.sh
 # the DS core carries copies of common's toast, fd and HUD sources: they must be common's own bytes
 sh "$ROOT/../../../common/tests/vendored.sh" "$SRC/bananads/src/pixelado"
-# On Linux the container writes dist/ as root: hand it back to this user so package.sh can write the zip
-# (Docker Desktop on a Mac maps ownership already)
-if [ -d "$ROOT/dist" ] && [ ! -w "$ROOT/dist" ]; then
-    docker run --rm -v "$ROOT:/core" "$IMAGE" chown -R "$(id -u):$(id -g)" /core/dist
-fi
+own
 # PIXELADO_CORE_TARGET=muos: dist/pixelado-core-bananads-muos is the whole product (not packed; its sha is binary_sha_muos)
 [ -z "${PIXELADO_CORE_TARGET:-}" ] || exit 0
 "$ROOT/build/package.sh"

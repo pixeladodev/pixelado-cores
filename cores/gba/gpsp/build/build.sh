@@ -24,16 +24,23 @@ JOBS=${PIXELADO_CORE_JOBS:-$(( NCPU * 8 / 10 > 0 ? NCPU * 8 / 10 : 1 ))}
 CPUS=${PIXELADO_CORE_CPUS:-$JOBS}
 mkdir -p "$CACHE"
 
+# On Linux the container writes dist/ and the sources as root. Hand them back to this user, so package.sh can write the zip
+# and the next build (the other target, or one after a failure) can replace the sources. Docker Desktop on a Mac maps
+# ownership already: nothing to do there.
+own() {
+    for d in "$ROOT/dist" "$SRC"; do
+        [ -d "$d" ] && [ -n "$(find "$d" ! -user "$(id -u)" -print -quit)" ] || continue
+        docker run --rm --platform "$PLATFORM" -v "$d:/own" "$IMAGE" chown -R "$(id -u):$(id -g)" /own
+    done
+}
+own
 sh "$ROOT/build/fetch-sources.sh" "$SRC"
 docker run --rm --platform "$PLATFORM" --cpus="$CPUS" \
     -e PIXELADO_CORE_JOBS="$JOBS" -e PIXELADO_CORE_DRAFT="${PIXELADO_CORE_DRAFT:-}" \
     -e PIXELADO_CORE_TARGET="${PIXELADO_CORE_TARGET:-}" \
     -v "$REPO:/cores" -v "$CACHE:/opt" -v "$SRC:/tmp/vmac-gba/src" -w /cores \
     "$IMAGE" bash cores/gba/gpsp/build/release-build.sh
-# On Linux the container writes dist/ as root: hand it back to this user so package.sh can write the zip
-if [ -d "$ROOT/dist" ] && [ ! -w "$ROOT/dist" ]; then
-    docker run --rm -v "$ROOT:/core" "$IMAGE" chown -R "$(id -u):$(id -g)" /core/dist
-fi
+own
 # PIXELADO_CORE_TARGET=muos: dist/pixelado-core-gpsp-muos is the whole product (not packed; its sha is binary_sha_muos)
 [ -z "${PIXELADO_CORE_TARGET:-}" ] || exit 0
 "$ROOT/build/package.sh"
