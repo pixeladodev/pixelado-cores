@@ -23,10 +23,11 @@ channel (`common/`). About 3,000 lines of C99.
   the RG DS, as BananaDS finds it). The game goes on the top panel (`--screen bottom` for the other), centred and scaled by the
   setting `screen.scale`: `fit` (the default) is the largest size that keeps the game's aspect ratio (a GBA's 3:2 is
   640x426 on the RG DS's 640x480, 1024x682 on the RG DS Plus's 1024x768); `integer` the largest whole number (2x and
-  4x, with borders). Both are nearest-neighbour, each source pixel taken from the middle of the destination's, so the
+  4x, with borders); `stretch` the whole panel, the aspect ratio not kept (a GBA's 3:2 is 640x480 on the RG DS; on a
+  720x480 panel fit, integer and stretch are the same picture). All are nearest-neighbour, each source pixel taken from the middle of the destination's, so the
   pixels are spread as evenly as the ratio allows and pixel art stays crisp (software, no plane scaler). Party's menu
-  changes it live (`OPT key=screen.scale type=enum value=0|1 choices=integer,fit`, `CMD op=set key=screen.scale
-  value=integer|fit|0|1`), and the choice is kept for the next game in `/data/pixelado-cores/<sys>.conf`
+  changes it live (`OPT key=screen.scale type=enum value=0|1|2 choices=integer,fit,stretch`, `CMD op=set key=screen.scale
+  value=integer|fit|stretch|0|1|2`; a number is the index, an unknown value is fit), and the choice is kept for the next game in `/data/pixelado-cores/<sys>.conf`
   (`PIXELADO_CORE_CONFIG`: the folder), per core.
   Three dumb buffers and page flips: the newest frame waits for the next flip. The other panel shows a card: the game,
   the player, the link, the pause.
@@ -87,7 +88,7 @@ pixelado-core-<sys> [options] ROM
   --party-fd FD (PIXELADO_PARTY_FD)  --room-ctl SOCK (PIXELADO_ROOM_CTL)  --room-game GID (PIXELADO_ROOM_GAME)
   --set party.fd=|room.ctl=|room.gid=|link.port=      (the DS core's spelling)
   --save-dir DIR  --save-name NAME  --system-dir DIR (the BIOS)  --option key=value (a core option)  --title TEXT
-  --scale fit|integer  --set screen.scale=fit|integer  --screen top|bottom  --top CONNECTOR (BANANADS_TOP)  --video fbdev|kms|null  --audio alsa|null  --input evdev|none|script:F
+  --scale fit|integer|stretch  --set screen.scale=fit|integer|stretch|0|1|2  --screen top|bottom  --top CONNECTOR (BANANADS_TOP)  --video fbdev|kms|null  --audio alsa|null  --input evdev|none|script:F
   --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps
   --link-query CODE [CODE ...]   first argument only: the link mode of each game code, then exit (common/README.md)
 ```

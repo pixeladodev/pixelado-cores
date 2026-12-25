@@ -47,7 +47,7 @@ Lines of `VERB key=value ...`, one per `\n`, values with the bytes under 0x21, `
 | Message | Direction | What |
 |---|---|---|
 | `HELLO role=engine engine=<sys> proto=1 pid= caps=pause-own,screen,live-menu[,toast-image] resume= gid= title=` | core → Party | who it is, the game's name (an old core has no `live-menu` cap; `toast-image` only where the core can show the notices) |
-| `OPT key=volume\|brightness type=int value= min= max=`, `OPT key=fps type=bool value=`, `OPT key=screen.scale type=enum value=0\|1 choices=integer,fit` (the retro cores), `OPTS_END` | core → Party | the settings Party's menu shows |
+| `OPT key=volume\|brightness type=int value= min= max=`, `OPT key=fps type=bool value=`, `OPT key=screen.scale type=enum value=0\|1\|2 choices=integer,fit,stretch` (the retro cores; the value is the index), `OPTS_END` | core → Party | the settings Party's menu shows |
 | `LAN have= mode= state= np= max= lock= addr= msg= ...`, `LANP name= host= me= ping= hold=`, `LAN_END` | core → Party | the multiplayer session, for the menu's card and its multiplayer page |
 | `HOLD n= names=` | core → Party | who holds the group's pause (names separated by `\n`) |
 | `SCREEN state=released reason=menu\|hold [live=1] seq=` (+ the frame's fd) | core → Party | the screen let go of; `live=1` (with `reason=menu`) is the live menu below |

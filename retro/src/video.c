@@ -55,7 +55,7 @@ static uint16_t *g_frame;         /* the last frame, as the core gave it */
 static int g_fw, g_fh;
 static int g_k = 1, g_ox, g_oy;   /* the whole-number scale, and where the picture starts */
 static int g_ow, g_oh;            /* the picture's size on the panel */
-static int g_scale_fit = 1;       /* 1 fit (default), 0 integer */
+static int g_scale = 1;           /* PX_SCALE_INTEGER 0, PX_SCALE_FIT 1 (default), PX_SCALE_STRETCH 2 */
 static unsigned g_dirty;          /* buffers whose borders are stale (bit per game buffer) */
 static uint16_t g_xmap[4096], g_ymap[4096];
 static uint32_t g_lut[65536];
@@ -83,12 +83,16 @@ static void clear(uint32_t *dst, int pitch, uint32_t col)
 }
 
 /* Fit: the largest size that fits the panel keeping the game's own aspect ratio (a GBA's 3:2), centred. Integer: the
- * largest whole number. Both are nearest-neighbour from one table per axis, taken from the middle of each destination
- * pixel, so source pixels are spread as evenly as the ratio allows and pixel art stays crisp. */
+ * largest whole number. Stretch: the whole panel, the aspect ratio not kept. All are nearest-neighbour from one table
+ * per axis, taken from the middle of each destination pixel, so source pixels are spread as evenly as the ratio
+ * allows and pixel art stays crisp. */
 static void layout(void)
 {
     if (g_fw <= 0 || g_fh <= 0) return;
-    if (g_scale_fit) {
+    if (g_scale == PX_SCALE_STRETCH) {
+        g_ow = g_W;
+        g_oh = g_H;
+    } else if (g_scale == PX_SCALE_FIT) {
         if ((long)g_W * g_fh <= (long)g_H * g_fw) {
             g_ow = g_W;
             g_oh = (int)((long)g_W * g_fh / g_fw);
@@ -116,15 +120,16 @@ static void layout(void)
     }
 }
 
-void px_video_scale_set(int fit)
+/* a mode the core does not know is fit (the default) */
+void px_video_scale_set(int mode)
 {
-    fit = fit ? 1 : 0;
-    if (fit == g_scale_fit) return;
-    g_scale_fit = fit;
+    if (mode != PX_SCALE_INTEGER && mode != PX_SCALE_STRETCH) mode = PX_SCALE_FIT;
+    if (mode == g_scale) return;
+    g_scale = mode;
     layout();
     g_dirty = ~0u;   /* the borders change: every buffer cleared before it is drawn on again */
 }
-int px_video_scale_get(void) { return g_scale_fit; }
+int px_video_scale_get(void) { return g_scale; }
 
 /* the HUD over the game's picture just drawn (the video area is redrawn whole each frame, so nothing is left behind);
  * the toasts go over the picture as well, bottom-left, never on the HUD's corner or band (toast.h's geometry) */
@@ -751,7 +756,7 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
         }
         pr_unlock();
         if (!g_frame) return;
-        px_log("[video] the game is %dx%d, shown %dx%d at %d,%d (%s)", w, h, g_ow, g_oh, g_ox, g_oy, g_scale_fit ? "fit" : "integer");
+        px_log("[video] the game is %dx%d, shown %dx%d at %d,%d (%s)", w, h, g_ow, g_oh, g_ox, g_oy, g_scale == PX_SCALE_STRETCH ? "stretch" : g_scale == PX_SCALE_FIT ? "fit" : "integer");
     }
     for (y = 0; y < h; y++) memcpy(g_frame + (size_t)y * (size_t)w, src + (size_t)y * (size_t)pitch, (size_t)w * 2);
     if (g_ceded) return;   /* (the live menu: the game keeps its frames, Party's menu is on the panels) */

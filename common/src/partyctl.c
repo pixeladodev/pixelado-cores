@@ -286,13 +286,24 @@ pxtoast_queue *px_party_toasts(void)
     return &g_toasts;
 }
 
+/* the value of CMD op=set: an enum's name (integer 0, fit 1, stretch 2) or its number, kept as it is (the core
+ * decides what an unknown number is) */
+static int set_value(const px_line *l)
+{
+    const char *val = px_line_str(l, "value", "0");
+    if (!strcmp(val, "fit")) return 1;
+    if (!strcmp(val, "integer")) return 0;
+    if (!strcmp(val, "stretch")) return 2;
+    return (int)px_line_num(l, "value", 0);
+}
+
 static void send_opts(int vol, int bri, int fps, int scale, int hud)
 {
     sendf("OPT key=volume type=int value=%d min=0 max=100", vol);
     sendf("OPT key=brightness type=int value=%d min=5 max=100", bri);
     if (fps >= 0) sendf("OPT key=fps type=bool value=%d", fps ? 1 : 0);
     if (hud >= 0) sendf("OPT key=hud type=bool value=%d", hud ? 1 : 0);
-    if (scale >= 0) sendf("OPT key=screen.scale type=enum value=%d choices=integer,fit", scale ? 1 : 0);
+    if (scale >= 0) sendf("OPT key=screen.scale type=enum value=%d choices=integer,fit,stretch", scale > 2 ? 1 : scale);
     send_raw("OPTS_END", -1);
 }
 
@@ -414,9 +425,7 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
                 const char *op = px_line_str(l, "op", "");
                 char e[64];
                 if (!strcmp(op, "set")) {
-                    const char *val = px_line_str(l, "value", "0");
-                    /* (an enum's value is its index, or its name) */
-                    const int num = !strcmp(val, "fit") ? 1 : !strcmp(val, "integer") ? 0 : (int)px_line_num(l, "value", 0);
+                    const int num = set_value(l);
                     if (h->opt_set) h->opt_set(h->ctx, px_line_str(l, "key", ""), num);
                     px_line_esc(e, sizeof e, px_line_str(l, "key", ""));
                     sendf("OK op=set key=%s", e);
@@ -606,8 +615,7 @@ int px_party_live_poll(const px_party_host *h)
             const char *op = px_line_str(l, "op", "");
             char e[64];
             if (!strcmp(op, "set")) {
-                const char *val = px_line_str(l, "value", "0");
-                const int num = !strcmp(val, "fit") ? 1 : !strcmp(val, "integer") ? 0 : (int)px_line_num(l, "value", 0);
+                const int num = set_value(l);
                 if (h->opt_set) h->opt_set(h->ctx, px_line_str(l, "key", ""), num);
                 px_line_esc(e, sizeof e, px_line_str(l, "key", ""));
                 sendf("OK op=set key=%s", e);
@@ -726,8 +734,7 @@ int px_party_poll(const px_party_host *h)
             const char *op = px_line_str(l, "op", "");
             char e[64];
             if (!strcmp(op, "set")) {
-                const char *val = px_line_str(l, "value", "0");
-                const int num = !strcmp(val, "fit") ? 1 : !strcmp(val, "integer") ? 0 : (int)px_line_num(l, "value", 0);
+                const int num = set_value(l);
                 if (h && h->opt_set) h->opt_set(h->ctx, px_line_str(l, "key", ""), num);
                 px_line_esc(e, sizeof e, px_line_str(l, "key", ""));
                 sendf("OK op=set key=%s", e);

@@ -156,7 +156,7 @@ static void usage(void)
             "  --system-dir DIR        the BIOS folder (optional)\n"
             "  --option key=value      a core option\n"
             "  --title TEXT            the game's name as shown\n"
-            "  --scale fit|integer     the game's size: the largest that keeps its aspect ratio (default), or whole numbers\n"
+            "  --scale fit|integer|stretch  the game's size: the largest that keeps its aspect ratio (default), whole numbers, or the whole panel\n"
             "  --screen top|bottom     the game's panel (top); the card on the other\n"
 #ifdef PX_HAVE_FBDEV
             "  --video fbdev|kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
@@ -263,12 +263,18 @@ static void h_repaint(void *c) { (void)c; g_card_valid = 0; card_update(); px_vi
 static void h_hold(void *c, int on) { (void)c; px_link_hold(on); }
 static int h_others(void *c, char *n, size_t cap) { (void)c; return px_link_holders(n, cap); }
 /* the screen scale: fit or integer, live; kept in the core's own settings so the next game starts with it */
-static void scale_apply(int fit, int save)
+static void scale_apply(int mode, int save)
 {
-    px_video_scale_set(fit);
-    if (save) px_sys_conf_set("screen.scale", fit ? "fit" : "integer");
+    px_video_scale_set(mode);
+    if (save) px_sys_conf_set("screen.scale", mode == PX_SCALE_STRETCH ? "stretch" : mode == PX_SCALE_INTEGER ? "integer" : "fit");
 }
-static int scale_parse(const char *v) { return !strcmp(v, "integer") || !strcmp(v, "int") || !strcmp(v, "0") ? 0 : 1; }
+/* a name (integer, fit, stretch) or its number (0, 1, 2); anything else is fit */
+static int scale_parse(const char *v)
+{
+    if (!strcmp(v, "integer") || !strcmp(v, "int") || !strcmp(v, "0")) return PX_SCALE_INTEGER;
+    if (!strcmp(v, "stretch") || !strcmp(v, "2")) return PX_SCALE_STRETCH;
+    return PX_SCALE_FIT;
+}
 /* Pixelado's HUD (key=hud, Party's HUD row): kept in the core's own settings so the next game starts with it */
 static void hud_apply(int on, int save)
 {
@@ -297,7 +303,7 @@ static void h_opt_set(void *c, const char *k, int v)
     else if (!strcmp(k, "brightness")) px_sys_brightness_set(v);
     else if (!strcmp(k, "fps")) g_fps_on = v != 0;
     else if (!strcmp(k, "hud")) hud_apply(v != 0, 1);
-    else if (!strcmp(k, "screen.scale")) scale_apply(v != 0, 1);
+    else if (!strcmp(k, "screen.scale")) scale_apply(v == PX_SCALE_INTEGER || v == PX_SCALE_STRETCH ? v : PX_SCALE_FIT, 1);
 }
 static int h_hud_get(void *c) { (void)c; return g_hud_on; }
 static int h_tick(void *c, int *v, int *b) { (void)c; return px_sys_opts_tick(v, b); }

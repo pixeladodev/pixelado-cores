@@ -51,5 +51,52 @@ run saved 640 480
 run over 640 480 --scale fit
 check "the saved integer is used" '[ "$(bbox "$T/saved.ppm")" = "480 320 80 80" ]'
 check "--scale fit wins over the saved one" '[ "$(bbox "$T/over.ppm")" = "640 426 0 27" ]'
+# stretch: the whole panel, the picture's aspect ratio not kept; on a 720x480 panel fit, integer and stretch are the same
+run s480 640 480 --scale stretch
+run s768 1024 768 --scale stretch
+run s720 720 480 --scale stretch
+run f720 720 480
+run i720 720 480 --scale integer
+check "stretch on 640x480: the whole panel" '[ "$(bbox "$T/s480.ppm")" = "640 480 0 0" ]'
+check "stretch on 1024x768: the whole panel" '[ "$(bbox "$T/s768.ppm")" = "1024 768 0 0" ]'
+check "720x480: stretch is the same as fit" '[ "$(bbox "$T/s720.ppm")" = "$(bbox "$T/f720.ppm")" ]'
+check "720x480: integer is the same as fit" '[ "$(bbox "$T/i720.ppm")" = "$(bbox "$T/f720.ppm")" ]'
+# the saved setting, the --set form, a number, and an unknown value (which stays fit)
+echo "screen.scale=stretch" > "$T/conf/fake.conf"
+run savedstretch 640 480
+run setnum 640 480 --set screen.scale=2
+run unknown 640 480 --scale bogus
+check "the saved stretch is used" '[ "$(bbox "$T/savedstretch.ppm")" = "640 480 0 0" ]'
+check "--set screen.scale=2 is stretch" '[ "$(bbox "$T/setnum.ppm")" = "640 480 0 0" ]'
+check "an unknown --scale stays fit" '[ "$(bbox "$T/unknown.ppm")" = "640 426 0 27" ]'
+# live: Party's CMD op=set key=screen.scale changes the picture from the next frame; by name, and by number (2)
+live() {   # live NAME_OR_NUMBER OUT: a 640x480 run; Party sends the CMD at once and frame 100 is dumped
+    python3 -I - "$BIN" "$T" "$1" "$2" <<'PY'
+import os, socket, subprocess, sys, threading
+BIN, T, value, out = sys.argv[1:5]
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+env = dict(os.environ, PIXELADO_CORE_CONFIG=os.path.join(T, "live.conf"))
+args = [BIN, "--video", "null", "--null-size", "640x480", "--audio", "null", "--input", "none", "--frames", "120",
+        "--dump-frame", "100:" + os.path.join(T, out + ".ppm"), "--party-fd", str(b.fileno()), os.path.join(T, "game.bin")]
+p = subprocess.Popen(args, env=env, pass_fds=[b.fileno()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+b.close()
+def talk():
+    buf = b""
+    while b"\n" not in buf:
+        a.settimeout(5)
+        try: d = a.recv(4096)
+        except socket.timeout: return
+        if not d: return
+        buf += d
+    a.sendall(("CMD op=set key=screen.scale value=%s\n" % value).encode())
+th = threading.Thread(target=talk, daemon=True); th.start()
+p.wait(timeout=60)
+a.close()
+PY
+}
+live stretch livestretch
+live 2 livenum
+check "live CMD by name: stretch on the next frames" '[ "$(bbox "$T/livestretch.ppm")" = "640 480 0 0" ]'
+check "live CMD by number 2: stretch" '[ "$(bbox "$T/livenum.ppm")" = "640 480 0 0" ]'
 [ $fail = 0 ] && echo "scale: all passed" || echo "scale: FAILED"
 [ $fail = 0 ]

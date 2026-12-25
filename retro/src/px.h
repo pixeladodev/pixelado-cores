@@ -59,7 +59,10 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch);
 /* the card panel: draw into the canvas, then commit */
 px_canvas *px_video_card(void);
 void px_video_card_commit(void);
-void px_video_scale_set(int fit);     /* 1: the largest size that keeps the game's aspect ratio; 0: whole numbers only */
+/* the screen scale: 0 integer (whole numbers only), 1 fit (the largest size that keeps the game's aspect ratio), 2 stretch
+ * (the whole panel, the aspect ratio not kept); any other value is fit */
+enum { PX_SCALE_INTEGER = 0, PX_SCALE_FIT = 1, PX_SCALE_STRETCH = 2 };
+void px_video_scale_set(int mode);
 int px_video_scale_get(void);
 void px_video_service(void);          /* page flips that finished */
 void px_video_panel_size(int *w, int *h);

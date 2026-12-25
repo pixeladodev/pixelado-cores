@@ -25,7 +25,7 @@ static int fails;
 
 /* ---- the core's side: a fake host that records what Party asked for ---- */
 typedef struct {
-    int vol, bri, scale, sound, holds_on, holds_off, quits, others_ms, masters_dropped, masters_taken, repaints, idles, held_ms;
+    int scale_seen, vol, bri, scale, sound, holds_on, holds_off, quits, others_ms, masters_dropped, masters_taken, repaints, idles, held_ms;
     long long t0;
 } fake;
 
@@ -55,7 +55,7 @@ static int f_others(void *c, char *names, size_t cap)
     return 0;
 }
 static void f_open(void *c, int *v, int *b, int *fps, int *scale) { (void)c; *v = 50; *b = 80; *fps = 0; *scale = 1; }
-static void f_set(void *c, const char *k, int v) { fake *f = c; if (!strcmp(k, "volume")) f->vol = v; if (!strcmp(k, "brightness")) f->bri = v; if (!strcmp(k, "screen.scale")) f->scale = v; }
+static void f_set(void *c, const char *k, int v) { fake *f = c; if (!strcmp(k, "volume")) f->vol = v; if (!strcmp(k, "brightness")) f->bri = v; if (!strcmp(k, "screen.scale")) { f->scale = v; f->scale_seen |= 1 << (v & 7); } }
 static int f_tick(void *c, int *v, int *b) { (void)c; (void)v; (void)b; return 0; }
 static void f_close(void *c) { (void)c; }
 static void f_sound(void *c, int id) { ((fake *)c)->sound = id; }
@@ -137,6 +137,7 @@ static int core_child(int fd, int scenario)
         if (r != PX_PARTY_DONE) return 10;
         if (f.vol != 30) return 11;
         if (f.scale != 0) return 16;   /* CMD op=set key=screen.scale value=integer */
+        if (!(f.scale_seen & 4)) return 17;   /* stretch: the name and the number 2 both reach the core as 2 */
         if (f.sound != 1) return 12;
         if (f.holds_off != 1) return 13;
         if (f.masters_dropped != 1 || f.masters_taken != 1 || f.repaints != 1) return 14;
@@ -281,7 +282,7 @@ static int run(int scenario)
             int found = strcmp(px_line_str(&o, "key", ""), "screen.scale") == 0;
             while (!found && expect(sv[0], "OPT", NULL, &o)) found = strcmp(px_line_str(&o, "key", ""), "screen.scale") == 0;
             CHECK(found && !strcmp(px_line_str(&o, "type", ""), "enum") && !strcmp(px_line_str(&o, "value", ""), "1") &&
-                      !strcmp(px_line_str(&o, "choices", ""), "integer,fit"), "OPT screen.scale enum");
+                      !strcmp(px_line_str(&o, "choices", ""), "integer,fit,stretch"), "OPT screen.scale enum");
         }
     }
     CHECK(expect(sv[0], "SCREEN", "released", &l), "no SCREEN released");
@@ -314,6 +315,10 @@ static int run(int scenario)
     if (scenario == 1) {
         say(sv[0], "CMD op=set key=volume value=30");
         CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "volume"), "OK op=set");
+        say(sv[0], "CMD op=set key=screen.scale value=stretch");
+        CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "screen.scale"), "OK op=set screen.scale");
+        say(sv[0], "CMD op=set key=screen.scale value=2");
+        CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "screen.scale"), "OK op=set screen.scale 2");
         say(sv[0], "CMD op=set key=screen.scale value=integer");
         CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "screen.scale"), "OK op=set screen.scale");
         say(sv[0], "SOUND id=select");
