@@ -44,4 +44,14 @@ An app that runs the engine itself (Pixelado Party) chooses its own states and l
 
 With `party.fd` (patch `0008`) the menu is the app's: the engine hands it the screen and does what it asks
 (`ROOM-PROTOCOL` §12 in the app's documentation; the lines are in `bananads/src/partyctl.h`). Without a channel, or
-when the app doesn't answer in time, the engine opens BananaDS's own menu (`bananads/src/menu.c`).
+when the app doesn't answer in time, the engine opens BananaDS's own menu (`bananads/src/menu.c`). In a room session
+the menu is live: the game, its network link and its sound keep going behind Party's menu. On Nintendo WFC the menu
+doesn't pause the game and there is no fast-forward.
+
+## HUD and toasts
+
+Pixelado's HUD (the system and frame rate chips, `kms.hud`) replaces the FPS counter: on a spare overlay plane of the
+top panel on the RG DS's hardware path, or in the picture (top-right on fbdev). Party's floating toasts arrive as
+`TOAST_IMG` images on the channel, stack up to three and are drawn bottom-left over the picture or the HUD's plane
+(`common/README.md`). Both are toggled from Party's menu; the HUD choice is saved in the core's settings
+(`BANANADS_DATA`, Party's own folder).

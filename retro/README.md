@@ -8,7 +8,7 @@ channel (`common/`). About 3,000 lines of C99.
 |---|---|
 | `src/main.c` | the options, the loop at the core's own rate, the pause (Party's menu or our own card), the live menu in a room session (the game goes on behind Party's menu), the exit codes |
 | `src/core.c` | the libretro host: environment, options (`SET_VARIABLES`), the save RAM in a `.srm` |
-| `src/video.c` | KMS: the game on one panel, scaled to fit or by a whole number, and centred; the card on the other; fbdev (`PX_HAVE_FBDEV`, muOS): the same scaling on `/dev/fb0`, double buffered with `FBIOPAN_DISPLAY` when the driver has the room; or `null` |
+| `src/video.c` | KMS: the game on one panel, scaled to fit, by a whole number or stretched, and centred, with the HUD and the toasts over it; the card on the other; fbdev (`PX_HAVE_FBDEV`, muOS): the same on `/dev/fb0`, double buffered with `FBIOPAN_DISPLAY` when the driver has the room; or `null` |
 | `src/audio.c` | ALSA `default` at the core's rate (BananaOS's or muOS's plug converts), non-blocking; or `null` |
 | `src/input.c` | evdev, mapped as BananaOS maps it (muOS-Keys under `PX_MUOS`); or a script (tests) |
 | `src/link.c` | libretro's netpacket interface over TCP between the handhelds, with the group's pause |
@@ -48,6 +48,11 @@ channel (`common/`). About 3,000 lines of C99.
   frame as found are saved on open and put back on close (MUOS-APPS §7.6). While Party has the screen nothing is
   presented (`drop_master`); `repaint` shows the last frame again. `XDG_RUNTIME_DIR` and `PIPEWIRE_RUNTIME_DIR`
   default to `/run`, where muOS's PipeWire socket lives. Build it with `make -C retro FBDEV=1 MUOS=1 KMS=0`.
+- **HUD:** Pixelado's HUD (the system and frame rate chips, in the brand's baked font) in place of the FPS counter:
+  `--hud`, Party's `OPT key=hud` / `CMD op=set key=hud value=0|1`, kept as `hud=on|off` in the core's settings file.
+  On KMS it is a band across the top of the game picture; on fbdev, the panel's top-right corner.
+- **Toasts:** Party's floating notices (`TOAST_IMG`, `TOAST_CLEAR`) arrive as images, stack up to three and are drawn
+  bottom-left over the picture (`common/README.md`).
 - **Saves:** the core's save RAM in `<save-dir>/<save-name>.srm`, RetroArch's format (the raw save), checked every
   2 s and written whole beside it then renamed over it; and at the end.
 
@@ -89,7 +94,7 @@ pixelado-core-<sys> [options] ROM
   --set party.fd=|room.ctl=|room.gid=|link.port=      (the DS core's spelling)
   --save-dir DIR  --save-name NAME  --system-dir DIR (the BIOS)  --option key=value (a core option)  --title TEXT
   --scale fit|integer|stretch  --set screen.scale=fit|integer|stretch|0|1|2  --screen top|bottom  --top CONNECTOR (BANANADS_TOP)  --video fbdev|kms|null  --audio alsa|null  --input evdev|none|script:F
-  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps
+  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps  --hud  --stats
   --link-query CODE [CODE ...]   first argument only: the link mode of each game code, then exit (common/README.md)
 ```
 
@@ -100,6 +105,6 @@ pixelado-core-<sys> [options] ROM
 ```sh
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a VERSION=0.1.1   # cores/gba/gpsp/build/ does this for the handhelds
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a KMS=0 FBDEV=1 MUOS=1   # the muOS (H700) build
-make -C retro fake test                                           # the loopback, scale, pace and --link-query tests with the fake core (a Mac too)
+make -C retro fake test                                           # the loopback, scale, toast, pace, --link-query and fast-forward tests with the fake core (a Mac too)
 python3 retro/tests/party_room.py retro/build/pixelado-core-fake  # two cores with a scripted Party and room
 ```

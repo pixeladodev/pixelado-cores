@@ -12,6 +12,11 @@ never links or loads a core.
 | [`retro/`](retro/) | | the minimal libretro frontend the retro cores are built on (not RetroArch): KMS, ALSA, evdev, the link between the handhelds |
 | [`common/`](common/) | | what the cores share with Party: the channel, the screen handover and the room's socket, in C, and how Party runs a core |
 
+Both cores share Pixelado's HUD (the system and frame rate chips, in place of the FPS counter) and Party's floating
+toasts, received as images and drawn over the picture. The `retro/` cores also have the `stretch` screen scale (the
+whole panel, the aspect ratio not kept) beside `fit` and `integer`, and `--link-query`, which reports the link mode of
+each GBA game code without starting anything.
+
 Planned: `cores/snes/bsnes-mercury/` (and other SNES cores), on `retro/`.
 
 Each core's folder pins its upstream sources (`upstream.lock`) and keeps our changes as patches, with a reproducible

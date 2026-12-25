@@ -4,6 +4,7 @@
 # build
 /cores/*/*/.cache/
 /cores/*/*/dist/
+/cores/*/*/out/
 /retro/build/
 /common/build/
 /snes/.cache/

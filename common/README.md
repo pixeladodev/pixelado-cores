@@ -11,16 +11,18 @@ the core's side of it.
 | `include/pixelado/line.h`, `src/line.c` | the lines both speak (`VERB key=value`, `%XX` escapes) |
 | `include/pixelado/fdq.h`, `src/fdq.c` | the fds that ride on the channel's lines (SCM_RIGHTS): received close-on-exec, each taken with its line |
 | `include/pixelado/toast.h`, `src/toast.c` | Party's floating notices: the image from an fd, the stack, expiry, the geometry and the drawing (PA-NOTICE-007) |
-| `hud.h`, `hud.c`, `hud_font.h` | Pixelado's HUD: the frame rate's chips (`pxhud_*`) |
+| `include/pixelado/hud.h`, `src/hud.c`, `src/hud_font.h` | Pixelado's HUD: the system and frame rate chips (`pxhud_*`) |
 | `tests/test_partyctl.c` | a scripted Party and room against the code above: `make -C common test` |
+| `tests/test_hud.c` | the HUD's chips, scales and geometry |
 | `tests/test_toast.c` | the toast queue (every rejection of the image contract, geometry, blend, fd leaks) and the channel's TOAST_IMG path over a socketpair |
 | `tests/vendored.sh` | the DS core's byte copies of `toast.{c,h}`, `fdq.{c,h}`, `hud.{c,h}` are identical to these (`make -C common test VENDORED=<DS src/pixelado>`) |
 
 C99 and POSIX, no other dependency. `retro/` (the GBA core, later SNES) builds these sources into its program. The DS
 core keeps its own C++ copy for now (`cores/nds/bananads/patches/bananads/0008-…`: `partyctl.{h,cpp}`, and `0006-…`: `roomctl.cpp`):
 the same lines and timings, written into BananaDS's frontend before this folder existed. Moving it onto `common/`
-means a new layer on BananaDS and a new DS release, so it waits for the next DS change. Its toast and fd modules are
-the byte copies of `toast.{c,h}`, `fdq.{c,h}` (patch `0036-…`), which `tests/vendored.sh` keeps identical.
+means a new layer on BananaDS and a new DS release, so it waits for the next DS change. Its HUD, toast and fd modules
+are the byte copies of `hud.{c,h}`, `toast.{c,h}`, `fdq.{c,h}` (patches `0017-…` and `0036-…`), which
+`tests/vendored.sh` keeps identical.
 
 ## How Party runs a core
 
@@ -130,6 +132,13 @@ closed.
 listens), `SESSION state=connected` (a guest, once in the host's session), `SESSION state=failed|lost reason=`, and
 `GAME state=ended reason=quit|end|error` as it exits. `END` from the room ends the game (exit code 10).
 
+## Pixelado's HUD
+
+`pxhud_*` draws the system chip and the frame rate chip in the brand's baked font (`src/hud_font.h`): across the top of
+the game picture on KMS (`pxhud_draw_band`), or in the panel's top-right corner on fbdev (`pxhud_draw_corner`). The
+cores send `OPT key=hud type=bool` and accept `CMD op=set key=hud value=0|1`; the choice is saved as `hud=on|off` in
+the core's settings file. It replaces the old FPS counter while it is on.
+
 ## `--link-query`: the link mode of a game code
 
 Party asks a core, before it starts a game, what link mode a cartridge with a game code gets (for the GBA, the mode
@@ -159,19 +168,19 @@ The frontend (`retro/src/main.c`) does the parsing and the output; the mode come
 
 ## The GBA core in Pixelado Party (integration)
 
-What Party needs to run `pixelado-core-gpsp` (`gba/`), the same way it runs the DS core. Party-side changes, nothing
-in the core:
+What Party needs to run `pixelado-core-gpsp` (`cores/gba/gpsp/`), the same way it runs the DS core. Party-side changes,
+nothing in the core:
 
 **1. The package (`build/fetch-cores.sh`, `manifest`).** A second core in the app's package, as the DS one:
 
 ```
 cores/gba/pixelado-core-gpsp   the engine (0755)
-cores/cores/gba/gpsp/manifest            version=, binary_sha=
+cores/gba/manifest            version=, binary_sha=
 cores/gba/LICENSE, NOTICE     GPL-3 and the credits (gpSP is GPL-2.0-or-later)
-cores/gba/SOURCE              "pixelado-core-gpsp <ver>" and the tree: .../pixelado-cores/tree/gba-v<ver>
+cores/gba/SOURCE              "pixelado-core-gpsp <ver>" and the tree: .../pixelado-cores/tree/gpsp-v<ver>
 ```
 
-Party's `manifest`: `core_gpsp_repo=pixeladodev/pixelado-cores`, `core_gpsp_version=0.1.0`,
+Party's `manifest`: `core_gpsp_repo=pixeladodev/pixelado-cores`, `core_gpsp_version=<version>`,
 `core_gpsp_sha=<cores/gba/gpsp/manifest's binary_sha>`. `fetch-cores.sh` copies `../pixelado-cores/cores/gba/gpsp/dist/pixelado-core-gpsp`
 when it is there (with `cores/gba/gpsp/manifest`, `LICENSE`, `NOTICE`, and writes `SOURCE`), else downloads the release asset
 `pixelado-core-gpsp-<ver>.zip` (tag `gpsp-v<ver>`) and checks the binary against `core_gpsp_sha`. No scripts go with it:

@@ -9,7 +9,7 @@
 | `pixelado-core-gpsp` | the engine: aarch64, glibc, libdrm and alsa-lib from the system (BananaOS has them) |
 | `manifest` | `version=`, `binary_sha=` |
 | `LICENSE`, `NOTICE` | GPL-3; the credits (gpSP GPL-2.0-or-later, libretro.h MIT) |
-| `SOURCE` | the version and where its source is (tag `gpsp-v<version>`: `gba/`, `retro/`, `common/`) |
+| `SOURCE` | the version and where its source is (tag `gpsp-v<version>`: `cores/gba/gpsp/`, `retro/`, `common/`) |
 
 No BIOS is needed: gpSP has its own. A `gba_bios.bin` in `--system-dir` (BananaOS: `/data/bios`; muOS:
 `/mnt/mmc/bios`, where Party points it) is used when it is there.
@@ -26,13 +26,20 @@ There is no DRM/KMS master: while Party has the screen the core presents nothing
 PipeWire's plugin, so `XDG_RUNTIME_DIR` and `PIPEWIRE_RUNTIME_DIR` default to `/run`. The pad is muOS-Keys in Xbox
 order (A south, B east); Home is `BTN_MODE` and L3 is not Home.
 
+## HUD and toasts
+
+Pixelado's HUD (the system and frame rate chips) replaces the FPS counter when Party's HUD option is on: across the
+top of the game picture on KMS, or in the panel's top-right corner on muOS fbdev. The choice is kept as `hud=on|off`
+in the settings file. Party's floating notices arrive as `TOAST_IMG` images on the channel, stack up to three and are
+drawn bottom-left over the picture (`common/README.md`).
+
 ## What it reads and writes
 
 | What | Where |
 |---|---|
 | the ROM | the last argument (a `.gba`; a `.zip` is unpacked by the launcher, Party's fbdev frontend included) |
 | the save | `<save-dir>/<save-name>.srm`: BananaOS keeps every GBA core's saves in `/data/saves/gba/<game>.srm` (RetroArch, BananaFront), so the same save goes on in any of them; on muOS Party keeps them in `<app>/gba-saves/<game>.srm`. Without `--save-dir`, beside the ROM |
-| the settings | `/data/pixelado-cores/cores/gba/gpsp.conf` (`PIXELADO_CORE_CONFIG`: the folder; on muOS `<app>/gba-data`): `screen.scale=fit\|integer`, set from Party's menu |
+| the settings | `/data/pixelado-cores/cores/gba/gpsp.conf` (`PIXELADO_CORE_CONFIG`: the folder; on muOS `<app>/gba-data`): `screen.scale=fit\|integer\|stretch`, `hud=on\|off`, set from Party's menu |
 | the log | `--log FILE`, else stderr |
 | the screen | BananaOS: DRM master on `/dev/dri/card0` (`PIXELADO_CORE_DRI`), the two panels; muOS: `/dev/fb0` (`PIXELADO_CORE_FB`), the one panel |
 | the sound | ALSA `default` (`PIXELADO_CORE_ALSA`) |
