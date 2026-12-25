@@ -8,7 +8,7 @@
 |---|---|
 | `pixelado-core-bananads` | the engine |
 | `run-emu`, `lan.sh`, `status.sh`, `common.sh` | the BananaOS scripts (below) |
-| `manifest` | `version`, `binary_sha` |
+| `manifest` | `version`, `binary_sha`, `binary_sha_muos` |
 | `LICENSE`, `NOTICE`, `SOURCE` | the GPL, the credits, and where the source of this exact version is |
 
 An app bundles the folder as it is (Pixelado Party: `cores/ds/`). The engine is always a program of its own: the

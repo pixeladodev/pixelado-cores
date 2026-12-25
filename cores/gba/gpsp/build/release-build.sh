@@ -7,13 +7,14 @@
 # the binary, and keeping them fixed is what makes the build reproducible. The binary is stripped and its sha256
 # checked against binary_sha in cores/gba/gpsp/manifest; PIXELADO_CORE_DRAFT=1 keeps one whose sha differs (a change being tried).
 # PIXELADO_CORE_TARGET=muos builds the muOS core for the H700 (RG34XXSP, RG40XXH; Cortex-A53, ARMv8.0): cortex-a53 with no
-# LSE atomics, fbdev and no KMS, in bananads-build:arm64 (the DS core's arm64 image with the clang shim). It goes to
-# dist/pixelado-core-gpsp-muos with its own sha file; its sha is not in ./manifest (the manifest pins BananaOS's).
+# LSE atomics, fbdev and no KMS. It goes to dist/pixelado-core-gpsp-muos with its own sha file; its sha is
+# binary_sha_muos in ./manifest.
 set -euo pipefail
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)      # cores/gba/gpsp/
 REPO=$(CDPATH= cd -- "$ROOT/../../.." && pwd)           # the repository
 man() { sed -n "s/^$1=//p" "$ROOT/manifest" | head -n 1 | tr -d '\r'; }
 WANT=$(man binary_sha)
+WANT_MUOS=$(man binary_sha_muos)
 VER=$(man version)
 SRC=/tmp/vmac-gba/src
 B=/tmp/vmac-gba/build
@@ -37,29 +38,7 @@ fi
 BOOTLIN_NAME=aarch64--glibc--stable-2025.08-1
 BOOTLIN_SHA256=dfb47eee874eef9e8a7fc042eee4e0a183f444b6bcde6a82fef8f009918389c9
 TC=${PIXELADO_CORE_BOOTLIN:-/opt/$BOOTLIN_NAME}
-SHIM=/usr/local/lib/aarch64-gcc-shim.sh
-SHIM_TC=
-if [ "$TARGET" = muos ] && [ -x "$SHIM" ]; then
-    # The arm64 image (bananads-build:arm64): a Bootlin GCC doesn't run on an arm64 host, so the image's shim (clang and lld
-    # against the same Bootlin sysroot, which the image carries) stands behind Bootlin's names in a folder of the cache. The
-    # BananaOS build (x86_64 Bootlin GCC) never takes this branch. Binaries are not the same bytes as the GCC ones.
-    IMG=/workspace/bananads-lan-test/$BOOTLIN_NAME
-    TC=/opt/clang-shim-$BOOTLIN_NAME
-    SHIM_TC=1
-    mkdir -p "$TC/bin" "$TC/aarch64-buildroot-linux-gnu"
-    ln -sfn "$IMG/aarch64-buildroot-linux-gnu/sysroot" "$TC/aarch64-buildroot-linux-gnu/sysroot"
-    for t in gcc g++; do ln -sfn "$SHIM" "$TC/bin/aarch64-linux-$t.br_real"; ln -sfn "$SHIM" "$TC/bin/aarch64-linux-$t"; done
-    ln -sfn /usr/bin/aarch64-linux-gnu-ar "$TC/bin/aarch64-linux-ar"
-    ln -sfn /usr/bin/aarch64-linux-gnu-ar "$TC/bin/aarch64-linux-gcc-ar"
-    ln -sfn /usr/bin/aarch64-linux-gnu-ranlib "$TC/bin/aarch64-linux-ranlib"
-    ln -sfn /usr/bin/aarch64-linux-gnu-ranlib "$TC/bin/aarch64-linux-gcc-ranlib"
-    ln -sfn /usr/bin/aarch64-linux-gnu-nm "$TC/bin/aarch64-linux-nm"
-    ln -sfn /usr/bin/aarch64-linux-gnu-nm "$TC/bin/aarch64-linux-gcc-nm"
-    ln -sfn /usr/bin/aarch64-linux-gnu-objdump "$TC/bin/aarch64-linux-objdump"
-    ln -sfn /usr/bin/aarch64-linux-gnu-readelf "$TC/bin/aarch64-linux-readelf"
-    ln -sfn /usr/bin/aarch64-linux-gnu-strip "$TC/bin/aarch64-linux-strip"
-    ln -sfn /usr/bin/aarch64-linux-gnu-objcopy "$TC/bin/aarch64-linux-objcopy"
-elif [ ! -x "$TC/bin/aarch64-linux-gcc" ]; then
+if [ ! -x "$TC/bin/aarch64-linux-gcc" ]; then
     mkdir -p /opt
     curl -fsSLo /tmp/bootlin.tar.xz \
         "https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/$BOOTLIN_NAME.tar.xz"
@@ -135,9 +114,15 @@ if [ "$TARGET" = muos ]; then
     if printf '%s\n' "$FUNCS" | grep -v '<__aarch64_' | grep -q '<'; then
         echo "stopped: LSE atomics outside libgcc's helpers (the H700 is Cortex-A53)" >&2; exit 1
     fi
+    if [ "$got" != "$WANT_MUOS" ]; then
+        echo "binary sha is $got" >&2
+        echo "manifest wants $WANT_MUOS (binary_sha_muos)" >&2
+        if [ "$DRAFT" != 1 ]; then echo "stopped: this is not the muOS binary in cores/gba/gpsp/manifest (DRAFT=1 keeps it)" >&2; exit 1; fi
+        echo "draft: kept anyway" >&2
+    fi
     cp "$B/pixelado-core-gpsp" "$ROOT/dist/$OUT_NAME"
     echo "$got  $OUT_NAME" > "$ROOT/dist/$OUT_NAME.sha256"
-    echo "dist/$OUT_NAME  $got  (target muos: cortex-a53, FBDEV, no KMS; not in ./manifest)"
+    echo "dist/$OUT_NAME  $got  (target muos: cortex-a53, FBDEV, no KMS)"
     exit 0
 fi
 if [ "$got" != "$WANT" ]; then

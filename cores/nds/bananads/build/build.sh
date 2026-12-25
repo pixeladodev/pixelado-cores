@@ -14,12 +14,9 @@
 set -euo pipefail
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)          # cores/nds/bananads/
 command -v docker >/dev/null 2>&1 || { echo "build: Docker is needed" >&2; exit 1; }
-# PIXELADO_CORE_TARGET=muos builds natively on an arm64 computer (Apple Silicon), in bananads-build:arm64 (see release-build.sh)
-if [ "${PIXELADO_CORE_TARGET:-}" = muos ]; then
-    PLATFORM=linux/arm64; IMAGE_DEFAULT=bananads-build:arm64; CACHE_DEFAULT=$ROOT/.cache/toolchain-arm64
-else
-    PLATFORM=linux/amd64; IMAGE_DEFAULT=debian:trixie-slim; CACHE_DEFAULT=$ROOT/.cache/toolchain
-fi
+# Both targets (BananaOS and PIXELADO_CORE_TARGET=muos) build in a linux/amd64 container (debian:trixie-slim): the
+# x86_64 Bootlin GCC runs there, so the bytes don't depend on the computer's architecture (see release-build.sh).
+PLATFORM=linux/amd64; IMAGE_DEFAULT=debian:trixie-slim; CACHE_DEFAULT=$ROOT/.cache/toolchain
 CACHE=${PIXELADO_CORE_TOOLCHAIN_CACHE:-$CACHE_DEFAULT}
 SRC=$ROOT/.cache/src
 IMAGE=${PIXELADO_CORE_IMAGE:-$IMAGE_DEFAULT}
@@ -41,6 +38,6 @@ sh "$ROOT/../../../common/tests/vendored.sh" "$SRC/bananads/src/pixelado"
 if [ -d "$ROOT/dist" ] && [ ! -w "$ROOT/dist" ]; then
     docker run --rm -v "$ROOT:/core" "$IMAGE" chown -R "$(id -u):$(id -g)" /core/dist
 fi
-# PIXELADO_CORE_TARGET=muos: dist/pixelado-core-bananads-muos is the whole product (not packed, not in the manifest)
+# PIXELADO_CORE_TARGET=muos: dist/pixelado-core-bananads-muos is the whole product (not packed; its sha is binary_sha_muos)
 [ -z "${PIXELADO_CORE_TARGET:-}" ] || exit 0
 "$ROOT/build/package.sh"

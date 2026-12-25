@@ -7,7 +7,7 @@
 | File | What |
 |---|---|
 | `pixelado-core-gpsp` | the engine: aarch64, glibc, libdrm and alsa-lib from the system (BananaOS has them) |
-| `manifest` | `version=`, `binary_sha=` |
+| `manifest` | `version=`, `binary_sha=`, `binary_sha_muos=` |
 | `LICENSE`, `NOTICE` | GPL-3; the credits (gpSP GPL-2.0-or-later, libretro.h MIT) |
 | `SOURCE` | the version and where its source is (tag `gpsp-v<version>`: `cores/gba/gpsp/`, `retro/`, `common/`) |
 
@@ -16,8 +16,9 @@ No BIOS is needed: gpSP has its own. A `gba_bios.bin` in `--system-dir` (BananaO
 
 ## muOS (H700: RG34XXSP, RG40XXH)
 
-The same core built with `PIXELADO_CORE_TARGET=muos` (`dist/pixelado-core-gpsp-muos`), shipped inside Pixelado
-Party's `.muxapp` as `cores/gba/pixelado-core-gpsp`. Party starts it as its child (`PIXELADO_PARTY_FD`), passing
+The same core built with `PIXELADO_CORE_TARGET=muos` (`dist/pixelado-core-gpsp-muos`, sha in `binary_sha_muos`),
+shipped inside Pixelado Party's `.muxapp` as `cores/gba/pixelado-core-gpsp`. Party starts it as its child
+(`PIXELADO_PARTY_FD`), passing
 `--save-dir <app>/gba-saves`, `--system-dir /mnt/mmc/bios`, `--log <app>/logs/core-gpsp.log` and
 `PIXELADO_CORE_CONFIG=<app>/gba-data`; the settings, saves and logs live in the app folder on the card.
 The screen is `/dev/fb0` (XRGB8888, one panel, `PIXELADO_CORE_FB` overrides it), double buffered with

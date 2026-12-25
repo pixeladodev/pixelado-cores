@@ -17,14 +17,18 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Build (the binary must match binary_sha in cores/gba/gpsp/manifest)
+      - name: Build BananaOS (the binary must match binary_sha in cores/gba/gpsp/manifest)
         run: cores/gba/gpsp/build/build.sh
+      - name: Build muOS (the binary must match binary_sha_muos in cores/gba/gpsp/manifest)
+        run: PIXELADO_CORE_TARGET=muos cores/gba/gpsp/build/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: pixelado-core-gpsp-${{ github.run_number }}
           path: |
             cores/gba/gpsp/dist/pixelado-core-gpsp-*.zip
             cores/gba/gpsp/dist/SHA256SUMS
+            cores/gba/gpsp/dist/pixelado-core-gpsp-muos
+            cores/gba/gpsp/dist/pixelado-core-gpsp-muos.sha256
           if-no-files-found: error
 
   test:

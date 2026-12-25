@@ -20,9 +20,11 @@ build/build.sh          # Docker; dist/pixelado-core-bananads and dist/pixelado-
 PIXELADO_CORE_TARGET=muos build/build.sh   # muOS (H700): dist/pixelado-core-bananads-muos and its .sha256
 ```
 
-The build is reproducible: the binary's sha-256 must equal `binary_sha` in `manifest` (`PIXELADO_CORE_DRAFT=1` keeps a
-binary that differs, while trying a change). Without network, from local copies: `PIXELADO_CORE_SUPERDRASTIC_GIT`,
-`PIXELADO_CORE_MELONDS_TREE`, `PIXELADO_CORE_TOOLCHAIN_CACHE` (`build/build.sh`'s header).
+The build is reproducible: the binary's sha-256 must equal `binary_sha` (BananaOS) or `binary_sha_muos` (muOS) in
+`manifest` (`PIXELADO_CORE_DRAFT=1` keeps a binary that differs, while trying a change). Both targets build in the
+same `linux/amd64` Debian container with the Bootlin GCC toolchain. Without network, from local copies:
+`PIXELADO_CORE_SUPERDRASTIC_GIT`, `PIXELADO_CORE_MELONDS_TREE`, `PIXELADO_CORE_TOOLCHAIN_CACHE` (`build/build.sh`'s
+header).
 
 ## Change it
 

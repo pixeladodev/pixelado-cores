@@ -45,10 +45,10 @@ libdrm and alsa-lib; libgcc is static. Without network: `PIXELADO_CORE_GPSP_GIT`
 `PIXELADO_CORE_TOOLCHAIN_CACHE` (the toolchain and the console's libraries; the DS core's cache works).
 
 `PIXELADO_CORE_TARGET=muos` is the H700 build (RG34XXSP, RG40XXH), the same as the DS core's: Cortex-A53 with no LSE
-atomics (`-mno-outline-atomics`, checked with objdump), `FBDEV=1 MUOS=1 KMS=0`, built in `bananads-build:arm64` with
-the clang shim (on an arm64 Mac natively) and Toolchain cache `.cache/toolchain-arm64`. It lands in
-`dist/pixelado-core-gpsp-muos` with `.sha256` and is not in `manifest` (that pins the BananaOS binary); Pixelado
-Party's muOS package ships it as `cores/gba/pixelado-core-gpsp`.
+atomics (`-mno-outline-atomics`, checked with objdump), `FBDEV=1 MUOS=1 KMS=0`, built in the same `linux/amd64`
+Debian container with the Bootlin GCC toolchain (no arm64 image needed; the bytes are the same on any computer). Its
+sha-256 must equal `binary_sha_muos` in `manifest`, and it lands in `dist/pixelado-core-gpsp-muos` with `.sha256`;
+Pixelado Party's muOS package ships it as `cores/gba/pixelado-core-gpsp`.
 
 ## Tests
 

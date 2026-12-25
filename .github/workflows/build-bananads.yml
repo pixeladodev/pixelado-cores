@@ -17,12 +17,16 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Build (the binary must match binary_sha in cores/nds/bananads/manifest)
+      - name: Build BananaOS (the binary must match binary_sha in cores/nds/bananads/manifest)
         run: cores/nds/bananads/build/build.sh
+      - name: Build muOS (the binary must match binary_sha_muos in cores/nds/bananads/manifest)
+        run: PIXELADO_CORE_TARGET=muos cores/nds/bananads/build/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: pixelado-core-bananads-${{ github.run_number }}
           path: |
             cores/nds/bananads/dist/pixelado-core-bananads-*.zip
             cores/nds/bananads/dist/SHA256SUMS
+            cores/nds/bananads/dist/pixelado-core-bananads-muos
+            cores/nds/bananads/dist/pixelado-core-bananads-muos.sha256
           if-no-files-found: error

@@ -741,11 +741,11 @@ index 0000000..8c9b1ab
 +            const uint8_t* sp = (const uint8_t*)(srow + lut.xblocks[b].off);
 +            const uint8x16x4_t t = { vld1q_u8(sp), vld1q_u8(sp + 16), vld1q_u8(sp + 32), vld1q_u8(sp + 48) };
 +            const uint8_t* ix = lut.xblocks[b].idx;
-+            // (clang's arm_neon.h has no vtbl4q_u8: the tbl instruction itself, one per 4 pixels)
++            // (the 4-register tbl instruction, one per 4 pixels; vqtbl4q_u8 in both
++            //  GCC's and clang's arm_neon.h)
 +            auto tbl4 = [](uint8x16x4_t tt, uint8x16_t ii) {
 +                uint8x16_t o;
-+                __asm__ volatile("tbl %0.16b, {%1.16b, %2.16b, %3.16b, %4.16b}, %5.16b"
-+                                 : "=w"(o) : "w"(tt.val[0]), "w"(tt.val[1]), "w"(tt.val[2]), "w"(tt.val[3]), "w"(ii));
++                o = vqtbl4q_u8(tt, ii);
 +                return o;
 +            };
 +            vst1q_u8((uint8_t*)&drow[x], tbl4(t, vld1q_u8(ix)));

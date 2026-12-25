@@ -14,8 +14,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Build (the binary must match binary_sha in cores/nds/bananads/manifest)
+      - name: Build BananaOS (the binary must match binary_sha in cores/nds/bananads/manifest)
         run: cores/nds/bananads/build/build.sh
+      - name: Build muOS (the binary must match binary_sha_muos in cores/nds/bananads/manifest)
+        run: PIXELADO_CORE_TARGET=muos cores/nds/bananads/build/build.sh
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -29,19 +31,30 @@ jobs:
             echo "Release $tag already exists on GitHub." >&2
             exit 1
           fi
+          for f in "pixelado-core-bananads-$ver.zip" SHA256SUMS pixelado-core-bananads-muos pixelado-core-bananads-muos.sha256; do
+            [ -s "$core/dist/$f" ] || { echo "missing $core/dist/$f" >&2; exit 1; }
+          done
           notes=$(mktemp)
           cat > "$notes" <<EOF
-          The Nintendo DS core for Pixelado Party: \`pixelado-core-bananads $ver\`.
+          The Nintendo DS core for Pixelado Party: \`pixelado-core-bananads $ver\`, two builds of the same GPL source.
 
-          A program of its own (Party starts it as a separate process), built on **BananaDS**
-          (from SuperDrastic) on **melonDS**, with local wireless play over the network, DS
-          Download Play, the room's pause and the screen handed to Party for its menu.
+          - **BananaOS** (RG DS): \`pixelado-core-bananads-$ver.zip\`, with the engine, its BananaOS scripts and
+            its \`manifest\`, \`LICENSE\`, \`NOTICE\` and \`SOURCE\` inside.
+          - **muOS** (H700: RG34XXSP, RG40XXH): \`pixelado-core-bananads-muos\` with its
+            \`pixelado-core-bananads-muos.sha256\` beside it.
+
+          A program of its own (Party starts it as a separate process), built on **BananaDS** (from SuperDrastic)
+          on **melonDS**, with local wireless play over the network, DS Download Play, the room's pause and the
+          screen handed to Party for its menu.
 
           Licence: **GPL-3.0-or-later**. Source: <https://github.com/pixeladodev/pixelado-cores/tree/$tag/$core>
-          (the credits are in \`NOTICE\`).
+          (the shared code is in \`common/\`); the zip carries \`LICENSE\`, \`NOTICE\` and \`SOURCE\`, and the
+          credits are also in \`NOTICE\` at the repository root.
           EOF
           gh release create "$tag" \
             "$core/dist/pixelado-core-bananads-$ver.zip" \
             "$core/dist/SHA256SUMS" \
+            "$core/dist/pixelado-core-bananads-muos" \
+            "$core/dist/pixelado-core-bananads-muos.sha256" \
             --title "pixelado-core-bananads $ver" \
             --notes-file "$notes"

@@ -20,8 +20,10 @@ each GBA game code without starting anything.
 Planned: `cores/snes/bsnes-mercury/` (and other SNES cores), on `retro/`.
 
 Each core's folder pins its upstream sources (`upstream.lock`) and keeps our changes as patches, with a reproducible
-build: the binary's sha-256 is in the folder's `manifest`. Releases are per core: tags `bananads-v<version>` and
-`gpsp-v<version>`, assets `pixelado-core-bananads-<version>.zip` and `pixelado-core-gpsp-<version>.zip`.
+build: the binary's sha-256 is in the folder's `manifest` (`binary_sha` for BananaOS, `binary_sha_muos` for muOS).
+Releases are per core: tags `bananads-v<version>` and `gpsp-v<version>`, with the BananaOS zip
+(`pixelado-core-bananads-<version>.zip`, `pixelado-core-gpsp-<version>.zip`) and the muOS binary and its sha
+(`pixelado-core-bananads-muos`, `pixelado-core-gpsp-muos` plus each `.sha256`).
 
 ```sh
 cores/nds/bananads/build/build.sh    # Docker; cores/nds/bananads/dist/pixelado-core-bananads-<version>.zip

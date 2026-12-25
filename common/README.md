@@ -175,7 +175,7 @@ nothing in the core:
 
 ```
 cores/gba/pixelado-core-gpsp   the engine (0755)
-cores/gba/manifest            version=, binary_sha=
+cores/gba/manifest            version=, binary_sha=, binary_sha_muos=
 cores/gba/LICENSE, NOTICE     GPL-3 and the credits (gpSP is GPL-2.0-or-later)
 cores/gba/SOURCE              "pixelado-core-gpsp <ver>" and the tree: .../pixelado-cores/tree/gpsp-v<ver>
 ```

@@ -14,8 +14,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Build (the binary must match binary_sha in cores/gba/gpsp/manifest)
+      - name: Build BananaOS (the binary must match binary_sha in cores/gba/gpsp/manifest)
         run: cores/gba/gpsp/build/build.sh
+      - name: Build muOS (the binary must match binary_sha_muos in cores/gba/gpsp/manifest)
+        run: PIXELADO_CORE_TARGET=muos cores/gba/gpsp/build/build.sh
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -29,21 +31,31 @@ jobs:
             echo "Release $tag already exists on GitHub." >&2
             exit 1
           fi
+          for f in "pixelado-core-gpsp-$ver.zip" SHA256SUMS pixelado-core-gpsp-muos pixelado-core-gpsp-muos.sha256; do
+            [ -s "$core/dist/$f" ] || { echo "missing $core/dist/$f" >&2; exit 1; }
+          done
           notes=$(mktemp)
           cat > "$notes" <<EOF
-          The Game Boy Advance core for Pixelado Party: \`pixelado-core-gpsp $ver\`.
+          The Game Boy Advance core for Pixelado Party: \`pixelado-core-gpsp $ver\`, two builds of the same GPL source.
 
-          A program of its own (Party starts it as a separate process): **gpSP** (libretro's,
-          with its arm64 recompiler) on this repository's own libretro frontend (\`retro/\`), with
-          the link cable and the wireless adapter played over the network, the room's pause and
-          the screen handed to Party.
+          - **BananaOS** (RG DS): \`pixelado-core-gpsp-$ver.zip\`, with the engine and its \`manifest\`, \`LICENSE\`,
+            \`NOTICE\` and \`SOURCE\` inside.
+          - **muOS** (H700: RG34XXSP, RG40XXH): \`pixelado-core-gpsp-muos\` with its
+            \`pixelado-core-gpsp-muos.sha256\` beside it.
 
-          Licence: **GPL-3.0-or-later** (gpSP is GPL-2.0-or-later, combined here under the
-          GPL v3). Source: <https://github.com/pixeladodev/pixelado-cores/tree/$tag/$core>
-          (the credits are in \`NOTICE\`).
+          A program of its own (Party starts it as a separate process): **gpSP** (libretro's, with its arm64
+          recompiler) on this repository's own libretro frontend (\`retro/\`), with the link cable and the wireless
+          adapter played over the network, the room's pause and the screen handed to Party.
+
+          Licence: **GPL-3.0-or-later** (gpSP is GPL-2.0-or-later, combined here under the GPL v3). Source:
+          <https://github.com/pixeladodev/pixelado-cores/tree/$tag> (\`cores/gba/gpsp/\`, \`retro/\` and \`common/\`);
+          the zip carries \`LICENSE\`, \`NOTICE\` and \`SOURCE\`, and the credits are also in \`NOTICE\` at the
+          repository root.
           EOF
           gh release create "$tag" \
             "$core/dist/pixelado-core-gpsp-$ver.zip" \
             "$core/dist/SHA256SUMS" \
+            "$core/dist/pixelado-core-gpsp-muos" \
+            "$core/dist/pixelado-core-gpsp-muos.sha256" \
             --title "pixelado-core-gpsp $ver" \
             --notes-file "$notes"
