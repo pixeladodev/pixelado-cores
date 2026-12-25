@@ -3,7 +3,7 @@ Subject: [PATCH] nds: the network check runs on its own thread, not the emulator
 
 The emulator thread checked the network every second with getifaddrs(),
 which waits for the kernel's RTNL lock. Probable cause of the stalls seen
-in solo play on Pikachu without Wi-Fi (about 0.3 s every few seconds):
+in solo play on an RG34XXSP without Wi-Fi (about 0.3 s every few seconds):
 the driver holds that lock while it powers its radio up and down.
 
 A probe thread now reads the interfaces once a second (and at the
