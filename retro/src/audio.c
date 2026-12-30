@@ -117,6 +117,11 @@ static void session_end(void)
     g_sess_open = 0;
 }
 
+unsigned long px_audio_underruns_total(void)
+{
+    return g_session.underruns;
+}
+
 void px_audio_stats_take(px_audio_stats *s)
 {
     if (!s) return;

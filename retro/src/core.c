@@ -391,6 +391,23 @@ int px_core_link_child(void)
 {
     return pixelado_core_link_child ? pixelado_core_link_child() : 0;
 }
+
+/* Optional (patch 0007): the cable diagnostics snapshot and the guest-ahead switch. */
+extern int pixelado_core_cable_stats(unsigned long long *vals, int n, int reset) __attribute__((weak));
+extern void pixelado_core_cable_set_ahead(int on) __attribute__((weak));
+int px_core_cable_stats(unsigned long long *vals, int n, int reset)
+{
+    return pixelado_core_cable_stats ? pixelado_core_cable_stats(vals, n, reset) : -1;
+}
+void px_core_cable_set_ahead(int on)
+{
+    if (pixelado_core_cable_set_ahead) pixelado_core_cable_set_ahead(on);
+}
+extern int pixelado_core_cable_want_next(void) __attribute__((weak));
+int px_core_cable_want_next(void)
+{
+    return pixelado_core_cable_want_next ? pixelado_core_cable_want_next() : 0;
+}
 /* Optional (autodiscovery and link lifecycle): whether the game is using its link, and whether the port may
  * be plugged or unplugged right now. */
 int px_core_link_in_use(void)

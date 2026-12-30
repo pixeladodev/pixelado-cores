@@ -1,0 +1,154 @@
+From 96c6b0a7ec064b86da74af8a4611a5bc2be7301c Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:51:59 +0000
+Subject: [PATCH 23/24] nds: count MP packets destroyed without reaching the DS
+
+Always-on counters in the per-second LAN recovery line: ACKs thrown away before ever being delivered (original duplicate condition), packets destroyed by the 16 ms queue rule and by the misc-frame cleanup in ProcessLAN, by type, and MP replies the host Wifi could not present, split by reason: no power, RX off, or empty RX buffer. Counting only; no behaviour change.
+
+Co-Authored-By: opencode-agent[bot] <opencode-agent[bot]@users.noreply.github.com>
+---
+ src/Wifi.cpp    | 13 +++++++++++++
+ src/Wifi.h      |  6 ++++++
+ src/net/LAN.cpp | 34 +++++++++++++++++++++++++++++++---
+ 3 files changed, 50 insertions(+), 3 deletions(-)
+
+diff --git a/src/Wifi.cpp b/src/Wifi.cpp
+index 81fa13f..921fdbd 100644
+--- a/src/Wifi.cpp
++++ b/src/Wifi.cpp
+@@ -32,6 +32,10 @@ namespace melonDS
+ using Platform::Log;
+ using Platform::LogLevel;
+ 
++int WifiReplyNoPowerDrops = 0;   // Pixelado: see Wifi.h
++int WifiReplyRxOffDrops = 0;
++int WifiReplyBufEmptyDrops = 0;
++
+ 
+ //#define WIFI_LOG printf
+ #define WIFI_LOG(...) {}
+@@ -2300,13 +2304,22 @@ void Wifi::FinishRX()
+ void Wifi::MPClientReplyRX(int client)
+ {
+     if (IOPORT(W_PowerState) & (1<<9))
++    {
++        WifiReplyNoPowerDrops++;   // Pixelado: reply accepted earlier, not presented now (counted; see LAN recovery line)
+         return;
++    }
+ 
+     if (!(IOPORT(W_RXCnt) & 0x8000))
++    {
++        WifiReplyRxOffDrops++;
+         return;
++    }
+ 
+     if (IOPORT(W_RXBufBegin) == IOPORT(W_RXBufEnd))
++    {
++        WifiReplyBufEmptyDrops++;
+         return;
++    }
+ 
+     int framelen;
+     u8 txrate;
+diff --git a/src/Wifi.h b/src/Wifi.h
+index 12bca74..4144701 100644
+--- a/src/Wifi.h
++++ b/src/Wifi.h
+@@ -23,6 +23,12 @@
+ 
+ namespace melonDS
+ {
++// Pixelado: MP client replies the host could not present to its game (RX FIFO had no room):
++// counted in Wifi::MPClientReplyRX, reported and reset by LAN's per-second recovery line.
++extern int WifiReplyNoPowerDrops;    // MPClientReplyRX: W_PowerState bit 9 set
++extern int WifiReplyRxOffDrops;      // MPClientReplyRX: W_RXCnt bit 15 clear (RX off)
++extern int WifiReplyBufEmptyDrops;   // MPClientReplyRX: W_RXBufBegin == W_RXBufEnd (no FIFO room)
++
+ class WifiAP;
+ class NDS;
+ class Wifi
+diff --git a/src/net/LAN.cpp b/src/net/LAN.cpp
+index dc1b2a6..e5c31c5 100644
+--- a/src/net/LAN.cpp
++++ b/src/net/LAN.cpp
+@@ -168,9 +168,17 @@ static u64 DelayUS()   // how late this frame goes out
+     return Rand() % (max + 1);
+ }
+ static int NResendCmd, NDupCmd, NResendReply, NSaved, NGraceOut, NDropped, NResendAck, NDupAck, NNoAck, NDelayed;
++// always-on counts of packets destroyed without ever reaching the DS (reported in the recovery line):
++static int NAckNewDropped;                                     // an ACK never delivered before, thrown away as a duplicate/old one
++static int NStaleCmd, NStaleReply, NStaleAck, NStaleOther;     // destroyed by the 16 ms queue rule in ProcessLAN, by type
+ static u64 SavedMaxUS, DelayedSumUS;
+ }
+ 
++// Pixelado: replies the host's Wifi could not present (no FIFO room), counted there, reported here.
++extern int WifiReplyNoPowerDrops;
++extern int WifiReplyRxOffDrops;
++extern int WifiReplyBufEmptyDrops;
++
+ namespace landiag
+ {
+ struct Rate { u64 Start; int N; int Held; };
+@@ -1544,6 +1552,13 @@ void LAN::ProcessLAN(int type)
+ 
+         if ((packettime > time_last) || (packettime < (time_last - 16)))
+         {
++            switch (header->Type & 0xFFFF)   // Pixelado: count the silent destroys, by type
++            {
++                case 1: mprec::NStaleCmd++; break;
++                case 2: mprec::NStaleReply++; break;
++                case 3: mprec::NStaleAck++; break;
++                default: mprec::NStaleOther++; break;
++            }
+             RXQueue.pop();
+             enet_packet_destroy(enetpacket);
+         }
+@@ -1557,6 +1572,13 @@ void LAN::ProcessLAN(int type)
+                 if (header->Type == 0)
+                     return;
+ 
++                switch (header->Type & 0xFFFF)   // Pixelado: count these destroys too, by type
++                {
++                    case 1: mprec::NStaleCmd++; break;
++                    case 2: mprec::NStaleReply++; break;
++                    case 3: mprec::NStaleAck++; break;
++                    default: mprec::NStaleOther++; break;
++                }
+                 RXQueue.pop();
+                 enet_packet_destroy(enetpacket);
+             }
+@@ -1693,15 +1715,20 @@ void LAN::Process()
+                 }
+                 if (pn) Platform::Log(Platform::LogLevel::Info, "[diag] LAN enet:%s\n", pb);
+             }
+-            if (mprec::NResendCmd || mprec::NDupCmd || mprec::NResendReply || mprec::NSaved || mprec::NGraceOut || mprec::NDropped || mprec::NDupAck || mprec::NNoAck || mprec::NDelayed)
++            if (mprec::NResendCmd || mprec::NDupCmd || mprec::NResendReply || mprec::NSaved || mprec::NGraceOut || mprec::NDropped || mprec::NDupAck || mprec::NNoAck || mprec::NDelayed ||
++                mprec::NAckNewDropped || mprec::NStaleCmd || mprec::NStaleReply || mprec::NStaleAck || mprec::NStaleOther || WifiReplyNoPowerDrops || WifiReplyRxOffDrops || WifiReplyBufEmptyDrops)
+                 Platform::Log(Platform::LogLevel::Info,
+                     "[diag] LAN recovery: CMDs sent again %d, ACKs sent again %d, waits saved %d (longest %.1f ms), given up after the grace %d; "
+-                    "as a client: CMDs again %d, replies sent again %d, ACKs again %d, exchanges without their ACK %d; dropped on purpose %d; delayed on purpose %d (%.1f ms on average)\n",
++                    "as a client: CMDs again %d, replies sent again %d, ACKs again %d, exchanges without their ACK %d; dropped on purpose %d; delayed on purpose %d (%.1f ms on average); "
++                    "ACKs new dropped %d; stale-dropped cmd/reply/ack/other %d/%d/%d/%d; replies not presented power/rxoff/empty %d/%d/%d\n",
+                     mprec::NResendCmd, mprec::NResendAck, mprec::NSaved, mprec::SavedMaxUS / 1000.0, mprec::NGraceOut,
+                     mprec::NDupCmd, mprec::NResendReply, mprec::NDupAck, mprec::NNoAck, mprec::NDropped,
+-                    mprec::NDelayed, mprec::NDelayed ? mprec::DelayedSumUS / 1000.0 / mprec::NDelayed : 0.0);
++                    mprec::NDelayed, mprec::NDelayed ? mprec::DelayedSumUS / 1000.0 / mprec::NDelayed : 0.0,
++                    mprec::NAckNewDropped, mprec::NStaleCmd, mprec::NStaleReply, mprec::NStaleAck, mprec::NStaleOther, WifiReplyNoPowerDrops, WifiReplyRxOffDrops, WifiReplyBufEmptyDrops);
+             mprec::NResendCmd = mprec::NDupCmd = mprec::NResendReply = mprec::NSaved = mprec::NGraceOut = mprec::NDropped = 0;
+             mprec::NResendAck = mprec::NDupAck = mprec::NNoAck = mprec::NDelayed = 0;
++            mprec::NAckNewDropped = mprec::NStaleCmd = mprec::NStaleReply = mprec::NStaleAck = mprec::NStaleOther = 0;
++            WifiReplyNoPowerDrops = WifiReplyRxOffDrops = WifiReplyBufEmptyDrops = 0;
+             mprec::DelayedSumUS = 0;
+             mprec::SavedMaxUS = 0;
+             landiag::WaitUS = landiag::WaitMaxUS = 0;
+@@ -1967,6 +1994,7 @@ int LAN::RecvPacketGeneric(u8* packet, bool block, u64* timestamp)
+             if ((SeenAckValid && header->Timestamp == SeenAckTS) || (SeenCmdValid && header->Timestamp < SeenCmdTS))
+             {
+                 mprec::NDupAck++;
++                if (!(SeenAckValid && header->Timestamp == SeenAckTS)) mprec::NAckNewDropped++;   // Pixelado: never delivered before
+                 enet_packet_destroy(enetpacket);
+                 continue;
+             }
+-- 
+2.56.1
+

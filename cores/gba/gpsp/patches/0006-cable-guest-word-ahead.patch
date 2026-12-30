@@ -1,0 +1,134 @@
+diff --git a/serial_cable.c b/serial_cable.c
+--- a/serial_cable.c
++++ b/serial_cable.c
+@@ -272,7 +272,7 @@
+ 
+   // Host time of our frames (microseconds)
+   u64 f_entry;                   // Current frame started
+-  u8 f_stayed;                   // Extra frames run since we got in
++  u8 f_stayed;                   // Extra frames run since we got in (count, see serialcable_frame_end)
+ 
+   // Parent
+   u8 m_busy;                     // Transfer in progress
+@@ -331,6 +331,7 @@
+   u8 s_ahead;                    // Getting ahead of the next transfer
+   u32 s_ahead_until;             // ...up to this point of the parent clock
+   u32 s_spacing;                 // Time the parent took to start the last transfer
++  u32 s_lag;                     // How far behind the parent clock we run (cycles, EWMA of the lag at each transfer): the parent reports its clock a round trip late, so following it exactly makes every word that much later; running ahead by this much (capped, see child_ahead_extra) prepares the next word earlier
+   u8 s_wcount;                   // Words the game loaded since the last transfer
+   u16 s_wprev;                   // The one before the last
+   u32 s_wtime;                   // When the last one was loaded (as s_since_fin)
+@@ -693,6 +694,7 @@
+   cbl.s_fin_valid = 0;
+   cbl.s_ahead = 0;
+   cbl.s_wcount = 0;
++  cbl.s_lag = 0;
+   cbl.s_cand.streak = 0;
+   cbl.s_cand.valid = 0;
+   cbl.s_epending = cbl.s_esent = 0;
+@@ -1411,6 +1413,21 @@
+ }
+ 
+ // The parent started a transfer.
++// How far past the reported parent clock this console may run: the estimated
++// lag (one round trip of emulated time), but never more than half the spacing
++// between transfers, so the next word is still the one being loaded when a
++// transfer gets here (with transfers a frame apart that is half a frame of
++// head start; with a burst it is a few cycles and the burst keeps its own
++// look-ahead and ahead path).
++static u32 child_ahead_extra(void) {
++  u32 extra = cbl.s_lag;
++  if (cbl.s_spacing == ~0U || cbl.s_spacing > CBL_MAX_SPACING_CYCLES)
++    return 0;
++  if (extra > cbl.s_spacing / 2)
++    extra = cbl.s_spacing / 2;
++  return extra;
++}
++
+ static bool child_xfer(const cable_event *ev) {
+   const u32 mode = ev->b & 0xFF;
+   u16 siocnt = read_ioreg(REG_SIOCNT);
+@@ -1456,13 +1473,26 @@
+     // or a bit less if we are ahead (never by much, the game needs its time).
+     if (cbl.s_live && !cbl.s_resync) {
+       s32 behind = (s32)(ev->c - wait - cbl.s_time);
+-      if (behind > CBL_SLACK_CYCLES)          // (Clocks are not that accurate)
++      if (behind > CBL_SLACK_CYCLES) {        // (Clocks are not that accurate)
++        // How far behind the parent clock we are at this transfer: one round
++        // trip of emulated time, give or take the pacing. Remember it (EWMA)
++        // to run ahead by that much below (child_ahead_extra).
++        const u32 lag = MIN((u32)behind, CBL_FRAME_CYCLES);
++        cbl.s_lag = cbl.s_lag ? (cbl.s_lag * 7 + lag) / 8 : lag;
+         wait += MIN((u32)behind, CBL_ALIGN_CYCLES);
++      }
+       else if (behind < -CBL_SLACK_CYCLES) {
+-        const u32 less = MIN((u32)-behind, wait / 2);
++        const u32 ahead = (u32)-behind;
++        const u32 extra = child_ahead_extra();
++        // Ahead by our own extrapolation: the time the game needed is
++        // already run, so none of the wait is left. Ahead by more than that
++        // is a clock that jumped: give back at most half the wait, and snap
++        // back only past the extrapolated amount.
++        const u32 less = ahead <= extra + CBL_SLACK_CYCLES ? MIN(ahead, wait)
++                                                           : MIN(ahead, wait / 2);
+         wait -= less;
+         behind += less;
+-        if (behind < -CBL_ALIGN_CYCLES * 2)   // That is not us: the clock is wrong.
++        if (behind < -(s32)(extra + CBL_ALIGN_CYCLES * 2))
+           cbl.s_time += behind;
+       }
+     }
+@@ -1634,7 +1664,10 @@
+       cbl.s_time = cbl.s_pclock - CBL_MAX_LAG_CYCLES;
+       child_clamp_time();
+     }
+-    if ((s32)(cbl.s_time - cbl.s_pclock) <= CBL_SLACK_CYCLES)
++    // Past the reported parent clock by the estimated lag (capped): the
++    // parent clock we hear is a round trip old, and running to it exactly
++    // would prepare every word that much later than the parent needs it.
++    if ((s32)(cbl.s_time - cbl.s_pclock) <= (s32)(CBL_SLACK_CYCLES + child_ahead_extra()))
+       break;
+ 
+     if (!child_wait(CBL_CHILD_TIMEOUT_US)) {
+@@ -1927,6 +1960,41 @@
+ 
+   if (!cbl.s_live || cbl.s_resync || !cbl.s_pframe_valid)
+     return false;
++
++  // The word for the next transfer has not gone out yet, and it will not be
++  // ready until this console runs a little more (the game loads it in the
++  // serial interrupt of the transfer that just ended, which fell past the
++  // end of this frame): run more of the frame right now, so the word leaves
++  // as soon as the game has it instead of after the frontend sleeps to the
++  // next frame. At most two extra frames per frontend frame, and only when
++  // the early word will actually go out in them: a proven candidate
++  // (cand_ready), or one already sent that the game has since changed
++  // (settle pending again). With the next transfer already queued the early
++  // word cannot go out anymore, and with a look-ahead prediction for it
++  // there is nothing to prepare.
++  if (cbl.f_stayed < 2 && cbl.s_fin_valid && !cbl.s_inxfer && !cbl.q_count &&
++      cbl.s_spacing >= CBL_FRAME_CYCLES / 2 &&
++      in_multi_mode() && !la_pred_for(cbl.s_seq + 1) &&
++      (cbl.s_esent ? cbl.s_epost != 0 : cand_ready())) {
++    cbl.f_stayed++;
++    return true;
++  }
++
++  // Or the next transfer is already queued, but its point in our frame has
++  // not been reached yet (transfers a frame apart, not a burst): run on to
++  // it now and answer it in this frame, instead of after sleeping to the
++  // next one. Only when the point is within the next frame or two.
++  if (cbl.f_stayed < 2 && !cbl.s_inxfer && cbl.q_count &&
++      cbl.s_spacing >= CBL_FRAME_CYCLES / 2) {
++    const cable_event *q = &cbl.queue[cbl.q_head];
++    if (q->type == PKT_XFER && (q->b & 0xFF) == XMODE_MULTI) {
++      const s32 due = (s32)(q->c - cbl.s_time);
++      if (due > 0 && due <= (s32)CBL_FRAME_CYCLES * 2) {
++        cbl.f_stayed++;
++        return true;
++      }
++    }
++  }
+ 
+   // The network kept us waiting for more than a frame (a WiFi hiccup), and
+   // frontends do not make up for lost time: we would stay that far behind

@@ -106,6 +106,7 @@ typedef struct px_audio_stats {
     int fill_min_ms, fill_avg_ms, fill_max_ms;
 } px_audio_stats;
 void px_audio_stats_take(px_audio_stats *s);   /* since the last take, for --stats */
+unsigned long px_audio_underruns_total(void);   /* cumulative underruns, for the cable diagnostics window */
 /* tests/audio_test.c: the fake sink's virtual clock and the largest sample step it received */
 void px_audio_test_advance(long long us);
 long long px_audio_test_max_step(void);
@@ -185,6 +186,11 @@ const struct retro_netpacket_callback *px_core_netpacket(void);
 /* the real-time cable guest's pacer: the parent's next frame (monotonic us, 0 without one) and whether this is a cable guest */
 long long px_core_link_frame_us(void);
 int px_core_link_child(void);
+/* the cable diagnostics counters (patch 0007: window since the last reset read, -1 without a
+ * cable core) and the guest-ahead switch (patch 0006) */
+int px_core_cable_stats(unsigned long long *vals, int n, int reset);
+void px_core_cable_set_ahead(int on);
+int px_core_cable_want_next(void);   /* the guest asks for the next frame right away (present this one first) */
 /* the core's link lifecycle: the game is using the link, and a peer may be plugged/unplugged now (no transfer in flight);
  * weak in the core, as the cable pacer's: without them 0 and 1 */
 int px_core_link_in_use(void);        /* 1: the game is using its link right now */

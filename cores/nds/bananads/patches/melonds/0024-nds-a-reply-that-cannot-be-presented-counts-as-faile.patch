@@ -1,0 +1,83 @@
+From dc7b6c96c068b4d78fc9cf3880740d9d4cdb8ee0 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:52:10 +0000
+Subject: [PATCH 24/24] nds: a reply that cannot be presented counts as failed
+
+MPClientReplyRX returns whether the reply could be presented to the host game. When it cannot (no power, RX off, or empty RX buffer), ProcessTX sets the client's fail bit again, so the ACK reports the reply as not received and the client sends it again, instead of the fail bit staying cleared from the network acceptance alone. Wifi only; LAN is unchanged from the counters commit.
+
+Co-Authored-By: opencode-agent[bot] <opencode-agent[bot]@users.noreply.github.com>
+---
+ src/Wifi.cpp | 15 +++++++++------
+ src/Wifi.h   |  2 +-
+ 2 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/src/Wifi.cpp b/src/Wifi.cpp
+index 921fdbd..83ccf34 100644
+--- a/src/Wifi.cpp
++++ b/src/Wifi.cpp
+@@ -1709,8 +1709,10 @@ bool Wifi::ProcessTX(TXSlot* slot, int num)
+ 
+                 u32 curclient = 1 << nclient;
+ 
+-                if (!(MPClientFail & curclient))
+-                    MPClientReplyRX(nclient);
++                // Pixelado: a reply that could not be presented counts as failed again, so the ACK
++                // below tells the client to send it again instead of believing it was delivered.
++                if (!(MPClientFail & curclient) && !MPClientReplyRX(nclient))
++                    MPClientFail |= curclient;
+ 
+                 MPReplyTimer += 10 + IOPORT(W_CmdReplyTime);
+                 MPClientMask &= ~curclient;
+@@ -2301,24 +2303,24 @@ void Wifi::FinishRX()
+     }
+ }
+ 
+-void Wifi::MPClientReplyRX(int client)
++bool Wifi::MPClientReplyRX(int client)
+ {
+     if (IOPORT(W_PowerState) & (1<<9))
+     {
+         WifiReplyNoPowerDrops++;   // Pixelado: reply accepted earlier, not presented now (counted; see LAN recovery line)
+-        return;
++        return false;
+     }
+ 
+     if (!(IOPORT(W_RXCnt) & 0x8000))
+     {
+         WifiReplyRxOffDrops++;
+-        return;
++        return false;
+     }
+ 
+     if (IOPORT(W_RXBufBegin) == IOPORT(W_RXBufEnd))
+     {
+         WifiReplyBufEmptyDrops++;
+-        return;
++        return false;
+     }
+ 
+     int framelen;
+@@ -2350,6 +2352,7 @@ void Wifi::MPClientReplyRX(int client)
+ 
+     RXTimestamp = 0;
+     StartRX();
++    return true;
+ }
+ 
+ bool Wifi::CheckRX(int type) // 0=regular 1=MP replies 2=MP host frames
+diff --git a/src/Wifi.h b/src/Wifi.h
+index 4144701..85ba8d0 100644
+--- a/src/Wifi.h
++++ b/src/Wifi.h
+@@ -314,7 +314,7 @@ private:
+     void IncrementRXAddr(u16& addr, u16 inc = 2);
+     void StartRX();
+     void FinishRX();
+-    void MPClientReplyRX(int client);
++    bool MPClientReplyRX(int client);   // Pixelado: false = the reply could not be presented
+     bool CheckRX(int type);
+ 
+     void MSTimer();
+-- 
+2.56.1
+

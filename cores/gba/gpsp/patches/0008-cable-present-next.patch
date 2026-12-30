@@ -1,0 +1,108 @@
+diff --git a/serial_cable.c b/serial_cable.c
+--- a/serial_cable.c
++++ b/serial_cable.c
+@@ -273,6 +273,7 @@
+   // Host time of our frames (microseconds)
+   u64 f_entry;                   // Current frame started
+   u8 f_stayed;                   // Extra frames run since we got in (count, see serialcable_frame_end)
++  u8 want_next;                  // Ask the frontend for the next frame right away (present this one first)
+ 
+   // Parent
+   u8 m_busy;                     // Transfer in progress
+@@ -1947,6 +1948,14 @@
+   return ME && cable_plugged();
+ }
+ 
++// The guest asked at the end of the frame just run for the next one right
++// away (patch 0008): the frontend presents the current frame and starts
++// the next without sleeping; the parent-grid pace takes the time back
++// over the following frames, so the mean rate does not change.
++int serialcable_want_next(void) {
++  return cbl.want_next;
++}
++
+ // Diagnostics (patch 0007): fixed microsecond buckets for the wait and
+ // round-trip histograms (the last bucket is everything above the last edge).
+ static const u32 st_edges[20] = { 100, 250, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000,
+@@ -2031,7 +2040,12 @@
+     cbl.link_dirty = 1;
+   }
+   cbl.f_entry = netpacket_time_usec();
+-  cbl.f_stayed = 0;
++  // The stay budget carries over a chain of immediately following frames
++  // (the frontend presents each one, patch 0008): it resets only once a
++  // frame ends without asking for the next.
++  if (!cbl.want_next)
++    cbl.f_stayed = 0;
++  cbl.want_next = 0;
+   cbl.st_frames++;
+   st_hist_add(cbl.st_wait_hist, cbl.st_wait_frame_us);
+   cbl.st_wait_sum += cbl.st_wait_frame_us;
+@@ -2080,9 +2094,10 @@
+   // The word for the next transfer has not gone out yet, and it will not be
+   // ready until this console runs a little more (the game loads it in the
+   // serial interrupt of the transfer that just ended, which fell past the
+-  // end of this frame): run more of the frame right now, so the word leaves
+-  // as soon as the game has it instead of after the frontend sleeps to the
+-  // next frame. At most two extra frames per frontend frame, and only when
++  // end of this frame): ask the frontend for the next frame right away
++  // (serialcable_want_next), so this frame is presented first and the word
++  // leaves as soon as the game has it instead of after the frontend sleeps
++  // to the next frame. At most two extra frames in a row, and only when
+   // the early word will actually go out in them: a proven candidate
+   // (cand_ready), or one already sent that the game has since changed
+   // (settle pending again). With the next transfer already queued the early
+@@ -2094,14 +2109,14 @@
+       (cbl.s_esent ? cbl.s_epost != 0 : cand_ready())) {
+     cbl.f_stayed++;
+     cbl.st_stays++;
+-    return true;
++    cbl.want_next = 1;
+   }
+ 
+   // Or the next transfer is already queued, but its point in our frame has
+-  // not been reached yet (transfers a frame apart, not a burst): run on to
+-  // it now and answer it in this frame, instead of after sleeping to the
+-  // next one. Only when the point is within the next frame or two.
+-  if (cbl_ahead_on && cbl.f_stayed < 2 && !cbl.s_inxfer && cbl.q_count &&
++  // not been reached yet (transfers a frame apart, not a burst): ask for
++  // the next frame right away and answer it in that one, instead of after
++  // sleeping to it. Only when the point is within the next frame or two.
++  else if (cbl_ahead_on && cbl.f_stayed < 2 && !cbl.s_inxfer && cbl.q_count &&
+       cbl.s_spacing >= CBL_FRAME_CYCLES / 2) {
+     const cable_event *q = &cbl.queue[cbl.q_head];
+     if (q->type == PKT_XFER && (q->b & 0xFF) == XMODE_MULTI) {
+@@ -2109,7 +2124,7 @@
+       if (due > 0 && due <= (s32)CBL_FRAME_CYCLES * 2) {
+         cbl.f_stayed++;
+         cbl.st_stays++;
+-        return true;
++        cbl.want_next = 1;
+       }
+     }
+   }
+diff --git a/serial.h b/serial.h
+--- a/serial.h
++++ b/serial.h
+@@ -97,6 +97,7 @@
+ void serialcable_note_cache_flush(void);
+ long long serialcable_parent_frame_us(void);
+ void serialcable_set_ahead(int on);
++int serialcable_want_next(void);
+ int serialcable_stats(unsigned long long *vals, int n, int reset);
+ bool serialcable_link_child(void);
+ 
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -510,6 +510,10 @@
+ void pixelado_core_cable_set_ahead(int on) {
+   if (serial_mode == SERIAL_MODE_SERIAL_CABLE)
+     serialcable_set_ahead(on);
++}
++
++int pixelado_core_cable_want_next(void) {
++  return serial_mode == SERIAL_MODE_SERIAL_CABLE ? serialcable_want_next() : 0;
+ }
+ 
+ // Pixelado frontend: the game is using its link (transfers started, or RFU

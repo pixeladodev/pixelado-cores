@@ -39,6 +39,8 @@ name order. A BananaDS patch and one of ours can share a number: they never mix.
 | 0012 | The lazy Wi-Fi timer: the idle 8 µs ticks folded into the next event (`BANANADS_WIFI_LAZY`, on in Pixelado Party; Mario Party DS in multiplayer ~46 → ~49 fps) |
 | 0013 | The room's pause: a player in its menu holds the game for everyone (`LAN::SetHold`, the host's word) |
 | 0014 | The room's pause: a client waiting for its host pauses there (`Platform::MP_HoldWait`) |
+| 0023 | Diagnostic: MP packets destroyed without reaching the DS, and replies the host could not present, in `[diag] LAN recovery` |
+| 0024 | A reply the host cannot present (radio or RX off, or no RX buffer) counts as failed, as on the hardware: the ACK says so and the client sends it again |
 
 0004, 0005, 0008 and part of 0009 are diagnostics for the log, and 0007 an experiment that is off. They
 stay while the freeze under a weak radio is being looked into; removing them is the next change (and

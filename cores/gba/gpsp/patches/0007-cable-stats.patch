@@ -1,0 +1,291 @@
+diff --git a/serial_cable.c b/serial_cable.c
+--- a/serial_cable.c
++++ b/serial_cable.c
+@@ -331,6 +331,14 @@
+   u8 s_ahead;                    // Getting ahead of the next transfer
+   u32 s_ahead_until;             // ...up to this point of the parent clock
+   u32 s_spacing;                 // Time the parent took to start the last transfer
++  // Diagnostics (patch 0007), read out by the frontend every few seconds
++  // (serialcable_stats): counters and fixed histograms only, reset on read.
++  u32 st_frames, st_xfers, st_xfer_cur, st_xfer_max;
++  u32 st_wait_hist[21]; u64 st_wait_sum; u32 st_wait_max, st_wait_frames, st_wait_frame_us;
++  u32 st_ready, st_ready_total;
++  u32 st_rtt_hist[21]; u64 st_rtt_sum; u32 st_rtt_max, st_rtt_count;
++  u32 st_send_seq[2]; u64 st_send_wall[2];
++  u32 st_stays; u64 st_pred_mark;
+   u32 s_lag;                     // How far behind the parent clock we run (cycles, EWMA of the lag at each transfer): the parent reports its clock a round trip late, so following it exactly makes every word that much later; running ahead by this much (capped, see child_ahead_extra) prepares the next word earlier
+   u8 s_wcount;                   // Words the game loaded since the last transfer
+   u16 s_wprev;                   // The one before the last
+@@ -402,6 +410,7 @@
+ static u32 la_spec_total;        // Cycles in the whole prediction
+ static u8 la_cache_flush_seen;   // A RAM-cache flush happened during the prediction
+ static u8 la_exit_req;           // Leave the dynarec after burst index 0
++static u8 cbl_ahead_on;          // The guest-ahead mechanisms (patch 0006): off by default (identical to not having them), the frontend may switch them live (serialcable_set_ahead)
+ // The burst's first transfer reply is held until the prediction packet has
+ // gone out, so that the parent has the predictions by the time it finishes
+ // waiting for that first word (both arrive in order).
+@@ -982,10 +991,17 @@
+       write_ioreg(REG_SIOMULTI0 + i, 0xFFFF);
+ 
+     cbl.m_taken = 0;
++    cbl.st_xfers++;
++    cbl.st_xfer_cur++;
++    cbl.st_send_seq[cbl.m_seq & 1] = cbl.m_seq;
++    cbl.st_send_wall[cbl.m_seq & 1] = netpacket_time_usec();
+     if (cbl.m_mask) {
+       u32 d, e;
+       la_parent_xfer_start();
+       parent_commit(&d, &e);
++      cbl.st_ready_total++;
++      if ((cbl.m_taken & cbl.m_mask) == cbl.m_mask)
++        cbl.st_ready++;
+       cable_send2(RETRO_NETPACKET_BROADCAST, PKT_XFER, cbl.m_seq, cbl.m_send,
+                   XMODE_MULTI | ((newval & 0x3) << 8) | (cbl.m_mask << 20),
+                   cbl.clock, d, e);
+@@ -1077,6 +1093,7 @@
+ static bool parent_complete(void) {
+   u32 i, missing;
+   cable_wait_t wait = { 0, 0, 0 };
++  const u64 st_t0 = netpacket_time_usec();
+ 
+   // The answers are usually here already. If not, hold the console until
+   // they arrive: that is what keeps the transfer consistent on both ends.
+@@ -1097,7 +1114,12 @@
+ 
+   if (!cbl.m_busy)
+     return false;      // The session was stopped from the poll.
+-  return parent_finish(cable_plugged());
++  {
++    const bool irq = parent_finish(cable_plugged());
++    if (cbl.m_mode == XMODE_MULTI)
++      cbl.st_wait_frame_us += (u32)(netpacket_time_usec() - st_t0);
++    return irq;
++  }
+ }
+ 
+ // Cut the transfer in flight as an unplugged cable: it ends the same way it
+@@ -1176,12 +1198,17 @@
+ static bool child_wait(u32 timeout_us) {
+   const u32 pclock = cbl.s_pclock;
+   cable_wait_t wait = { 0, 0, 0 };
++  const u64 t0 = netpacket_time_usec();
++  bool ok = true;
+   while (!cbl.q_count && cbl.s_live && cbl.s_pclock == pclock) {
+-    if (!cable_wait_step(&wait, timeout_us))
+-      return false;
++    if (!cable_wait_step(&wait, timeout_us)) {
++      ok = false;
++      break;
++    }
+     netpacket_poll_receive();
+   }
+-  return true;
++  cbl.st_wait_frame_us += (u32)(netpacket_time_usec() - t0);
++  return ok;
+ }
+ 
+ // A word the game loads stays a moment before it counts as its word for the
+@@ -1420,7 +1447,10 @@
+ // head start; with a burst it is a few cycles and the burst keeps its own
+ // look-ahead and ahead path).
+ static u32 child_ahead_extra(void) {
+-  u32 extra = cbl.s_lag;
++  u32 extra;
++  if (!cbl_ahead_on)
++    return 0;
++  extra = cbl.s_lag;
+   if (cbl.s_spacing == ~0U || cbl.s_spacing > CBL_MAX_SPACING_CYCLES)
+     return 0;
+   if (extra > cbl.s_spacing / 2)
+@@ -1502,6 +1532,11 @@
+     la_child_xfer(ev->c, (u16)(ev->a & 0xFFFF));
+     // The word of ours the parent took when it started, if it did.
+     cbl.s_taken = (ev->e >> XFER_TAKEN_SHIFT) & (1 << ME) ? 1 : 0;
++    cbl.st_xfers++;
++    cbl.st_xfer_cur++;
++    cbl.st_ready_total++;
++    if (cbl.s_taken)
++      cbl.st_ready++;
+     cbl.s_tword = ME == 1 ? (ev->d & 0xFFFF) : ME == 2 ? (ev->d >> 16) : (ev->e & 0xFFFF);
+     cbl.s_xclock = ev->c;
+     cbl.s_epost = 0;
+@@ -1910,6 +1945,76 @@
+ // Whether this console is a guest on the real time cable.
+ bool serialcable_link_child(void) {
+   return ME && cable_plugged();
++}
++
++// Diagnostics (patch 0007): fixed microsecond buckets for the wait and
++// round-trip histograms (the last bucket is everything above the last edge).
++static const u32 st_edges[20] = { 100, 250, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000,
++                                  8000, 12000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 192000 };
++static void st_hist_add(u32 *hist, u32 us)
++{
++  u32 i;
++  for (i = 0; i < 20; i++)
++    if (us <= st_edges[i])
++      break;
++  hist[i]++;
++}
++
++// The frontend's guest-ahead switch (patch 0006), live: off stops the
++// frame-end stays and the lag extrapolation at once (a stay already taken
++// this frontend frame is per-frame state and ends with it; the lag estimate
++// is dropped so it relearns from fresh transfers when switched back on).
++void serialcable_set_ahead(int on)
++{
++  cbl_ahead_on = on ? 1 : 0;
++  if (!on)
++    cbl.s_lag = 0;
++}
++
++// Diagnostics snapshot for the frontend (see serial.h for the indices).
++// With reset, the window counters are cleared after filling (the current
++// frame's partial accumulators are kept). Returns the number of values
++// written, or -1 when there are more than the buffer holds.
++int serialcable_stats(unsigned long long *vals, int n, int reset)
++{
++  int i;
++  if (!vals || n < 59)
++    return -1;
++  vals[0] = cbl.st_frames;
++  vals[1] = cbl.st_xfers;
++  vals[2] = cbl.st_xfer_max;
++  vals[3] = cbl.st_wait_frames;
++  vals[4] = cbl.st_wait_sum;
++  vals[5] = cbl.st_wait_max;
++  for (i = 0; i < 21; i++)
++    vals[6 + i] = cbl.st_wait_hist[i];
++  vals[27] = cbl.st_ready;
++  vals[28] = cbl.st_ready_total;
++  vals[29] = cbl.st_rtt_count;
++  vals[30] = cbl.st_rtt_sum;
++  vals[31] = cbl.st_rtt_max;
++  for (i = 0; i < 21; i++)
++    vals[32 + i] = cbl.st_rtt_hist[i];
++  vals[53] = ME ? cbl.s_seq : cbl.m_seq;
++  vals[54] = cbl.st_wait_frame_us;
++  vals[55] = (la_stats.snap_us + la_stats.spec_us + la_stats.restore_us) - cbl.st_pred_mark;
++  vals[56] = cbl.st_stays;
++  vals[57] = cbl_ahead_on;
++  vals[58] = 0;   // (normal-mode transfers are not counted separately)
++  if (reset) {
++    cbl.st_frames = cbl.st_xfers = cbl.st_xfer_max = 0;
++    memset(cbl.st_wait_hist, 0, sizeof cbl.st_wait_hist);
++    cbl.st_wait_sum = 0;
++    cbl.st_wait_max = 0;
++    cbl.st_wait_frames = 0;
++    cbl.st_ready = cbl.st_ready_total = 0;
++    memset(cbl.st_rtt_hist, 0, sizeof cbl.st_rtt_hist);
++    cbl.st_rtt_sum = 0;
++    cbl.st_rtt_max = 0;
++    cbl.st_rtt_count = 0;
++    cbl.st_stays = 0;
++  }
++  return 59;
+ }
+ 
+ // The frontend wants a frame.
+@@ -1927,6 +2032,17 @@
+   }
+   cbl.f_entry = netpacket_time_usec();
+   cbl.f_stayed = 0;
++  cbl.st_frames++;
++  st_hist_add(cbl.st_wait_hist, cbl.st_wait_frame_us);
++  cbl.st_wait_sum += cbl.st_wait_frame_us;
++  if (cbl.st_wait_frame_us > cbl.st_wait_max)
++    cbl.st_wait_max = cbl.st_wait_frame_us;
++  cbl.st_wait_frames++;
++  cbl.st_wait_frame_us = 0;
++  if (cbl.st_xfer_cur > cbl.st_xfer_max)
++    cbl.st_xfer_max = cbl.st_xfer_cur;
++  cbl.st_xfer_cur = 0;
++  cbl.st_pred_mark = la_stats.snap_us + la_stats.spec_us + la_stats.restore_us;
+ }
+ 
+ // When we expect to be running the next frame: frontends call us once per
+@@ -1972,11 +2088,12 @@
+   // (settle pending again). With the next transfer already queued the early
+   // word cannot go out anymore, and with a look-ahead prediction for it
+   // there is nothing to prepare.
+-  if (cbl.f_stayed < 2 && cbl.s_fin_valid && !cbl.s_inxfer && !cbl.q_count &&
++  if (cbl_ahead_on && cbl.f_stayed < 2 && cbl.s_fin_valid && !cbl.s_inxfer && !cbl.q_count &&
+       cbl.s_spacing >= CBL_FRAME_CYCLES / 2 &&
+       in_multi_mode() && !la_pred_for(cbl.s_seq + 1) &&
+       (cbl.s_esent ? cbl.s_epost != 0 : cand_ready())) {
+     cbl.f_stayed++;
++    cbl.st_stays++;
+     return true;
+   }
+ 
+@@ -1984,13 +2101,14 @@
+   // not been reached yet (transfers a frame apart, not a burst): run on to
+   // it now and answer it in this frame, instead of after sleeping to the
+   // next one. Only when the point is within the next frame or two.
+-  if (cbl.f_stayed < 2 && !cbl.s_inxfer && cbl.q_count &&
++  if (cbl_ahead_on && cbl.f_stayed < 2 && !cbl.s_inxfer && cbl.q_count &&
+       cbl.s_spacing >= CBL_FRAME_CYCLES / 2) {
+     const cable_event *q = &cbl.queue[cbl.q_head];
+     if (q->type == PKT_XFER && (q->b & 0xFF) == XMODE_MULTI) {
+       const s32 due = (s32)(q->c - cbl.s_time);
+       if (due > 0 && due <= (s32)CBL_FRAME_CYCLES * 2) {
+         cbl.f_stayed++;
++        cbl.st_stays++;
+         return true;
+       }
+     }
+@@ -2174,6 +2292,18 @@
+     if (ME)
+       break;
+     cbl.peer[client_id].responsive = 1;
++    if (!(b & REP_EARLY) && (b & 0xFF) == XMODE_MULTI) {
++      const u32 slot = seq & 1;
++      if (cbl.st_send_seq[slot] == seq) {
++        const u32 us = (u32)(netpacket_time_usec() - cbl.st_send_wall[slot]);
++        st_hist_add(cbl.st_rtt_hist, us);
++        cbl.st_rtt_sum += us;
++        cbl.st_rtt_count++;
++        if (us > cbl.st_rtt_max)
++          cbl.st_rtt_max = us;
++        cbl.st_send_seq[slot] = ~0U;
++      }
++    }
+     // For a transfer that started without its word: the first early one
+     // that still held a moment before the start, or else the one the child
+     // had when the transfer got there.
+diff --git a/serial.h b/serial.h
+--- a/serial.h
++++ b/serial.h
+@@ -96,6 +96,8 @@
+ void serialcable_lookahead_run(void);
+ void serialcable_note_cache_flush(void);
+ long long serialcable_parent_frame_us(void);
++void serialcable_set_ahead(int on);
++int serialcable_stats(unsigned long long *vals, int n, int reset);
+ bool serialcable_link_child(void);
+ 
+ // GBP interface
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -498,8 +498,20 @@
+ 
+ int pixelado_core_link_child(void) {
+   return serial_mode == SERIAL_MODE_SERIAL_CABLE && serialcable_link_child();
++}
++
++// Pixelado frontend: the cable diagnostics counters (patch 0007) and the
++// guest-ahead switch (patch 0006) for a real-time cable session. The stats
++// indices are documented at serialcable_stats in serial_cable.c.
++int pixelado_core_cable_stats(unsigned long long *vals, int n, int reset) {
++  return serial_mode == SERIAL_MODE_SERIAL_CABLE ? serialcable_stats(vals, n, reset) : -1;
+ }
+ 
++void pixelado_core_cable_set_ahead(int on) {
++  if (serial_mode == SERIAL_MODE_SERIAL_CABLE)
++    serialcable_set_ahead(on);
++}
++
+ // Pixelado frontend: the game is using its link (transfers started, or RFU
+ // search/host/connect commands) and a peer may be plugged/unplugged now.
+ int pixelado_core_link_in_use(void) {

@@ -54,6 +54,94 @@ static void st_add(long long *sum, long long *max, long long us)
     *sum += us;
     if (us > *max) *max = us;
 }
+
+/* Cable diagnostics (patch 0007): one line per 10 s of a netpacket cable session, from the
+ * core's counters (serialcable_stats) plus this loop's own timings. The guest-ahead switch
+ * (patch 0006) comes from --set cable.ahead=on|off|ab or PIXELADO_CABLE_AHEAD (on by default);
+ * "ab" alternates every two windows, applied at window boundaries so no window mixes modes. */
+static int g_cab_mode;       /* cable.ahead: 0 off (default), 1 on, 2 alternate */
+static int g_cab_cli;        /* --set cable.ahead was given (env loses to it) */
+static struct {
+    int active;
+    long long win_start_ms, win_index;
+    int win_ahead;
+    long long frames, core_sum, core_max, late;
+    long long iter_start_us, core_us, video_us, audio_us, sleep_us;
+    int slow_n;
+    unsigned long under0;
+} g_cab;
+static const unsigned long long cab_edges[20] = { 100, 250, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000,
+                                                  8000, 12000, 16000, 24000, 32000, 48000, 64000, 96000, 128000, 192000 };
+static double cab_pct(const unsigned long long *hist, unsigned long long count, double pct)
+{
+    unsigned long long need, cum = 0;
+    int i;
+    if (!count)
+        return 0;
+    need = (unsigned long long)(count * pct);
+    if (!need)
+        need = 1;
+    for (i = 0; i < 21; i++) {
+        if (cum + hist[i] >= need) {
+            const unsigned long long lo = i ? cab_edges[i - 1] : 0;
+            const unsigned long long hi = i < 20 ? cab_edges[i] : lo * 2 + 1000;
+            if (!hist[i])
+                return (double)lo / 1000.0;
+            return (lo + (hi - lo) * (double)(need - cum) / (double)hist[i]) / 1000.0;
+        }
+        cum += hist[i];
+    }
+    return cab_edges[19] / 1000.0;
+}
+static int cab_ahead_for(long long win_index)
+{
+    if (g_cab_mode == 2)
+        return ((win_index / 2) % 2) == 0;
+    return g_cab_mode == 1;
+}
+static void cab_line(long long dt_ms)
+{
+    unsigned long long v[64];
+    const double fps = dt_ms > 0 ? g_cab.frames * 1000.0 / (double)dt_ms : 0;
+    const int child = px_core_link_child();
+    char waitbuf[96], rttbuf[96];
+    double xpf;
+    if (px_core_cable_stats(v, 64, 1) < 0)
+        return;
+    if (!v[1] && !px_link_using())
+        return;
+    xpf = v[0] ? (double)v[1] / (double)v[0] : 0;
+    if (child) {
+        snprintf(waitbuf, sizeof waitbuf, "-");
+        snprintf(rttbuf, sizeof rttbuf, "-");
+    } else {
+        snprintf(waitbuf, sizeof waitbuf, "%.2f %.2f %.2f %.2f",
+                 v[0] ? v[4] / (double)v[0] / 1000.0 : 0,
+                 cab_pct(&v[6], v[3], 0.50), cab_pct(&v[6], v[3], 0.95), v[5] / 1000.0);
+        snprintf(rttbuf, sizeof rttbuf, "%.2f %.2f %.2f",
+                 cab_pct(&v[32], v[29], 0.50), cab_pct(&v[32], v[29], 0.95), v[31] / 1000.0);
+    }
+    px_log("[cable] 10 s: %.1f fps | xfer/frame %.2f (max %llu) | host wait ms/frame %s | word ready %llu%% | rtt ms %s | core ms/frame %.2f %.2f | loop late %lld | audio underruns %lu | ahead %s",
+           fps, xpf, v[2], waitbuf,
+           v[28] ? v[27] * 100 / v[28] : 0ULL,
+           rttbuf,
+           g_cab.frames ? g_cab.core_sum / (double)g_cab.frames / 1000.0 : 0,
+           g_cab.core_max / 1000.0,
+           g_cab.late,
+           px_audio_underruns_total() - g_cab.under0,
+           child ? (g_cab.win_ahead ? "on" : "off") : "-");
+}
+static void cab_roll(long long now_ms)
+{
+    cab_line(now_ms - g_cab.win_start_ms);
+    g_cab.win_start_ms = now_ms;
+    g_cab.frames = g_cab.core_sum = g_cab.core_max = g_cab.late = 0;
+    g_cab.slow_n = 0;
+    g_cab.under0 = px_audio_underruns_total();
+    g_cab.win_index++;
+    g_cab.win_ahead = cab_ahead_for(g_cab.win_index);
+    px_core_cable_set_ahead(g_cab.win_ahead);
+}
 static void st_line(long long dt_ms)
 {
     char gov[64] = "?";
@@ -665,6 +753,12 @@ int main(int argc, char **argv)
             else if (!strncmp(v, "screen.scale=", 13)) cli_scale = scale_parse(v + 13);
             else if (!strcmp(v, "stats=on")) g_st.on = 1;
             else if (!strcmp(v, "stats=off")) g_st.on = 0;
+            else if (!strncmp(v, "cable.ahead=", 12)) {
+                if (!strcmp(v + 12, "off")) { g_cab_mode = 0; g_cab_cli = 1; }
+                else if (!strcmp(v + 12, "ab")) { g_cab_mode = 2; g_cab_cli = 1; }
+                else if (!strcmp(v + 12, "on")) { g_cab_mode = 1; g_cab_cli = 1; }
+                else fprintf(stderr, "pixelado-core-%s: --set %s ignored\n", PX_SYS, v);
+            }
             else fprintf(stderr, "pixelado-core-%s: --set %s ignored\n", PX_SYS, v);
         } else if (a[0] == '-' && a[1] == '-') {
             fprintf(stderr, "pixelado-core-%s: unknown option %s\n", PX_SYS, a);
@@ -840,6 +934,25 @@ int main(int argc, char **argv)
     }
     card_update();
 
+    if (!g_cab_cli) {
+        const char *e = getenv("PIXELADO_CABLE_AHEAD");
+        if (e) {
+            if (!strcmp(e, "off")) g_cab_mode = 0;
+            else if (!strcmp(e, "ab")) g_cab_mode = 2;
+            else if (!strcmp(e, "on")) g_cab_mode = 1;
+        }
+    }
+    {
+        unsigned long long probe[64];
+        g_cab.active = px_core_cable_stats(probe, 64, 1) >= 0;
+        g_cab.win_start_ms = px_now_ms();
+        g_cab.win_index = 0;
+        g_cab.win_ahead = cab_ahead_for(0);
+        g_cab.under0 = px_audio_underruns_total();
+        if (g_cab.active)
+            px_core_cable_set_ahead(g_cab.win_ahead);
+    }
+
     next = px_now_us();
     fps_t0 = px_now_ms();
     while (!g_stop) {
@@ -897,6 +1010,7 @@ int main(int argc, char **argv)
                 (g_panel_wait_until && px_now_ms() >= g_panel_wait_until)) card_update();
         }
         linkst_track();   /* (once per change; also from card_update, which reads the same state) */
+        if (g_cab.active) g_cab.iter_start_us = px_now_us();
         px_input_poll(g_frame);
         if (px_input_quit()) { rc = RC_QUIT; break; }
         if (frames >= 0 && g_frame >= frames) break;
@@ -932,12 +1046,19 @@ int main(int argc, char **argv)
             int k;
             g_ffn = 0;
             for (k = 0; k < runs; k++) {
-                const long long t0 = g_st.on ? px_now_us() : 0;
+                const long long t0 = (g_st.on || g_cab.active) ? px_now_us() : 0;
                 int w, h, pitch;
                 size_t n;
                 const int16_t *s;
                 px_core_run();
                 if (g_st.on) st_add(&g_st.core_sum, &g_st.core_max, px_now_us() - t0);
+                if (g_cab.active) {
+                    const long long us = px_now_us() - t0;
+                    g_cab.frames++;
+                    g_cab.core_sum += us;
+                    if (us > g_cab.core_max) g_cab.core_max = us;
+                    g_cab.core_us = us;
+                }
                 g_frame++;
                 g_st.n++;
                 fps_n++;
@@ -951,14 +1072,17 @@ int main(int argc, char **argv)
                 {
                     const uint16_t *f = px_core_frame(&w, &h, &pitch);
                     if (f) {
-                        const long long tv = g_st.on ? px_now_us() : 0;
+                        const long long tv = (g_st.on || g_cab.active) ? px_now_us() : 0;
                         px_video_frame(f, w, h, pitch);
                         if (g_st.on) st_add(&g_st.loop_sum, &g_st.loop_max, px_now_us() - tv);
+                        if (g_cab.active) g_cab.video_us = px_now_us() - tv;
                     }
                 }
                 if (s && n) s = ff_output(s, &n, runs == 2 ? (g_ff_sound ? 1 : 2) : 0);
                 if (s && n) {
+                    const long long ta = g_cab.active ? px_now_us() : 0;
                     px_audio_write(s, n);
+                    if (g_cab.active) g_cab.audio_us = px_now_us() - ta;
                     g_st.samples += n;
                 }
             }
@@ -998,7 +1122,14 @@ int main(int argc, char **argv)
                 if (adj < -0.005) adj = -0.005;
                 period *= 1.0 + adj;
             }
-            if (g_role == 2 && px_core_link_child() && px_link_using()) {
+            if (g_cab.active && px_core_cable_want_next()) {
+                /* the guest wants the next frame now (its next word is not ready yet): this
+                 * frame was just presented above; run the next at once. The parent-grid
+                 * targets below take the time back over the following frames, so the mean
+                 * rate stays the parent's and no frame is skipped on screen */
+                next = now;
+                link_target = next;
+            } else if (g_role == 2 && px_core_link_child() && px_link_using()) {
                 /* a real-time cable guest runs its frame when the host starts its next one; wait for it,
                  * polling the link so the host's next-frame tick lands as soon as it arrives. A target that
                  * does not advance by half a frame belongs to the frame already scheduled (the host's tick
@@ -1015,12 +1146,14 @@ int main(int argc, char **argv)
             } else
                 next += (long long)period;
             if (g_st.on && now > next) g_st.late++;   /* (the frame's work ended after its deadline) */
+            if (g_cab.active && now > next) g_cab.late++;
             if (next < now - 100000) {   /* (late by much: a stop, a sleep; started again from now) */
                 next = now;
                 link_target = next;
             }
             {
                 const long long t0 = g_st.on ? px_now_us() : 0;
+                const long long ts0 = g_cab.active ? px_now_us() : 0;
                 if (g_role == 2 && px_core_link_child() && px_link_using()) {
                     for (;;) {
                         long long now2 = px_now_us(), when;
@@ -1040,8 +1173,28 @@ int main(int argc, char **argv)
                 } else
                     sleep_until_us(next);
                 if (g_st.on) st_add(&g_st.sleep_sum, &g_st.sleep_max, px_now_us() - t0);
+                if (g_cab.active) g_cab.sleep_us = px_now_us() - ts0;
             }
             px_video_service();
+            if (g_cab.active) {
+                const long long iter_us = px_now_us() - g_cab.iter_start_us;
+                if (iter_us > 50000 && g_cab.slow_n < 10) {
+                    unsigned long long v[64];
+                    g_cab.slow_n++;
+                    if (px_core_cable_stats(v, 64, 0) >= 0) {
+                        const int child = px_core_link_child();
+                        px_log("[cable] slow %.1f ms | core %.1f (word wait %.1f, guest wait %.1f, pred %.1f) | video %.1f | audio %.1f | sleep %.1f | seq %llu",
+                               iter_us / 1000.0, g_cab.core_us / 1000.0,
+                               child ? 0.0 : v[54] / 1000.0, child ? v[54] / 1000.0 : 0.0, v[55] / 1000.0,
+                               g_cab.video_us / 1000.0, g_cab.audio_us / 1000.0, g_cab.sleep_us / 1000.0, v[53]);
+                    }
+                }
+                {
+                    const long long now_ms = px_now_ms();
+                    if (now_ms - g_cab.win_start_ms >= 10000)
+                        cab_roll(now_ms);
+                }
+            }
         }
     }
 
