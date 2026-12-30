@@ -59,7 +59,7 @@ static void st_add(long long *sum, long long *max, long long us)
  * core's counters (serialcable_stats) plus this loop's own timings. The guest-ahead switch
  * (patch 0006) comes from --set cable.ahead=on|off|ab or PIXELADO_CABLE_AHEAD (on by default);
  * "ab" alternates every two windows, applied at window boundaries so no window mixes modes. */
-static int g_cab_mode;       /* cable.ahead: 0 off (default), 1 on, 2 alternate */
+static int g_cab_mode = 1;   /* cable.ahead: 0 off, 1 on (default: 60 fps on the consoles, 56 without it), 2 alternate */
 static int g_cab_cli;        /* --set cable.ahead was given (env loses to it) */
 static struct {
     int active;

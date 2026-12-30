@@ -1,0 +1,36 @@
+From 52a99e87897e063d872bed6b807f287fea19e0e4 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:10:43 +0000
+Subject: [PATCH] LAN: a MP reply is never handed to the DS as a misc. frame
+
+---
+ src/net/LAN.cpp | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/net/LAN.cpp b/src/net/LAN.cpp
+index 08e9057..36c5285 100644
+--- a/src/net/LAN.cpp
++++ b/src/net/LAN.cpp
+@@ -2312,6 +2312,19 @@ int LAN::RecvPacketGeneric(u8* packet, bool block, u64* timestamp)
+         enetpacket = RXQueue.front();
+         RXQueue.pop();
+         header = (MPPacketHeader*)&enetpacket->data[0];
++        if (!block && (header->Type & 0xFFFF) == 2)
++        {
++            // Pixelado: a MP reply only ever reaches the DS through RecvReplies. Here it is a copy (the client
++            // answered a CMD that was sent again) or one that came too late; ProcessLAN(1) drops those it finds
++            // queued, but not the one it has just taken from the network. Handed over as a misc. frame, the game
++            // got the same reply twice and missed the next one: Mario Kart DS keeps two messages in flight, so it
++            // went on at half speed with one lost and froze with both
++            mpbb::Record(mpbb::HostReplyDestroyedCleanup, (u8)(header->Type >> 16), header->Length, header->Timestamp,
++                         (const u8*)&enetpacket->data[sizeof(MPPacketHeader)], (int)enetpacket->dataLength - (int)sizeof(MPPacketHeader), 3, 0);
++            mprec::NStaleReply++;
++            enet_packet_destroy(enetpacket);
++            continue;
++        }
+         if (mprec::GraceMS() && (header->Type & 0xFFFF) == 1)
+         {
+             // Pixelado (mprec): a CMD is handed to the DS once; a copy of it that was queued already is dropped
+-- 
+2.56.1
+
