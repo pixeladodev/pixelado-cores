@@ -11,10 +11,12 @@ the core's side of it.
 | `include/pixelado/line.h`, `src/line.c` | the lines both speak (`VERB key=value`, `%XX` escapes) |
 | `include/pixelado/fdq.h`, `src/fdq.c` | the fds that ride on the channel's lines (SCM_RIGHTS): received close-on-exec, each taken with its line |
 | `include/pixelado/toast.h`, `src/toast.c` | Party's floating notices: the image from an fd, the stack, expiry, the geometry and the drawing (PA-NOTICE-007) |
+| `include/pixelado/panel.h`, `src/panel.c` | Party's picture for a core's second panel: the image from an fd, the one picture held, its validation (PA-GAME-031) |
 | `include/pixelado/hud.h`, `src/hud.c`, `src/hud_font.h` | Pixelado's HUD: the system and frame rate chips (`pxhud_*`) |
 | `tests/test_partyctl.c` | a scripted Party and room against the code above: `make -C common test` |
 | `tests/test_hud.c` | the HUD's chips, scales and geometry |
 | `tests/test_toast.c` | the toast queue (every rejection of the image contract, geometry, blend, fd leaks) and the channel's TOAST_IMG path over a socketpair |
+| `tests/test_panel.c` | the second panel's picture (every rejection, replace, clear, fd leaks) and the channel's PANEL_IMG/LINKST path over a socketpair |
 | `tests/vendored.sh` | the DS core's byte copies of `toast.{c,h}`, `fdq.{c,h}`, `hud.{c,h}` are identical to these (`make -C common test VENDORED=<DS src/pixelado>`) |
 
 C99 and POSIX, no other dependency. `retro/` (the GBA core, later SNES) builds these sources into its program. The DS
@@ -60,6 +62,10 @@ Lines of `VERB key=value ...`, one per `\n`, values with the bytes under 0x21, `
 | `PING t=` / `PONG t=` | both | every 2 s while Party has the screen |
 | `TOAST_IMG seq= w= h= ttl_ms=` (+ an fd on its first byte) | Party → core | a floating notice as an image (below); no answer |
 | `TOAST_CLEAR` | Party → core | every notice goes at once |
+| `PANEL w= h=` | core → Party | the second panel's size, right after the HELLO (and again when it changes); only with the `panel-image` cap (below) |
+| `PANEL_IMG seq= w= h=` (+ an fd on its first byte) | Party → core | Party's picture for the second panel, at the PANEL size (below); no answer |
+| `PANEL_CLEAR` | Party → core | back to the core's own card on the second panel |
+| `LINKST state=connecting\|waiting\|linked\|lost\|failed players=` | core → Party | the link's state for Party's second panel, once at the start (with a link) and at every change; distinct from autodiscovery's `LINK` |
 
 ## Floating notices (PA-NOTICE-007, PA-NOTICE-006)
 
@@ -85,6 +91,26 @@ the channel's reader and the presenter's draw may run on different threads. A qu
 Measurement: each presented frame calls `pxtoast_frame()`. When the stack empties after a notice, one line is logged:
 `[toast] with: frames= interval_us avg= max= draw_us avg= max=; without: frames= interval_us avg= max=` (the "without" stretch
 is the last up to 600 frames before the notice). Nothing is logged if no notice ever came.
+
+## The second panel (PA-GAME-031)
+
+On a two-screen handheld a GBA game takes one panel and Party draws the other with its own kit, handing the
+picture to the core as it does a toast. A core offers it only where it has a second panel to show (KMS with two
+panels; never fbdev/muOS or one panel): it calls `px_party_set_panel(1, w, h)` before `px_party_open`, HELLO then
+carries `caps=panel-image` and a `PANEL w= h=` line follows (again when the size changes). A core that offers
+nothing (the default) sends no cap and no PANEL line and behaves exactly as before. The fd holds a 32-byte
+little-endian header and then the pixels: `0 "PXP1"`, `4` header size (32), `8` seq, `12` w, `16` h, `20` stride
+(w·4), `24` fourcc `XR24`, `28` 0; then h rows of w 32-bit XRGB8888 pixels — the PANEL size exactly, the header's
+seq matching the line's. The core reads it with `pread()` into its own heap and closes the fd at once (never
+mapping Party's memory); anything else is dropped with one log line and the previous picture stays. One picture
+is held (a newer replaces it; `PANEL_CLEAR` takes it away); there is no answer and no time to live.
+
+The core presents it from its presenter thread, so the game's frame never waits for the read or the copy to the
+scanout buffer. The core's own card still shows until the first picture, after `PANEL_CLEAR`, when the channel
+closes or Party has gone (the picture goes with the channel), with no Party, and while the core shows its own
+pause without Party; when Party gives the screen back the last picture is put up again. While a picture is up
+the card stops drawing its FPS counter. `LINKST` (above) tells Party the link state the picture's card may show;
+autodiscovery's `LINK state=on|off name=` is unchanged.
 
 ## The screen handover (Linux, KMS)
 
@@ -132,6 +158,13 @@ closed.
 listens), `SESSION state=connected` (a guest, once in the host's session), `SESSION state=failed|lost reason=`, and
 `GAME state=ended reason=quit|end|error` as it exits. `END` from the room ends the game (exit code 10).
 
+## Autodiscovery (PA-EMU-026)
+
+A core with autodiscovery sends `LINK state=on name=<peer>` when its link starts being used (plugged, with a
+peer, and the game using it) and `LINK state=off name=` when that stops, once per change, so Party can say who
+linked and who left. `name` carries the line escapes above. The discovery itself (UDP beacons, who hosts) is
+the core's own business (`retro/src/autolink.c`); the DS core's is its LAN sessions.
+
 ## Pixelado's HUD
 
 `pxhud_*` draws the system chip and the frame rate chip in the brand's baked font (`src/hud_font.h`): across the top of
@@ -158,7 +191,12 @@ LINK_END n=2
 
 - **Stdout only**, exit 0: no display, sound, input, file or network is touched, and nothing is printed to stderr.
 - One `LINK` line per code, in the order asked. The code and the version are written with the line escapes above.
-  `mode` is `none`, `rfu`, `mul_poke`, `mul_aw1` or `mul_aw2`. A code that is not 4 characters of `[A-Z0-9]` is `none`.
+  `mode` is `none`, `rfu`, `mul_poke`, `mul_aw1`, `mul_aw2`, or (GBA only) `cable2`/`cable4`: the real-time link
+  cable (patch 0002) for a small list of games gpSP has no mode of its own for, by their first 3 code letters,
+  taking 2 consoles (`cable2`) or up to 4 (`cable4`); `gpsp_serial=auto` is unchanged (the cable is forced by the
+  room with `gpsp_serial=cable`). A Party that does not know `cable2`/`cable4` rejects the answer as unanswered:
+  the game gets no tag and is not disabled (PA-ROOM-026), which is the compatible behaviour for an unknown mode.
+  A code that is not 4 characters of `[A-Z0-9]` is `none`.
 - Exit 2 with nothing on stdout for a usage error (no code, more than 256 codes, or the option not first).
 - A core without it answers `unknown option` and exits non-zero: Party treats that as **unknown**, never as `none`.
 
@@ -197,9 +235,9 @@ link's port, ROOM-PROTOCOL §4: 7067–7069 are retro/'s), `player=` each seat's
 1, 2, 3 in seat order: the core asks the host for that index as its link id), `nplayers=`. The host's core says
 `SESSION state=listening` as soon as it listens (no waiting for guests); a guest's core tries the host for 15 s, then
 says `connected` or `failed` (and exits 11). `launch.env` gains `PLAYER` (already written) and `ROOM_PORT=7067`.
-Optional, later: `p.gba.serial=auto|rfu|mul_poke|mul_aw1|mul_aw2` in the allowed list (§14), passed to every
-member as `--option gpsp_serial=<value>` (it must be the same on all), to force a link mode (e.g. FireRed with
-Ruby over the cable protocol).
+`launch.env` also gains `GBA_SERIAL=` (empty, `mul_poke` for a Ruby/Sapphire cable session, `cable` for a
+real-time cable session), passed to every member as `--option gpsp_serial=<value>` when set (it must be the same
+on all), to force a link mode (e.g. FireRed with Ruby over the cable protocol).
 
 **4. `run-engine.sh` for `SYS=gba`** (and a `.gba`/`.zip` played alone from the library):
 

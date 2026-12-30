@@ -271,6 +271,45 @@ void px_core_save(int force)
     px_log("[save] written %s", g_cfg.save_path);
 }
 
+/* ---- save states (states.c): the core's serialize pair and its save RAM, whole ---- */
+size_t px_core_serialize_size(void) { return retro_serialize_size(); }
+
+int px_core_serialize(void *data, size_t len) { return retro_serialize(data, len) ? 1 : 0; }
+
+int px_core_unserialize(const void *data, size_t len) { return retro_unserialize(data, len) ? 1 : 0; }
+
+uint8_t *px_core_save_ram(size_t *n)
+{
+    uint8_t *m = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+    *n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+    return m;
+}
+
+/* the save RAM replaced whole, live memory and the written-out mirror together (so px_core_save stays quiet
+ * until the game writes again); 0 when there is no save RAM of this size */
+int px_core_save_ram_replace(const uint8_t *data, size_t n)
+{
+    uint8_t *m = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
+    if (!m || !data || retro_get_memory_size(RETRO_MEMORY_SAVE_RAM) != n) return 0;
+    memcpy(m, data, n);
+    if (!g_save_copy || g_save_size != n) {
+        free(g_save_copy);
+        g_save_copy = malloc(n);
+        if (!g_save_copy) return 0;
+        g_save_size = n;
+    }
+    memcpy(g_save_copy, data, n);
+    return 1;
+}
+
+/* the save RAM counts as changed: the next px_core_save writes it */
+void px_core_save_dirty(void)
+{
+    if (g_save_copy && g_save_size) g_save_copy[0] ^= 0xFF;
+}
+
+const char *px_core_save_path(void) { return g_cfg.save_path; }
+
 /* ---- the core ---- */
 int px_core_load(const px_core_cfg *cfg)
 {
@@ -337,6 +376,31 @@ void px_core_unload(void)
 double px_core_fps(void) { return g_av.timing.fps > 1 ? g_av.timing.fps : 60.0; }
 int px_core_sample_rate(void) { return g_av.timing.sample_rate > 1000 ? (int)(g_av.timing.sample_rate + 0.5) : 48000; }
 const struct retro_netpacket_callback *px_core_netpacket(void) { return g_np; }
+
+/* Optional: a core's real-time cable guest pacer and its link lifecycle hooks (gpSP's serial cable and modes).
+ * Cores without them resolve to no pacer, 0 (not in use) and 1 (changeable). */
+extern long long pixelado_core_link_frame_us(void) __attribute__((weak));
+extern int pixelado_core_link_child(void) __attribute__((weak));
+extern int pixelado_core_link_in_use(void) __attribute__((weak));
+extern int pixelado_core_link_can_change(void) __attribute__((weak));
+long long px_core_link_frame_us(void)
+{
+    return pixelado_core_link_frame_us ? pixelado_core_link_frame_us() : 0;
+}
+int px_core_link_child(void)
+{
+    return pixelado_core_link_child ? pixelado_core_link_child() : 0;
+}
+/* Optional (autodiscovery and link lifecycle): whether the game is using its link, and whether the port may
+ * be plugged or unplugged right now. */
+int px_core_link_in_use(void)
+{
+    return pixelado_core_link_in_use ? pixelado_core_link_in_use() : 0;
+}
+int px_core_link_can_change(void)
+{
+    return pixelado_core_link_can_change ? pixelado_core_link_can_change() : 1;
+}
 const char *px_core_name(void) { return g_info.library_name ? g_info.library_name : "?"; }
 const char *px_core_version(void) { return g_info.library_version ? g_info.library_version : "?"; }
 

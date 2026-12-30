@@ -1,7 +1,7 @@
 # pixelado-retro: the frontend, built into one program with one libretro core (a static archive).
 #   make SYS=gba NAME=gpsp CORE_LIB=/path/to/gpsp_libretro.a VERSION=0.1.0   # -> build/pixelado-core-gpsp
 #   make fake                                                          # the frontend with tests/fake_core.c
-#   make test                                                          # the link's loopback test (two processes)
+#   make test                                                          # the link's loopback test (two processes) and the rest (including the linked audio trace)
 # SYS is the system (ds, gba, snes: it names the settings file and the Party's room); NAME is the
 # core's own name (the program it builds: pixelado-core-<name>).
 # On Linux the handheld's parts (KMS, ALSA, evdev) are in by default; elsewhere (a Mac) only the null ones:
@@ -31,7 +31,8 @@ endif
 # the core's px_link_mode (--link-query): src/link_<sys>.c, when there is one for the system (gba: gpSP's answer)
 LINK_SRC := $(wildcard src/link_$(SYS).c)
 SRC := src/main.c src/core.c src/video.c src/audio.c src/input.c src/link.c src/card.c src/system.c src/log.c \
-       ../common/src/line.c ../common/src/fdq.c ../common/src/partyctl.c ../common/src/roomctl.c ../common/src/hud.c ../common/src/toast.c \
+       ../common/src/line.c ../common/src/fdq.c ../common/src/partyctl.c ../common/src/roomctl.c ../common/src/hud.c ../common/src/toast.c ../common/src/panel.c \
+       src/states.c src/autolink.c \
        $(LINK_SRC)
 HDR := $(wildcard src/*.h include/*.h ../common/include/pixelado/*.h)
 # (CFLAGS and LDFLAGS are the caller's, added after ours)
@@ -41,6 +42,10 @@ PXFLAGS = $(OPT) -std=c99 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -D_DARWIN_
           -DPX_SYS='"$(SYS)"' -DPX_CORE='"$(PX_CORE)"' -DPX_VERSION='"$(VERSION)"' -DPX_DEFAULT_OPTIONS='"$(DEFAULT_OPTIONS)"' \
           -ffile-prefix-map=$(CURDIR)/=retro/ -ffile-prefix-map=$(abspath $(CURDIR)/..)/=
 LDFLAGS ?=
+ifeq ($(UNAME),Darwin)
+# (a Mac, for the tests: the optional hooks of a core, declared weak, resolve to none at run time as on Linux)
+LDFLAGS += -Wl,-undefined,dynamic_lookup
+endif
 LIBS := -lm -lpthread
 ifeq ($(KMS),1)
 DRM_CFLAGS ?= $(shell pkg-config --cflags libdrm 2>/dev/null)
@@ -79,13 +84,31 @@ $(OUT)/pixelado-core-fake: $(SRC) $(HDR) tests/fake_core.c
 	@mkdir -p $(OUT)
 	$(CC) $(PXFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) tests/fake_core.c $(LIBS)
 
-test: $(OUT)/pixelado-core-fake
+test: $(OUT)/pixelado-core-fake $(OUT)/audio_test $(OUT)/states_test $(OUT)/autolink_test
 	sh tests/loopback.sh $(OUT)/pixelado-core-fake
 	sh tests/scale.sh $(OUT)/pixelado-core-fake
 	sh tests/toast.sh $(OUT)/pixelado-core-fake
+	sh tests/panel.sh $(OUT)/pixelado-core-fake
 	sh tests/pace.sh $(OUT)/pixelado-core-fake
 	sh tests/link_query.sh $(OUT)/pixelado-core-fake
 	sh tests/ff.sh $(OUT)/pixelado-core-fake
+	python3 tests/pixels.py $(OUT)/pixelado-core-fake
+	$(OUT)/audio_test
+	$(OUT)/states_test
+	$(OUT)/autolink_test
+	sh tests/auto.sh $(OUT)/pixelado-core-fake
+
+$(OUT)/states_test: src/states.c tests/states_test.c $(HDR)
+	@mkdir -p $(OUT)
+	$(CC) $(PXFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ src/states.c tests/states_test.c $(LIBS)
+
+$(OUT)/autolink_test: src/autolink.c tests/autolink_test.c $(HDR)
+	@mkdir -p $(OUT)
+	$(CC) $(PXFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ src/autolink.c tests/autolink_test.c $(LIBS)
+
+$(OUT)/audio_test: src/audio.c src/log.c tests/audio_test.c $(HDR)
+	@mkdir -p $(OUT)
+	$(CC) $(PXFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ src/audio.c src/log.c tests/audio_test.c $(LIBS)
 
 clean:
 	rm -rf $(OUT)

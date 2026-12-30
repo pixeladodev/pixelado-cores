@@ -39,19 +39,21 @@ enum { RC_QUIT = 0, RC_ERROR = 2, RC_END = 10, RC_NO_SESSION = 11, RC_SESSION_LO
 static volatile sig_atomic_t g_stop;
 static int g_fps_on, g_fps, g_fps10 = -1, g_hud_on, cli_hud;
 
-/* --stats (or --set stats=on): one line a second of the frame loop (PARTY-042): the core's run, the video's frame, the
- * sleep to the next frame, the frames that ended after their deadline, and the CPU clock and governor (policy0). Times
- * are a mean and a max in ms. Off by default: a few clock reads a frame and nothing else. */
+/* --stats (or --set stats=on): one line a second of the frame loop (PARTY-042): the core's run, the presenter's
+ * present of the video (rendered on its thread), the loop's own video call (the copy and the handover), the sleep to
+ * the next frame, the frames that ended after their deadline, and the CPU clock and governor (policy0). Times are a
+ * mean and a max in ms. Off by default: a few clock reads a frame and nothing else. */
 static struct {
     int on, n, late;
-    long long core_sum, core_max, video_sum, video_max, sleep_sum, sleep_max;
+    unsigned long long samples;
+    long long core_sum, core_max, loop_sum, loop_max, sleep_sum, sleep_max;
 } g_st;
 static void st_add(long long *sum, long long *max, long long us)
 {
     *sum += us;
     if (us > *max) *max = us;
 }
-static void st_line(void)
+static void st_line(long long dt_ms)
 {
     char gov[64] = "?";
     long khz = -1;
@@ -69,15 +71,25 @@ static void st_line(void)
     }
     {
         const double n = g_st.n > 0 ? (double)g_st.n : 1.0;
-        px_log("[stats] 1 s: %d frames, %d late | core %.2f/%.2f ms | video %.2f/%.2f ms | sleep %.2f/%.2f ms | cpu %s %ld kHz",
-               g_st.n, g_st.late,
+        long long psum = 0, pmax = 0;
+        px_audio_stats as;
+        px_video_stats_take(&psum, &pmax);
+        px_audio_stats_take(&as);
+        const long long samples_s = dt_ms > 0 ? (long long)((g_st.samples * 1000 + (unsigned long long)dt_ms / 2) /
+                                                             (unsigned long long)dt_ms) : 0;
+        px_log("[stats] 1 s: %d frames, %d late | samples %lld/s | core %.2f/%.2f ms | video %.2f/%.2f ms | loop %.2f/%.2f ms | audio %lu underruns, %lu shortened, fill %d/%d/%d ms | sleep %.2f/%.2f ms | cpu %s %ld kHz",
+               g_st.n, g_st.late, samples_s,
                g_st.core_sum / n / 1000.0, g_st.core_max / 1000.0,
-               g_st.video_sum / n / 1000.0, g_st.video_max / 1000.0,
+               psum / n / 1000.0, pmax / 1000.0,
+               g_st.loop_sum / n / 1000.0, g_st.loop_max / 1000.0,
+               as.underruns, as.shortened, as.fill_min_ms, as.fill_avg_ms, as.fill_max_ms,
                g_st.sleep_sum / n / 1000.0, g_st.sleep_max / 1000.0,
                gov, khz);
     }
     g_st.n = g_st.late = 0;
-    g_st.core_sum = g_st.core_max = g_st.video_sum = g_st.video_max = g_st.sleep_sum = g_st.sleep_max = 0;
+    g_st.samples = 0;
+    g_st.core_sum = g_st.core_max = g_st.sleep_sum = g_st.sleep_max = 0;
+    g_st.loop_sum = g_st.loop_max = 0;
 }
 static long long g_frame;
 static char g_title[128], g_nick[64];
@@ -86,23 +98,37 @@ static px_card g_card_shown;
 static int g_card_valid;
 static char g_pause_line[64];
 static int g_paused_ui;
+static int g_own_pause_ui;   /* our own pause without Party is up (own_pause): the card shows, not Party's picture */
+static unsigned long g_panel_seen;   /* Party's picture's change counter at the last card_update (main loop) */
+static int g_party_was_up;
+/* Party's first picture is on its way: the second panel stays plain, not our card, until it lands or this time passes
+ * (an older Party sends none). 0: not waiting */
+#define PANEL_WAIT_MS 3000
+static long long g_panel_wait_until;
+static unsigned long g_panel_wait_seen;   /* the change counter when the wait began: any change ends it */
 static int g_live;   /* the live menu: Party has the screen while the game keeps running (PA-GAME-016) */
+static int g_was_using;   /* px_link_using() last frame (the LINK line to Party goes on its changes) */
+static int g_audio_linked;   /* the link session owns the pace and the audio rate control */
 static int g_ff_on;  /* fast-forward: two core runs a loop, the last one's picture, the sound halved */
 static int16_t *g_ffbuf;
 static size_t g_ffcap, g_ffn;
 static const char *const FF_NAMES[] = {"none", "l2", "r2", "l3", "r3"};
 
-/* an active room session: the room's host/guest link is up (a solo game keeps the paused menu) */
-static int session_active(void)
+/* an active session for the link rules (live menu, no fast-forward): in a room, its host/guest link up; in
+ * autodiscovery, px_link_using() (plugged, with a peer, and the game using it -- PA-EMU-026) */
+static int session_active(void) { return px_link_using(); }
+
+/* the game is using its autodiscovery link right now (peer present and the core on it), plugged or not:
+ * a fast-forward already on (which unplugged us by AWAY) ends here first, as PA-EMU-026 asks */
+static int link_in_use_now(void)
 {
-    const int st = px_link_state();
-    return g_role != 0 && (st == PX_LINK_LISTENING || st == PX_LINK_CONNECTED);
+    return px_link_is_auto() && px_link_peers() > 1 && px_core_link_in_use();
 }
 
 /* fast-forward is not for a room: the others would run at another speed (a link, or the room's socket) */
 static int ff_blocked(const char *room_ctl)
 {
-    return g_role != 0 || (room_ctl && *room_ctl) || session_active();
+    return g_role != 0 || (room_ctl && *room_ctl) || session_active() || link_in_use_now();
 }
 
 static void ff_set(int on)
@@ -147,6 +173,10 @@ static void usage(void)
             "  --room-players N        the most players (host, 2-4)\n"
             "  --player N              this player's seat (0 the host)\n"
             "  --nickname NAME         shown to the others\n"
+            "  --link auto             autodiscovery, no room (PA-EMU-026)\n"
+            "  --link-key K            the compatibility key (with --link auto)\n"
+            "  --link-players N        the most players by autodiscovery (2-4)\n"
+            "  --link-name NAME        our name in the beacon (default: --nickname)\n"
             "  --party-fd FD           Pixelado Party's channel (PIXELADO_PARTY_FD)\n"
             "  --room-ctl SOCK         the room's socket (PIXELADO_ROOM_CTL)\n"
             "  --room-game GID         the room's game id (PIXELADO_ROOM_GAME)\n"
@@ -159,11 +189,11 @@ static void usage(void)
             "  --scale fit|integer|stretch  the game's size: the largest that keeps its aspect ratio (default), whole numbers, or the whole panel\n"
             "  --screen top|bottom     the game's panel (top); the card on the other\n"
 #ifdef PX_HAVE_FBDEV
-            "  --video fbdev|kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
+            "  --video fbdev|kms|null  --null-size WxH (the null panels' size, tests)  --null-panels N (tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
 #else
-            "  --video kms|null  --null-size WxH (the null panels' size, tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
+            "  --video kms|null  --null-size WxH (the null panels' size, tests)  --null-panels N (tests)  --audio alsa|null  --input evdev|none|script:FILE\n"
 #endif
-            "  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --test-present-ms N  --log FILE  --fps  --hud  --stats\n"
+            "  --frames N  --dump-frame N:FILE.ppm  --dump-second-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --test-present-ms N  --log FILE  --fps  --hud  --stats\n"
             "  --link-query CODE [CODE ...]  first argument only: the link mode of each game code, on stdout (up to 256), no game\n");
 }
 
@@ -199,12 +229,58 @@ static int link_query(int n, char **codes)
 }
 
 /* ---- the card ---- */
+/* the link's state for Party's second panel (PA-GAME-031): LINKST once per change, from the state and peers
+ * card_update reads; only when the game has a link (a room, or autodiscovery). The channel dedupes repeats. */
+static int g_linkst_on;   /* a non-off LINKST went out (so the way back to off says so once) */
+static void linkst_track(void)
+{
+    const char *s;
+    switch (px_link_state()) {
+    case PX_LINK_CONNECTING: s = "connecting"; break;
+    case PX_LINK_LISTENING: s = "waiting"; break;
+    case PX_LINK_CONNECTED: s = "linked"; break;
+    case PX_LINK_LOST: s = "lost"; break;
+    case PX_LINK_FAILED: s = "failed"; break;
+    default:   /* (off: say so once if a linked-ish state went out before, e.g. an auto session that stopped) */
+        if (g_linkst_on) {
+            g_linkst_on = 0;
+            px_party_send_linkst("off", 0);
+        }
+        return;
+    }
+    if (!g_role && !px_link_is_auto()) return;
+    g_linkst_on = 1;
+    px_party_send_linkst(s, px_link_peers());
+}
+
 static void card_update(void)
 {
     px_card k;
     px_canvas *c = px_video_card();
     const int st = px_link_state(), n = px_link_peers();
+    /* Party's picture or our card (PA-GAME-031): the picture shows while the channel is up and Party has given
+     * us the screen to it -- not before the first picture, not after PANEL_CLEAR or a closed channel (the
+     * channel takes the picture away then), not with no Party, and not while our own pause without Party is up.
+     * After SCREEN give (the repaint) the last picture is up again: card_update runs there (h_repaint) with the
+     * channel up and no own pause. (px_party_up first: it is what notices a closed channel.) */
+    const int up = px_party_up();
+    const int want_pic = up && !g_own_pause_ui && pxpanel_has(px_party_panel());
+    const int plain = up && !want_pic && !g_own_pause_ui && g_panel_wait_until && px_now_ms() < g_panel_wait_until
+                      && pxpanel_changes(px_party_panel()) == g_panel_wait_seen;
+    if (!plain) g_panel_wait_until = 0;   /* (once: after a PANEL_CLEAR the card shows at once) */
+    px_video_panel_show(want_pic);
+    g_panel_seen = pxpanel_changes(px_party_panel());
+    linkst_track();
     memset(&k, 0, sizeof k);
+    if (plain) {
+        k.plain = 1;
+        if (g_card_valid && g_card_shown.plain) return;
+        g_card_shown = k;
+        g_card_valid = 1;
+        px_card_draw(c, &k);
+        px_video_card_commit();
+        return;
+    }
     snprintf(k.title, sizeof k.title, "%s", g_title);
     if (g_role == 0) snprintf(k.line[0], sizeof k.line[0], "PLAYING ALONE");
     else snprintf(k.line[0], sizeof k.line[0], "PLAYER %d%s%s%s", g_player + 1, g_role == 1 ? " - HOST" : "",
@@ -233,12 +309,24 @@ static void card_update(void)
         k.line_col[2] = PX_ACCENT;
     }
     snprintf(k.foot, sizeof k.foot, "%s", g_paused_ui ? "A: RESUME   F+START: QUIT" : "F: MENU   F+START: QUIT");
-    k.fps = g_fps_on && !g_hud_on ? g_fps : -1;   /* (Pixelado's HUD replaces the counter) */
+    /* (the counter stops while Party's picture is up: Pixelado's HUD is on the game's panel) */
+    k.fps = g_fps_on && !g_hud_on && !want_pic ? g_fps : -1;
     if (g_card_valid && !memcmp(&k, &g_card_shown, sizeof k)) return;
     g_card_shown = k;
     g_card_valid = 1;
-    px_card_draw(c, &k);
-    px_video_card_commit();
+    px_card_draw(c, &k);   /* (the canvas is kept fresh either way: it is what shows when the picture goes) */
+    if (!want_pic) px_video_card_commit();   /* (with the picture up the presenter owns the second panel) */
+}
+
+/* the audio follows the link session: linked while a host or guest has the session, solo when it ends */
+static void audio_link_track(void)
+{
+    const int st = px_link_state();
+    const int on = px_link_is_auto() ? px_link_using()
+                                     : g_role != 0 && st != PX_LINK_OFF && st != PX_LINK_FAILED && st != PX_LINK_LOST;
+    if (on == g_audio_linked) return;
+    g_audio_linked = on;
+    px_audio_linked(on);
 }
 
 /* ---- the room's link state, said to the room once per change ---- */
@@ -246,6 +334,8 @@ static int g_said_state = -1;
 static void room_track(void)
 {
     const int st = px_link_state();
+    if (px_link_is_auto()) { audio_link_track(); return; }   /* (autodiscovery is no room's session) */
+    audio_link_track();
     if (st == g_said_state) return;
     if (st == PX_LINK_LISTENING && g_said_state < 0) px_room_session("listening", NULL);
     else if (st == PX_LINK_CONNECTED && g_role == 2) px_room_session("connected", NULL);
@@ -306,19 +396,23 @@ static void h_opt_set(void *c, const char *k, int v)
     else if (!strcmp(k, "screen.scale")) scale_apply(v == PX_SCALE_INTEGER || v == PX_SCALE_STRETCH ? v : PX_SCALE_FIT, 1);
 }
 static int h_hud_get(void *c) { (void)c; return g_hud_on; }
+/* Party's save states (PA-GAME-029): online = a link session with a peer; refused by states.c when online */
+static int h_online_get(void *c) { (void)c; return px_states_on() ? (px_link_is_auto() ? px_link_using() : px_link_peers() > 1) : -1; }
+static int h_state_save(void *c, int slot, const char **why) { int w = px_states_save(slot, NULL); *why = px_states_why_name(w); (void)c; return w == PX_STATES_OK; }
+static int h_state_load(void *c, int slot, const char **why) { int w = px_states_load(slot, NULL); *why = px_states_why_name(w); (void)c; return w == PX_STATES_OK; }
 static int h_tick(void *c, int *v, int *b) { (void)c; return px_sys_opts_tick(v, b); }
 static void h_opts_close(void *c) { (void)c; px_sys_brightness_save(); }
 static void h_sound(void *c, int id) { (void)c; px_sys_sound(id); }
 static void h_quit(void *c) { (void)c; }
 static int h_held(void *c) { (void)c; return px_input_menu_held_ms(); }
 static int h_stopping(void *c) { (void)c; return g_stop || px_room_poll(); }
-static void h_idle(void *c) { (void)c; px_link_service(0); room_track(); }
+static void h_idle(void *c) { (void)c; px_link_service(0); px_autolink_service(); room_track(); }
 static int h_lan(void *c, char *o, size_t cap) { (void)c; return px_link_lan_lines(o, cap); }
 static void h_log(void *c, const char *l) { (void)c; px_log("%s", l); }
 
 static px_party_host g_host = {NULL, h_drop, h_take, h_size, h_grab, h_repaint, h_hold, h_others, h_opts_open,
                                h_opt_set, h_tick, h_opts_close, h_sound, h_quit, h_held, h_stopping, h_idle, h_lan,
-                               NULL, h_log, h_hud_get};
+                               NULL, h_log, h_hud_get, h_online_get, h_state_save, h_state_load};
 
 static void sleep_ms(int ms)
 {
@@ -335,10 +429,12 @@ static int own_pause(int held)
     const long long t0 = px_now_ms();
     char names[256];
     int was_held = -1;
+    g_own_pause_ui = 1;   /* (our card shows here, not Party's picture) */
     for (;;) {
         int n;
         if (g_stop || px_room_poll()) return 1;
         px_link_service(0);
+        px_autolink_service();   /* (the away goes out and the unplug lands while we pause) */
         room_track();
         px_input_poll(-1);
         if (px_input_quit()) return 1;
@@ -379,6 +475,8 @@ static int pause_group(int ours)
     int quit = 0;
     char names[256];
     if (ours) px_link_hold(1);
+    if (ours) px_autolink_set_away(1);   /* (autodiscovery: our pause unplugs both; in a room, no-op) */
+    px_autolink_service();               /* (the AWAY goes out now; the pause loops above keep servicing) */
     px_audio_pause(1);
     px_log("[pause] %s (frame %lld)", ours ? "our menu" : "the others' menu", g_frame);
     if (px_link_holders(names, sizeof names) || ours) {
@@ -396,7 +494,9 @@ static int pause_group(int ours)
         else if (r != PX_PARTY_DONE) quit = own_pause(ours);   /* FALLBACK (our hold kept), UNAVAILABLE */
     } else
         quit = own_pause(ours);
+    g_own_pause_ui = 0;
     if (!quit) px_link_hold(0);
+    if (ours) px_autolink_set_away(0);
     g_pause_line[0] = 0;
     g_paused_ui = 0;
     card_update();
@@ -432,19 +532,22 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--link-query")) return link_query(argc - 2, argv + 2);
     const char *rom = NULL, *save_dir = NULL, *save_name = NULL, *system_dir = NULL, *title = NULL;
-    const char *video = NULL, *audio = NULL, *input = NULL, *logf = NULL, *addr = NULL, *dump = NULL;
+    const char *video = NULL, *audio = NULL, *input = NULL, *logf = NULL, *addr = NULL, *dump = NULL, *dump2 = NULL;
     const char *party_fd = getenv("PIXELADO_PARTY_FD"), *room_ctl = getenv("PIXELADO_ROOM_CTL");
+    const char *auto_key = "", *auto_name = NULL;
+    int auto_link = 0, auto_players = 2;
+    char auto_mode[24] = "none", proto_buf[96];
     const char *gid = getenv("PIXELADO_ROOM_GAME"), *top = getenv("PIXELADO_CORE_TOP");
     const char *opts[32];
     char defopts[256], save_path[1024];
     int nopts = 0, port = 7067, players = 2, screen = 0, unpaced = 0, rc = RC_QUIT, i;
-    long long frames = -1, dump_at = -1;
+    long long frames = -1, dump_at = -1, dump2_at = -1;
     px_core_cfg cc;
     px_video_cfg vc;
     px_link_cfg lc;
     double fps;
-    long long next, fps_t0;
-    int fps_n = 0, cli_scale = -1, null_w = 0, null_h = 0, test_present = 0;
+    long long next, fps_t0, link_target = 0;
+    int fps_n = 0, cli_scale = -1, null_w = 0, null_h = 0, null_panels = 0, test_present = 0;
 
 #ifdef PX_MUOS
     /* muOS: ALSA's default PCM is PipeWire's plugin, whose socket lives in /run */
@@ -477,6 +580,10 @@ int main(int argc, char **argv)
         else if (TAKE("--room-players")) players = atoi(v);
         else if (TAKE("--player")) g_player = atoi(v);
         else if (TAKE("--nickname")) snprintf(g_nick, sizeof g_nick, "%s", v);
+        else if (TAKE("--link")) auto_link = !strcmp(v, "auto");
+        else if (TAKE("--link-key")) auto_key = v;
+        else if (TAKE("--link-players")) auto_players = atoi(v);
+        else if (TAKE("--link-name")) auto_name = v;
         else if (TAKE("--party-fd")) party_fd = v;
         else if (TAKE("--room-ctl")) room_ctl = v;
         else if (TAKE("--room-game")) gid = v;
@@ -486,6 +593,7 @@ int main(int argc, char **argv)
         else if (TAKE("--option")) { if (nopts < 32) opts[nopts++] = v; }
         else if (TAKE("--title")) title = v;
         else if (TAKE("--null-size")) { null_w = atoi(v); null_h = strchr(v, 'x') ? atoi(strchr(v, 'x') + 1) : 0; }
+        else if (TAKE("--null-panels")) null_panels = atoi(v);
         else if (TAKE("--scale")) { cli_scale = scale_parse(v); }
         else if (TAKE("--screen")) screen = !strcmp(v, "bottom");
         else if (TAKE("--top")) top = v;
@@ -494,6 +602,7 @@ int main(int argc, char **argv)
         else if (TAKE("--input")) input = v;
         else if (TAKE("--frames")) frames = atoll(v);
         else if (TAKE("--dump-frame")) { dump_at = atoll(v); dump = strchr(v, ':') ? strchr(v, ':') + 1 : NULL; }
+        else if (TAKE("--dump-second-frame")) { dump2_at = atoll(v); dump2 = strchr(v, ':') ? strchr(v, ':') + 1 : NULL; }
         else if (TAKE("--log")) logf = v;
         else if (TAKE("--test-pause-ms")) g_test_pause_ms = atoi(v);
         else if (TAKE("--test-present-ms")) test_present = atoi(v);
@@ -522,8 +631,15 @@ int main(int argc, char **argv)
     if (g_role == 2 && (!addr || !*addr)) { fprintf(stderr, "--room join needs --room-addr\n"); return RC_ERROR; }
     if (g_role == 1) g_player = 0;
     if (players < 2) players = 2;
+    if (auto_link && g_role != 0) {   /* (autodiscovery is only without a room) */
+        fprintf(stderr, "--link auto ignored with --room\n");
+        auto_link = 0;
+    }
+    if (auto_players < 2) auto_players = 2;
+    if (auto_players > 4) auto_players = 4;
 
     px_log_open(logf);
+    px_video_stats(g_st.on);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -571,6 +687,7 @@ int main(int argc, char **argv)
     vc.game_panel = screen;
     vc.null_w = null_w;
     vc.null_h = null_h;
+    vc.null_panels = null_panels;
     vc.test_present_ms = test_present;
     {   /* the scale: the core's saved setting (default fit), the command line over it */
         char sv[16];
@@ -596,13 +713,25 @@ int main(int argc, char **argv)
         px_video_close();
         return RC_ERROR;
     }
-    px_audio_open(audio, px_core_sample_rate());
+    g_audio_linked = g_role != 0;   /* (the role is known now; a later session change reopens it in room_track) */
+    px_audio_open(audio, px_core_sample_rate(), g_audio_linked);
     fps = px_core_fps();
 
+    {   /* (Party's second panel, PA-GAME-031: offered only where there is one -- KMS with two panels, or null
+         * pretending two; never fbdev/muOS or one panel. HELLO then carries caps=panel-image and PANEL) */
+        int pw = 0, ph = 0;
+        if (px_video_second_panel(&pw, &ph)) px_party_set_panel(1, pw, ph);
+    }
     if (party_fd && *party_fd) {
-        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen,live-menu,toast-image", g_title, 0, gid))
+        if (px_states_on()) px_party_set_states(1, (int)px_states_version());   /* (HELLO: caps=states, statever) */
+        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen,live-menu,toast-image", g_title, 0, gid)) {
+            int pw = 0, ph = 0;
             px_log("[party] on Party's channel (fd %s)", party_fd);
-        else
+            if (px_video_second_panel(&pw, &ph)) {
+                g_panel_wait_until = px_now_ms() + PANEL_WAIT_MS;
+                g_panel_wait_seen = pxpanel_changes(px_party_panel());
+            }
+        } else
             px_log("[party] fd %s is no channel: our own pause", party_fd);
     }
 
@@ -616,8 +745,30 @@ int main(int argc, char **argv)
     lc.retry_s = 15;
     {
         const struct retro_netpacket_callback *np = px_core_netpacket();
-        lc.proto = np && np->protocol_version ? np->protocol_version : px_core_version();
+        snprintf(proto_buf, sizeof proto_buf, "%s", np && np->protocol_version ? np->protocol_version : px_core_version());
+        lc.proto = proto_buf;
         if (g_role) px_link_start(&lc, np);
+    }
+    if (auto_link) {   /* (autodiscovery: beacon now, the link itself when the pick says so) */
+        FILE *rf = fopen(rom, "rb");
+        char code[8] = "";
+        if (rf) {
+            if (fseek(rf, 0xAC, SEEK_SET) == 0 && fread(code, 1, 4, rf) == 4) code[4] = 0;
+            fclose(rf);
+        }
+        snprintf(auto_mode, sizeof auto_mode, "%s", code[0] ? px_link_mode(code) : "none");
+        {
+            px_auto_cfg ac;
+            memset(&ac, 0, sizeof ac);
+            ac.key = auto_key;
+            ac.mode = auto_mode;
+            ac.ver = px_core_version();
+            ac.proto = proto_buf;
+            ac.name = auto_name ? auto_name : g_nick;
+            ac.max_players = auto_players;
+            ac.netpacket = px_core_netpacket();
+            px_autolink_start(&ac);
+        }
     }
     card_update();
 
@@ -627,6 +778,7 @@ int main(int argc, char **argv)
         if (px_room_poll()) break;
         px_input_poll(-1);
         if (px_input_quit()) { g_stop = 1; break; }
+        if (px_party_up()) px_party_poll(&g_host);   /* (Party's picture of the second panel, while it connects) */
         card_update();
         sleep_ms(20);
     }
@@ -645,6 +797,16 @@ int main(int argc, char **argv)
         int menu, others;
         char names[256];
         px_link_service(1);
+        px_autolink_service();
+        {
+            const int using = px_link_is_auto() && px_link_using();   /* (LINK is autodiscovery's; a room's is LINKST) */
+            if (using != g_was_using) {
+                g_was_using = using;
+                px_party_send_link(using, using ? px_autolink_peer_name() : "");
+                if (using) px_log("[autolink] using: on (%s)", px_autolink_peer_name());
+                else px_log("[autolink] using: off");
+            }
+        }
         room_track();
         if (px_room_poll()) { rc = RC_END; break; }
         if (g_live) {
@@ -677,6 +839,15 @@ int main(int argc, char **argv)
         } else if (px_party_up()) {
             px_party_poll(&g_host);   /* (the channel read every frame; nothing waits to be read) */
         }
+        if (!g_live) {
+            /* Party's picture changed (or the channel went: the card is back): the second panel follows now */
+            const int up = px_party_up();
+            if (g_party_was_up && !up) { g_card_valid = 0; card_update(); }
+            g_party_was_up = up;
+            if (pxpanel_changes(px_party_panel()) != g_panel_seen ||
+                (g_panel_wait_until && px_now_ms() >= g_panel_wait_until)) card_update();
+        }
+        linkst_track();   /* (once per change; also from card_update, which reads the same state) */
         px_input_poll(g_frame);
         if (px_input_quit()) { rc = RC_QUIT; break; }
         if (frames >= 0 && g_frame >= frames) break;
@@ -704,6 +875,7 @@ int main(int argc, char **argv)
             else if (!ff_blocked(room_ctl)) ff_set(1);
         }
         if (g_ff_on && ff_blocked(room_ctl)) ff_set(0);
+        px_autolink_set_away(g_ff_on);   /* (fast-forwarding also unplugs both, PA-EMU-026) */
         {
             /* one core run, or two with fast-forward: the first one's picture is not shown, the sound of both runs is
              * halved to one buffer's length (ff_add), so the pace stays one period a loop */
@@ -732,32 +904,43 @@ int main(int argc, char **argv)
                     if (f) {
                         const long long tv = g_st.on ? px_now_us() : 0;
                         px_video_frame(f, w, h, pitch);
-                        if (g_st.on) st_add(&g_st.video_sum, &g_st.video_max, px_now_us() - tv);
+                        if (g_st.on) st_add(&g_st.loop_sum, &g_st.loop_max, px_now_us() - tv);
                     }
                 }
-                if (s && n) px_audio_write(s, n);
+                if (s && n) {
+                    px_audio_write(s, n);
+                    g_st.samples += n;
+                }
             }
         }
         if (dump && g_frame == dump_at) {
             px_video_dump_ppm(dump);
             px_log("[test] frame %lld dumped to %s", g_frame, dump);
         }
+        if (dump2 && g_frame == dump2_at) {
+            px_video_dump_second_ppm(dump2);
+            px_log("[test] frame %lld second panel dumped to %s", g_frame, dump2);
+        }
         px_core_save(0);
-        if (px_now_ms() - fps_t0 >= 1000) {
-            g_fps10 = (int)(fps_n * 10000 / (px_now_ms() - fps_t0));
-            px_video_hud_fps(g_fps10);
-            g_fps = g_fps10 / 10;
-            fps_n = 0;
-            fps_t0 = px_now_ms();
-            st_line();
-            if (g_fps_on) card_update();
-            else if (g_role) card_update();   /* (the link's state) */
+        {
+            const long long now_ms = px_now_ms();
+            if (now_ms - fps_t0 >= 1000) {
+                const long long dt_ms = now_ms - fps_t0;
+                g_fps10 = (int)(fps_n * 10000 / dt_ms);
+                px_video_hud_fps(g_fps10);
+                g_fps = g_fps10 / 10;
+                fps_n = 0;
+                fps_t0 = now_ms;
+                st_line(dt_ms);
+                if (g_fps_on) card_update();
+                else if (g_role) card_update();   /* (the link's state) */
+            }
         }
         /* the pace: the core's own rate (the GBA's 59.73 Hz), nudged by at most 0.5% to keep the sound buffer
          * near 40 ms (the panels' 60 Hz shows a frame twice every ~4 s: no tear, no drop) */
         if (!unpaced) {
             double period = 1e6 / fps;
-            const int fill = px_audio_fill_ms();
+            const int fill = g_audio_linked ? -1 : px_audio_fill_ms();
             const long long now = px_now_us();
             if (fill >= 0) {
                 double adj = (fill - 40) / 40.0 * 0.005;
@@ -765,12 +948,47 @@ int main(int argc, char **argv)
                 if (adj < -0.005) adj = -0.005;
                 period *= 1.0 + adj;
             }
-            next += (long long)period;
+            if (g_role == 2 && px_core_link_child() && px_link_using()) {
+                /* a real-time cable guest runs its frame when the host starts its next one; wait for it,
+                 * polling the link so the host's next-frame tick lands as soon as it arrives. A target that
+                 * does not advance by half a frame belongs to the frame already scheduled (the host's tick
+                 * came late): ignore it, or the guest would run that frame twice. */
+                const long long when = px_core_link_frame_us();
+                const long long adv = (long long)(period / 2);
+                if (when > 0 && when > link_target + adv && when > now - 100000) {
+                    next = when;
+                    link_target = when;
+                } else {
+                    next += (long long)period;
+                    link_target = next;
+                }
+            } else
+                next += (long long)period;
             if (g_st.on && now > next) g_st.late++;   /* (the frame's work ended after its deadline) */
-            if (next < now - 100000) next = now;   /* (late by much: a stop, a sleep; started again from now) */
+            if (next < now - 100000) {   /* (late by much: a stop, a sleep; started again from now) */
+                next = now;
+                link_target = next;
+            }
             {
                 const long long t0 = g_st.on ? px_now_us() : 0;
-                sleep_until_us(next);
+                if (g_role == 2 && px_core_link_child() && px_link_using()) {
+                    for (;;) {
+                        long long now2 = px_now_us(), when;
+                        if (now2 >= next) break;
+                        now2 = (next - now2 > 500) ? now2 + 500 : next;
+                        sleep_until_us(now2);
+                        px_link_service(1);
+                        when = px_core_link_frame_us();
+                        {
+                            const long long adv = (long long)(period / 2);
+                            if (when > 0 && when > link_target + adv && when > px_now_us() - 100000) {
+                                next = when;
+                                link_target = when;
+                            }
+                        }
+                    }
+                } else
+                    sleep_until_us(next);
                 if (g_st.on) st_add(&g_st.sleep_sum, &g_st.sleep_max, px_now_us() - t0);
             }
             px_video_service();
@@ -778,6 +996,7 @@ int main(int argc, char **argv)
     }
 
     px_log("quitting (frame %lld, code %d)", g_frame, rc);
+    px_autolink_stop();   /* (the beacon socket closes with the process, not after it) */
     px_link_stop();
     px_core_unload();
     px_room_close(rc == RC_END ? "end" : rc == RC_QUIT ? "quit" : "error");

@@ -8,14 +8,14 @@ channel (`common/`). About 3,000 lines of C99.
 |---|---|
 | `src/main.c` | the options, the loop at the core's own rate, the pause (Party's menu or our own card), the live menu in a room session (the game goes on behind Party's menu), the exit codes |
 | `src/core.c` | the libretro host: environment, options (`SET_VARIABLES`), the save RAM in a `.srm` |
-| `src/video.c` | KMS: the game on one panel, scaled to fit, by a whole number or stretched, and centred, with the HUD and the toasts over it; the card on the other; fbdev (`PX_HAVE_FBDEV`, muOS): the same on `/dev/fb0`, double buffered with `FBIOPAN_DISPLAY` when the driver has the room; or `null` |
-| `src/audio.c` | ALSA `default` at the core's rate (BananaOS's or muOS's plug converts), non-blocking; or `null` |
+| `src/video.c` | KMS: the game on one panel, scaled to fit, by a whole number or stretched, and centred, with the HUD and the toasts over it; the card — or Party's picture for the second panel, put up by the presenter thread — on the other; fbdev (`PX_HAVE_FBDEV`, muOS): the same on `/dev/fb0`, double buffered with `FBIOPAN_DISPLAY` when the driver has the room; or `null` |
+| `src/audio.c` | ALSA `default` at the core's rate (BananaOS's or muOS's plug converts), non-blocking: 64 ms of buffer solo, 128 ms and a 64 ms target in a link session with the rate control on the samples; or `null`; `fake` is the tests' sink with a virtual clock |
 | `src/input.c` | evdev, mapped as BananaOS maps it (muOS-Keys under `PX_MUOS`); or a script (tests) |
 | `src/link.c` | libretro's netpacket interface over TCP between the handhelds, with the group's pause |
 | `src/card.c` | the card on the second panel, in a 5x7 pixel font |
 | `src/system.c` | the volume, brightness and menu sounds, for Party's menu (BananaOS: `banana/volume`, the two backlights; muOS under `PX_MUOS`: the ALSA mixer, dispdbg and muOS's brightness setting); the core's own settings file |
 | `include/libretro.h` | libretro's API header (MIT, the RetroArch team) |
-| `tests/` | a fake core, the link's loopback test, the Party and room test |
+| `tests/` | a fake core, the link's loopback test, the Party and room test, the pixel test (old and new output), and `audio_test.c` (the linked audio trace on the fake sink) |
 
 ## On the handhelds
 
@@ -30,10 +30,28 @@ channel (`common/`). About 3,000 lines of C99.
   value=integer|fit|stretch|0|1|2`; a number is the index, an unknown value is fit), and the choice is kept for the next game in `/data/pixelado-cores/<sys>.conf`
   (`PIXELADO_CORE_CONFIG`: the folder), per core.
   Three dumb buffers and page flips: the newest frame waits for the next flip. The other panel shows a card: the game,
-  the player, the link, the pause.
+  the player, the link, the pause. The presenter thread renders the newest frame, the HUD and the toasts into a cached
+  shadow and owns the three buffers, the page flips and their events, so the emu loop only copies the frame and goes
+  on (a frame not shown yet is dropped if the thread is behind). Each output row is built once in a cached line and
+  copied to every row that repeats it; the write-combined dumb buffer is never read back. While Party has the screen
+  the thread is dropped (it does no KMS ioctl until the screen is taken back); repaint is the thread's full modeset.
+  The other panel's card copy, the scale and frame-size changes, grabs/dumps and close wait for the presenter to be
+  idle.
 - **Pace:** the core's own rate (the GBA's 59.7275 Hz), each frame on an absolute deadline, nudged by at most 0.5%
-  to keep the sound buffer near 40 ms; the 60 Hz panels show a frame twice every ~4 s.
-- **Sound:** ALSA `default` at the core's rate (the GBA core asks gpSP for 32768 Hz), stereo, 64 ms of buffer.
+  to keep the sound buffer near 40 ms; the 60 Hz panels show a frame twice every ~4 s. In a link session the pace is
+  the session's (the host's), and the sound follows it by resampling, not the frame period. A real-time cable guest
+  (gpSP's `serial_cable.c`) runs each frame when the host starts its next one, using the core's next-frame time and
+  ignoring a late tick that would repeat a frame already run. `--stats` reports the presenter's video time, the
+  loop's own video call, the audio counters and the sound samples per real second.
+- **Sound:** ALSA `default` at the core's rate (the GBA core asks gpSP for 32768 Hz), stereo. Solo it is today's
+  behaviour: 64 ms of buffer, a 40 ms target, ±0.5% frame-period nudge. In a link session (host listing or joined, a
+  guest connected or connecting) it is 128 ms of buffer with a 64 ms target, set at open if the role is known and
+  reopened quietly when a session starts or ends; each frame's sound is resampled by a ratio from the fill (linear
+  interpolation with the phase kept between frames), at most ±0.5% normally and up to ±2% when the fill is under
+  half or over 1.5× the target. An underrun prepares, prefills to the target with silence and fades the first 5 ms
+  in; a write that does not fit is shortened with a crossfade instead of cutting its tail. Counters of underruns,
+  shortened writes and the fill's min/avg/max are in each `--stats` line, and a link session logs
+  `[audio] session: N underruns, M shortened, fill A/B/C ms (min/avg/max)` when it ends.
 - **Buttons:** every pad and keyboard under `/dev/input`, read, never grabbed. A east and B south (Nintendo layout),
   X, Y, L, R, Start, Select, the d-pad, the hat and the left stick as the d-pad. F + Start quits; F alone, HOME, F2 or
   L3 open the menu when let go (and only if pressed while the game had the screen; not L3 when it is the fast-forward
@@ -53,6 +71,12 @@ channel (`common/`). About 3,000 lines of C99.
   On KMS it is a band across the top of the game picture; on fbdev, the panel's top-right corner.
 - **Toasts:** Party's floating notices (`TOAST_IMG`, `TOAST_CLEAR`) arrive as images, stack up to three and are drawn
   bottom-left over the picture (`common/README.md`).
+- **The second panel (PA-GAME-031):** with two panels (KMS, or null pretending two) the core offers `panel-image`:
+  after the HELLO it says `PANEL w= h=`, Party's `PANEL_IMG` pictures show on the other panel (copied there by the
+  presenter thread; `--dump-second-frame` dumps that panel, `--null-panels 1` pretends there is none) and
+  `PANEL_CLEAR`, a closed channel or our own pause without Party bring the card back (after `SCREEN give` the last
+  picture is up again). The card's FPS counter stops while a picture is up. The link's state goes to Party as
+  `LINKST` from `card_update` (`common/README.md`). fbdev/muOS has one panel and offers nothing.
 - **Saves:** the core's save RAM in `<save-dir>/<save-name>.srm`, RetroArch's format (the raw save), checked every
   2 s and written whole beside it then renamed over it; and at the end.
 
@@ -94,7 +118,7 @@ pixelado-core-<sys> [options] ROM
   --set party.fd=|room.ctl=|room.gid=|link.port=      (the DS core's spelling)
   --save-dir DIR  --save-name NAME  --system-dir DIR (the BIOS)  --option key=value (a core option)  --title TEXT
   --scale fit|integer|stretch  --set screen.scale=fit|integer|stretch|0|1|2  --screen top|bottom  --top CONNECTOR (BANANADS_TOP)  --video fbdev|kms|null  --audio alsa|null  --input evdev|none|script:F
-  --frames N  --dump-frame N:FILE.ppm  --unpaced  --test-pause-ms N  --log FILE  --fps  --hud  --stats
+  --frames N  --dump-frame N:FILE.ppm  --dump-second-frame N:FILE.ppm  --null-panels N (tests)  --unpaced  --test-pause-ms N  --log FILE  --fps  --hud  --stats
   --link-query CODE [CODE ...]   first argument only: the link mode of each game code, then exit (common/README.md)
 ```
 
@@ -105,6 +129,6 @@ pixelado-core-<sys> [options] ROM
 ```sh
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a VERSION=0.1.1   # cores/gba/gpsp/build/ does this for the handhelds
 make -C retro SYS=gba NAME=gpsp CORE_LIB=/path/libgpsp.a KMS=0 FBDEV=1 MUOS=1   # the muOS (H700) build
-make -C retro fake test                                           # the loopback, scale, toast, pace, --link-query and fast-forward tests with the fake core (a Mac too)
+make -C retro fake test                                           # the loopback, scale, toast, panel, pace, --link-query, fast-forward, pixel and linked-audio tests (a Mac too)
 python3 retro/tests/party_room.py retro/build/pixelado-core-fake  # two cores with a scripted Party and room
 ```

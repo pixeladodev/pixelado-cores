@@ -47,6 +47,13 @@ def flags_value(expr):
     return value
 
 
+CABLE = {  # retro/src/link_gba.c's real-time cable list: prefix -> consoles (only when gpSP has no mode above)
+    "A7K": 4, "AZL": 4, "AMK": 4, "AFZ": 4, "ASO": 4, "A2N": 4, "B3S": 4, "BSB": 4, "AKR": 4, "AYZ": 4,
+    "AE7": 4, "BE8": 4, "A88": 4, "AHU": 4, "AU2": 4,
+    "AZU": 2, "AXR": 2, "AFX": 2, "AGS": 2, "AGF": 2, "BDV": 2, "AZJ": 2, "AVS": 2,
+}
+
+
 def expect(code):
     if len(code) != 4:
         return "none"
@@ -54,11 +61,15 @@ def expect(code):
         value = flags_value(first[code])
         if value & SERIAL:
             m = value & SERIAL_MASK
-            return MODE_BITS.get(m, "none") if m else "none"
+            if m:
+                return MODE_BITS.get(m, "none")
+            # (a GBA Player entry: gpSP has no mode of its own, so the cable list below may still answer)
     if code[:3] in ("AXV", "AXP"):
         return "mul_poke"
     if code[:3] in ("BPE", "BPR", "BPG"):
         return "rfu"
+    if code[:3] in CABLE:
+        return "cable%d" % CABLE[code[:3]]
     return "none"
 
 
@@ -78,7 +89,9 @@ check("BPRX and AXPX are not in the table, so the family rule decides them",
       all(c not in first for c, _ in family))
 check("the plain codes checked are in the table without FLAGS_SERIAL: %s" % " ".join(plain_codes), len(plain_codes) == 3)
 
-cases = [(c, expect(c)) for c in serial_codes] + pokemon + family + [(c, "none") for c in plain_codes] + unknown
+cable = [("AZLE", "cable4"), ("A7KE", "cable4"), ("AMKE", "cable4"), ("AFZE", "cable4"), ("ASOP", "cable4"),
+         ("AFXE", "cable2"), ("AGSE", "cable2"), ("AGFE", "cable2"), ("BDVP", "cable2"), ("AZJP", "cable2")]
+cases = [(c, expect(c)) for c in serial_codes] + pokemon + family + cable + [(c, expect(c)) for c in plain_codes] + unknown
 cases += [(c, "none") for c in bad]
 
 def esc(s):

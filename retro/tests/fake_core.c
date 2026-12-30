@@ -5,6 +5,7 @@
 #include "libretro.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static retro_environment_t env;
@@ -18,6 +19,7 @@ static int16_t snd[1100 * 2];
 static uint8_t sram[8192];
 static unsigned frame, sent, received, from_mask, stops, last_rx, max_gap;
 static int a_was;   /* the A button as the core saw it (logs its changes: the live menu masks the game's input) */
+static int t_in_use, t_can_change = 1;   /* the autodiscovery hooks below: A held = using, B held = can't change */
 static int x_was;   /* the L2, R2, L3 and R3 bits as the core saw them (logs changes: the fast-forward button is not the game's) */
 static int my_id = -1;
 static retro_netpacket_send_t np_send;
@@ -75,7 +77,8 @@ void retro_get_system_info(struct retro_system_info *i)
 {
     memset(i, 0, sizeof *i);
     i->library_name = "fake";
-    i->library_version = "1";
+    i->library_version = getenv("FAKE_CORE_VERSION");   /* (tests: another core version) */
+    if (!i->library_version) i->library_version = "1";
     i->need_fullpath = true;
     i->valid_extensions = "bin";
 }
@@ -101,6 +104,8 @@ void retro_run(void)
         const int a = istate(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A) ? 1 : 0;
         if (logp && a != a_was) logp(RETRO_LOG_INFO, "fake: a=%d at %u\n", a, frame);
         a_was = a;
+        t_in_use = a;
+        t_can_change = !istate(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B);
         if (a) col = 0x07E0;
     }
     {
@@ -127,9 +132,26 @@ void retro_run(void)
     memset(snd, 0, sizeof snd);
     audio(snd, 549);
 }
-size_t retro_serialize_size(void) { return 0; }
-bool retro_serialize(void *d, size_t s) { (void)d; (void)s; return false; }
-bool retro_unserialize(const void *d, size_t s) { (void)d; (void)s; return false; }
+/* the fake state: magic, the frame counter and the save RAM, so save/load round-trips are observable */
+#define FAKE_STATE_SIZE (4 + 4 + sizeof sram)
+size_t retro_serialize_size(void) { return FAKE_STATE_SIZE; }
+bool retro_serialize(void *d, size_t s)
+{
+    uint8_t *o = d;
+    if (!d || s < FAKE_STATE_SIZE) return false;
+    memcpy(o, "FAKE", 4);
+    memcpy(o + 4, &frame, 4);
+    memcpy(o + 8, sram, sizeof sram);
+    return true;
+}
+bool retro_unserialize(const void *d, size_t s)
+{
+    const uint8_t *p = d;
+    if (!d || s < FAKE_STATE_SIZE || memcmp(p, "FAKE", 4)) return false;
+    memcpy(&frame, p + 4, 4);
+    memcpy(sram, p + 8, sizeof sram);
+    return true;
+}
 void retro_cheat_reset(void) {}
 void retro_cheat_set(unsigned i, bool e, const char *c) { (void)i; (void)e; (void)c; }
 bool retro_load_game(const struct retro_game_info *g) { (void)g; return true; }
@@ -138,6 +160,10 @@ void retro_unload_game(void) {}
 unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
 void *retro_get_memory_data(unsigned id) { return id == RETRO_MEMORY_SAVE_RAM ? sram : NULL; }
 size_t retro_get_memory_size(unsigned id) { return id == RETRO_MEMORY_SAVE_RAM ? sizeof sram : 0; }
+
+/* the autodiscovery hooks (px_core_link_in_use/can_change): the test scripts drive them with A and B */
+int pixelado_core_link_in_use(void) { return t_in_use; }
+int pixelado_core_link_can_change(void) { return t_can_change; }
 
 /* the --link-query answer (px_link_mode, retro/src/px.h): made-up codes for tests/link_query.sh; anything else is none */
 const char *px_link_mode(const char *code)

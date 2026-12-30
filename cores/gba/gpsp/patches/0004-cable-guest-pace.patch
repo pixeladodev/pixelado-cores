@@ -1,0 +1,129 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -489,6 +489,17 @@
+   return netpacket_send_fn_ptr != NULL;
+ }
+ 
++// Pixelado frontend: the real time cable guest's frame pacer. The host time
++// (monotonic, us) the parent expects to start its next frame, and whether
++// this core is a guest on that cable (0 / false in every other mode).
++long long pixelado_core_link_frame_us(void) {
++  return serial_mode == SERIAL_MODE_SERIAL_CABLE ? serialcable_parent_frame_us() : 0;
++}
++
++int pixelado_core_link_child(void) {
++  return serial_mode == SERIAL_MODE_SERIAL_CABLE && serialcable_link_child();
++}
++
+ // Host (wall clock) time, used to bound the waits on the network.
+ // Frontends are not required to have a clock (the perf interface), so the
+ // system one is used wherever there is one.
+diff --git a/serial.h b/serial.h
+--- a/serial.h
++++ b/serial.h
+@@ -80,6 +80,8 @@
+ bool serialcable_lookahead_due(void);
+ void serialcable_lookahead_run(void);
+ void serialcable_note_cache_flush(void);
++long long serialcable_parent_frame_us(void);
++bool serialcable_link_child(void);
+ 
+ // GBP interface
+ u32 gbp_transfer(u32 value);
+diff --git a/serial_cable.c b/serial_cable.c
+--- a/serial_cable.c
++++ b/serial_cable.c
+@@ -212,9 +212,6 @@
+ #define CBL_NOCLOCK_POLLS      20000     // Clock did not move in this many polls: there is none
+ #define CBL_NOCLOCK_MAX_POLLS  100000    // Limit for the waits in that case
+ #define CBL_FRAME_US           16743     // A frame (59.73 fps)
+-#define CBL_STAY_MIN_US        2000      // Parent would wait this long: do not leave
+-#define CBL_STAY_MAX_US        40000     // ...unless it is not coming back soon
+-#define CBL_STAY_MARGIN_US     1000
+ 
+ // Transfer timings, see serial.c
+ static const u16 multi_cycles[4] = { 31457, 7864, 5242, 2621 };
+@@ -1770,6 +1767,19 @@
+   la_flush_reply();
+ }
+ 
++// Host time (monotonic, us) the parent expects to start its next frame, for
++// the frontend that paces a cable guest's frames by the parent's.
++long long serialcable_parent_frame_us(void) {
++  if (!ME || !cable_plugged() || !cbl.s_live || !cbl.s_pnext_valid)
++    return 0;
++  return (long long)cbl.s_pnext;
++}
++
++// Whether this console is a guest on the real time cable.
++bool serialcable_link_child(void) {
++  return ME && cable_plugged();
++}
++
+ // The frontend wants a frame.
+ void serialcable_frame_start(void) {
+   // Our status goes out again now and then, changed or not. A frontend may
+@@ -1800,7 +1810,6 @@
+ // if another frame should be emulated right now instead.
+ bool serialcable_frame_end(void) {
+   const u64 now = netpacket_time_usec();
+-  s32 ahead;
+ 
+   if (!cable_plugged() || !cbl.f_entry)
+     return false;
+@@ -1829,54 +1838,8 @@
+     return true;
+   }
+ 
+-  // Make our frames end right after the parent's ones: we both go to sleep
+-  // at the same time, instead of each one being stuck on the other's nap.
+-  // "ahead" is how late into the parent frame ours ended. To get it earlier
+-  // our game has to run that much more than the parent's one, which is done
+-  // little by little: we take a step back on the parent clock, and make up
+-  // for it (see the hold in child_update and the wait in child_xfer). If it
+-  // ended just a bit too early, it is the other way around.
+-  // (We can only get as far as the slack past the end of the parent frame
+-  // while it sleeps: the target is half way there)
+-  ahead = (s32)(cbl.s_time - cbl.s_pframe - CBL_SLACK_CYCLES / 2) % CBL_FRAME_CYCLES;
+-  if (ahead < 0)
+-    ahead += CBL_FRAME_CYCLES;
+-  if (ahead >= CBL_FRAME_CYCLES - CBL_ALIGN_CYCLES * 2) {
+-    if (ahead < CBL_FRAME_CYCLES - CBL_SLACK_CYCLES / 4)
+-      cbl.s_time += CBL_FRAME_CYCLES - ahead;
+-  }
+-  else if (ahead > CBL_SLACK_CYCLES / 4)
+-    cbl.s_time -= MIN(ahead, CBL_ALIGN_CYCLES);
+   child_clamp_time();
+ 
+-  // A burst's predictions are out and the parent has already sent us the
+-  // next transfer with no prediction to answer it: do not go to sleep on it.
+-  if (cbl.la_burst_active && cbl.q_count && !cbl.f_stayed) {
+-    const cable_event *q = &cbl.queue[cbl.q_head];
+-    if (q->type == PKT_XFER && (q->b & 0xFF) == XMODE_MULTI && !la_pred_for(q->seq)) {
+-      cbl.f_stayed = 1;
+-      return true;
+-    }
+-  }
+-
+-  // The parent is about to need us and we would not be back in time: stay.
+-  if (cbl.s_pnext_valid && !cbl.f_stayed) {
+-    const u64 back = frame_next_start(now);
+-    // We usually get here right before the parent is done with its frame:
+-    // what we know then is when it was going to start the one it is in,
+-    // the next one is a frame later.
+-    const bool stale = (s32)(cbl.s_pclock - cbl.s_pframe) > CBL_FRAME_CYCLES / 2;
+-    const u64 pnext = cbl.s_pnext + (stale ? CBL_FRAME_US : 0);
+-    // Only if it puts us ahead for good: the frame that is coming must be
+-    // over before the frontend wants the one after it, or we would be late
+-    // again. It should take about as long as this one did.
+-    if (back > pnext + CBL_STAY_MIN_US && pnext < now + CBL_STAY_MAX_US &&
+-        pnext + CBL_FRAME_US > now &&
+-        back > pnext + (now - cbl.f_entry) + CBL_STAY_MARGIN_US) {
+-      cbl.f_stayed = 1;
+-      return true;
+-    }
+-  }
+   return false;
+ }
+ 

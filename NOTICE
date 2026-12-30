@@ -20,6 +20,10 @@ cores/gba/gpsp/ (pixelado-core-gpsp) is gpSP built into this repository's own li
   Copyright (c) 2006 Exophase, (c) 2021-2025 David Guillen Fandos, and the gpSP contributors.
   GPL-2.0-or-later (combined here under the GPL v3). It carries an open-source replacement for the GBA's BIOS,
   (c) 2002-2013 the VBA and VBA-M teams and Normmatt, GPL-2.0-or-later.
+- The real-time link cable (cores/gba/gpsp/patches/0002-real-time-link-cable.patch, serial_cable.c and its hooks)
+  is from gpSP PR #292 by Ninoh-FOX, based on the pinned gpSP above. GPL-2.0-or-later, by Ninoh-FOX;
+  the copyright and licence notices are kept in serial_cable.c. Only that cable is taken from the PR:
+  its Dual Cable Link (hidden copies of the other players' GBAs) is not included.
 - libretro.h (retro/include/): Copyright (c) 2010-2020 The RetroArch team. MIT.
 
 Pixelify Sans (in both cores): the glyphs of the frame rate are baked from Pixelify Sans Medium (common/src/hud_font.h).

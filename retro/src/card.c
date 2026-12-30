@@ -89,6 +89,7 @@ void px_card_draw(px_canvas *c, const px_card *k)
     int y = c->h / 8, i;
     char fps[24];
     px_fill(c, 0, 0, c->w, c->h, PX_BG);
+    if (k->plain) return;
     /* a frame in the brand's blues */
     px_fill(c, m / 2, m / 2, c->w - m, s, PX_BG2);
     px_fill(c, m / 2, c->h - m / 2 - s, c->w - m, s, PX_BG2);

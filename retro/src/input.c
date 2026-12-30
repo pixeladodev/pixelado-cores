@@ -111,7 +111,10 @@ static dev g_dev[MAXDEV];
 static int g_ndev;
 static unsigned char g_down[KEY_MAX + 1], g_ign[KEY_MAX + 1], g_seen[KEY_MAX + 1];
 static int g_f_used;
-static long long g_quiet_until, g_menu_since;
+static long long g_quiet_until, g_menu_since, g_menu_t0;
+static uint32_t g_dir_ign;   /* directions of a hat or stick moved with the menu key down: not the game's until let go */
+static uint32_t g_dirs;      /* the directions the hats and sticks gave at the last poll */
+#define PX_MENU_TAP_MS 500
 
 static int test_bit(const unsigned long *b, int n) { return (int)((b[n / (8 * sizeof(long))] >> (n % (8 * sizeof(long)))) & 1); }
 
@@ -202,6 +205,16 @@ static int is_menu(int c)   /* (L3 opens the menu unless it is the fast-forward 
 }
 #endif
 
+/* a menu key other than `but` is down */
+static int menu_down_but(int but)
+{
+    static const int M[] = {BTN_MODE, KEY_F1, BTN_Z, KEY_F2, BTN_THUMBL};
+    size_t i;
+    for (i = 0; i < sizeof M / sizeof M[0]; i++)
+        if (M[i] != but && g_down[M[i]] && (is_f(M[i]) || is_menu(M[i]))) return 1;
+    return 0;
+}
+
 static void key(int c, int v)
 {
     const long long now = px_now_ms();
@@ -210,17 +223,23 @@ static void key(int c, int v)
     if (g_ign[c]) return;
     g_down[c] = (unsigned char)(v != 0);
     if (c == KEY_ESC && v) g_quit_ev = 1;   /* (a keyboard's Esc quits, as in BananaDS) */
-    if (is_f(c)) {
-        if (v) { g_f_used = 0; g_seen[c] = now >= g_quiet_until; }
-        else if (g_seen[c] && !g_f_used) g_menu_ev = 1;
-        if (!v) g_seen[c] = 0;
-    } else if (is_menu(c)) {
-        if (v) g_seen[c] = now >= g_quiet_until;
-        else if (g_seen[c]) g_menu_ev = 1;
-        if (!v) g_seen[c] = 0;
-    } else if (v && (g_down[BTN_MODE] || g_down[KEY_F1])) {
+    /* The menu key (F or MENU) opens the menu on a short press alone (PA-GAME-030): held for PX_MENU_TAP_MS or more, or
+     * with any other button, it opens nothing. A button pressed meanwhile is a hotkey or nothing, never the game's: it
+     * stays out until it is let go. */
+    if (is_f(c) || is_menu(c)) {
+        if (v) {
+            if (menu_down_but(c)) g_f_used = 1;   /* (two menu keys at once: a combination too) */
+            else { g_f_used = 0; g_menu_t0 = now; }
+            g_seen[c] = now >= g_quiet_until;
+        } else {
+            if (g_seen[c] && !g_f_used && now - g_menu_t0 < PX_MENU_TAP_MS) g_menu_ev = 1;
+            g_seen[c] = 0;
+        }
+    } else if (v && menu_down_but(-1)) {
         g_f_used = 1;
-        if (code_bit(c) == J(START)) g_quit_ev = 1;
+        if (code_bit(c) == J(START) && !(g_down[BTN_THUMBL] && is_menu(BTN_THUMBL))) g_quit_ev = 1;
+        g_down[c] = 0;
+        g_ign[c] = 1;
     } else if (v && c == ff_code()) {
         g_ff_ev = 1;
     }
@@ -248,19 +267,33 @@ static void evdev_poll(void)
                 }
             }
         }
-        if (n < 0 && errno == ENODEV) { close(d->fd); d->fd = -1; }
+        if (n < 0 && errno == ENODEV) {   /* (gone: no release will come for what it held down) */
+            close(d->fd);
+            d->fd = -1;
+            memset(d->hat, 0, sizeof d->hat);
+            memset(d->stick, 0, sizeof d->stick);
+            memset(g_down, 0, sizeof g_down);
+            memset(g_ign, 0, sizeof g_ign);
+            memset(g_seen, 0, sizeof g_seen);
+        }
         if (d->hat[0] < 0 || d->stick[0] < 0) pad |= J(LEFT);
         if (d->hat[0] > 0 || d->stick[0] > 0) pad |= J(RIGHT);
         if (d->hat[1] < 0 || d->stick[1] < 0) pad |= J(UP);
         if (d->hat[1] > 0 || d->stick[1] > 0) pad |= J(DOWN);
     }
-    for (c = 0; c <= KEY_MAX; c++)
-        if (g_down[c]) pad |= code_bit(c);
-    if (g_down[BTN_MODE] || g_down[KEY_F1]) pad = 0;   /* (F + a button is a hotkey, not the game's) */
+    {
+        const int held = menu_down_but(-1);
+        g_dir_ign &= pad;
+        if (held && (pad & ~g_dir_ign & ~g_dirs)) { g_dir_ign |= pad & ~g_dirs; g_f_used = 1; }
+        g_dirs = pad;
+        pad &= ~g_dir_ign;
+        for (c = 0; c <= KEY_MAX; c++)
+            if (g_down[c]) pad |= code_bit(c);
+        if (held) pad = 0;   /* (the menu key + a button is a hotkey, not the game's) */
+    }
     g_pressed_edges |= pad & ~g_pad;
     g_pad = pad;
-    if (g_down[BTN_MODE] || g_down[KEY_F1] || g_down[BTN_Z] || g_down[KEY_F2] ||
-        (g_down[BTN_THUMBL] && is_menu(BTN_THUMBL))) {
+    if (menu_down_but(-1)) {
         if (!g_menu_since) g_menu_since = px_now_ms();
     } else
         g_menu_since = 0;

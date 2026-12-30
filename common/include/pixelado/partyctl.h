@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "pixelado/toast.h"
+#include "pixelado/panel.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,7 +62,33 @@ typedef struct px_party_host {
     /* the HUD setting (OPT key=hud, CMD op=set key=hud; the core draws Pixelado's HUD while it is on): 1 on, 0 off,
      * -1 for a core without it. May be NULL */
     int (*hud_get)(void *ctx);
+    /* save states (PA-GAME-029): online (OPT key=online: 1 in a session with a peer, 0 off, -1: no states) and
+     * Party's save/load (CMD op=state_save/state_load, answered STATE; *why gets the refusal's word). NULL or a
+     * refusal changes nothing. May be NULL */
+    int (*online_get)(void *ctx);
+    int (*state_save)(void *ctx, int slot, const char **why);
+    int (*state_load)(void *ctx, int slot, const char **why);
 } px_party_host;
+
+/* the frontend says whether Party's save states exist (HELLO caps=states and statever=<n>; only with
+ * PIXELADO_STATES_DIR): call before px_party_open */
+void px_party_set_states(int on, int statever);
+
+/* the second panel Party draws (PA-GAME-031): the frontend says whether it has one to show (a KMS core with two
+ * panels; never fbdev/muOS or one panel) and its size in pixels: call before px_party_open, and again when the
+ * size changes. HELLO then carries caps=panel-image and a PANEL w= h= line follows it (again when the size
+ * changes). Off (the default, e.g. a core with no second panel): HELLO, the channel and every line are exactly as
+ * before, and a PANEL_IMG is dropped. PANEL_IMG lines are received into this panel by the channel, PANEL_CLEAR
+ * empties it, in every call that reads the channel (menu, live menu, poll); the picture also goes when the channel
+ * closes or Party is gone, so the core's own card shows again. The core presents it from its presenter thread
+ * (pxpanel_draw). It outlives nothing: when the channel dies the picture goes with it. */
+void px_party_set_panel(int on, int w, int h);
+pxpanel *px_party_panel(void);
+
+/* the link's state for Party's second panel (PA-GAME-031): "LINKST state=connecting|waiting|linked|lost|failed
+ * players=<n>", sent once per change (the first call sends). Distinct from the autodiscovery LINK line
+ * (px_party_send_link), which is unchanged. Nothing without a channel. */
+void px_party_send_linkst(const char *state, int players);
 
 /* fd: the channel; engine: "ds", "gba"...; caps: e.g. "pause-own,screen"; title: the game's name as the menu shows it;
  * resume: the quit writes a resume state (Party says so); gid: the room's game id or NULL. Says HELLO.
@@ -107,6 +134,10 @@ enum { PX_PARTY_LIVE_STILL = 0, PX_PARTY_LIVE_GIVEN = 1, PX_PARTY_LIVE_QUIT = 2,
 int px_party_live_begin(const px_party_host *h);
 int px_party_live_poll(const px_party_host *h);
 int px_party_live_active(void);
+
+/* autodiscovery (PA-EMU-026): the link's using state changed: "LINK state=on name=<peer>" / "LINK state=off
+ * name=" on the channel, once per change. Nothing without a channel. */
+void px_party_send_link(int on, const char *name);
 
 /* the PXF1 frame (exposed for tests): header size and the fourcc of its pixels */
 #define PX_PXF1_HEADER 128

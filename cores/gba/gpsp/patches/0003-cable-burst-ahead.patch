@@ -1,0 +1,1154 @@
+diff --git a/cpu.h b/cpu.h
+index d6c8cac..8b98783 100644
+--- a/cpu.h
++++ b/cpu.h
+@@ -169,6 +169,9 @@ extern u32 rom_branch_hash[ROM_BRANCH_HASH_SIZE];
+ 
+ void flush_translation_cache_rom(void);
+ void flush_translation_cache_ram(void);
++u32 dynarec_ram_block_tag(void);
++void dynarec_ram_block_tag_set(u32 v);
++void dynarec_ram_cache_drop(void);
+ void dump_translation_cache(void);
+ void init_dynarec_caches(void);
+ void flush_dynarec_caches(void);
+diff --git a/cpu_threaded.c b/cpu_threaded.c
+index 923d962..90138c3 100644
+--- a/cpu_threaded.c
++++ b/cpu_threaded.c
+@@ -3440,10 +3440,31 @@ void init_bios_hooks(void)
+   rom_cache_watermark = (u32)(rom_translation_ptr - rom_translation_cache);
+ }
+ 
++u32 dynarec_ram_block_tag(void) { return ram_block_tag; }
++void dynarec_ram_block_tag_set(u32 v) { ram_block_tag = v; }
++
++/* Drop every RAM translation and its tag mirror, as a full RAM-cache flush does. Used after a look-ahead
++ * that triggered a RAM flush itself (so the cache bytes before the snapshot may have been overwritten): the
++ * restored machine is exact and every RAM block is retranslated when next reached. */
++void dynarec_ram_cache_drop(void)
++{
++  last_ram_translation_ptr = ram_translation_cache;
++  ram_translation_ptr = ram_translation_cache;
++  memset(iwram, 0, 0x8000);
++  memset(&ewram[0x40000], 0, 0x40000);
++  iwram_code_min = ~0U;
++  iwram_code_max = 0U;
++  ewram_code_min = ~0U;
++  ewram_code_max = 0U;
++  ram_block_tag = INITIAL_TOP_TAG;
++}
++
+ void flush_translation_cache_ram(void)
+ {
+   /* Flushes RAM caches avoiding doing too much work (ie. wiping unused memory) */
+   flush_ram_count++;
++  if (serialcable_speculating())
++    serialcable_note_cache_flush();
+   /*printf("ram flush %d (pc %x), %x to %x, %x to %x\n",
+    flush_ram_count, reg[REG_PC], iwram_code_min, iwram_code_max,
+    ewram_code_min, ewram_code_max);*/
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 386889c..eaa7fcb 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -1516,6 +1516,13 @@ void retro_run(void)
+             execute_arm(execute_cycles);
+          }
+ 
++         if (serial_mode == SERIAL_MODE_SERIAL_CABLE && serialcable_lookahead_due())
++         {
++            /* The child's link cable look-ahead: snapshot, predict the burst's
++             * words, restore and carry on with the same frame. */
++            serialcable_lookahead_run();
++            continue;
++         }
+          if (serial_mode != SERIAL_MODE_SERIAL_CABLE || !serialcable_frame_end())
+             break;
+          audio_frames++;
+diff --git a/main.c b/main.c
+index 367f7e3..94819cd 100644
+--- a/main.c
++++ b/main.c
+@@ -172,10 +172,17 @@ u32 function_cc update_gba(int remaining_cycles)
+           u32 i;
+ 
+           // Render the scan line
+-          if(reg[OAM_UPDATED])
+-            oam_update_count++;
++          if (serialcable_speculating())
++          {
++            // The cable's look-ahead only needs emulated state, not pixels.
++          }
++          else
++          {
++            if(reg[OAM_UPDATED])
++              oam_update_count++;
+ 
+-          update_scanline();
++            update_scanline();
++          }
+ 
+           // Trigger the HBlank DMAs if enabled
+           for (i = 0; i < 4; i++)
+@@ -267,6 +274,11 @@ u32 function_cc update_gba(int remaining_cycles)
+     if (check_and_raise_interrupts())
+       changed_pc = 0x40000000;
+ 
++    // The cable's look-ahead leaves the dynarec cleanly to C here, as a
++    // frame end does, or stops its predicted run at a word boundary.
++    if (serialcable_exit_requested())
++      frame_complete |= 0x80000000;
++
+     // Figure out when we need to stop CPU execution. The next event is
+     // a video event or a timer event, whatever happens first.
+     execute_cycles = MAX(video_count, 0);
+diff --git a/savestate.c b/savestate.c
+index ee2dfaa..b5fbd70 100644
+--- a/savestate.c
++++ b/savestate.c
+@@ -163,6 +163,97 @@ bool gba_load_state(const void* src)
+   return true;
+ }
+ 
++#if defined(HAVE_DYNAREC)
++extern u8 *ram_translation_ptr, *last_ram_translation_ptr;
++extern u32 iwram_code_min, iwram_code_max, ewram_code_min, ewram_code_max;
++#endif
++
++bool gba_snapshot_save(gba_snapshot_t *s)
++{
++  if (!s)
++    return false;
++  gba_save_state(s->state);
++  memcpy(s->iwram_tags, iwram, sizeof s->iwram_tags);
++  memcpy(s->ewram_tags, &ewram[0x40000], sizeof s->ewram_tags);
++  memcpy(s->backup, gamepak_backup, sizeof s->backup);
++  s->affine_reference_x[0] = affine_reference_x[0];
++  s->affine_reference_x[1] = affine_reference_x[1];
++  s->affine_reference_y[0] = affine_reference_y[0];
++  s->affine_reference_y[1] = affine_reference_y[1];
++  s->oam_updated = reg[OAM_UPDATED];
++  s->wave_update = gbc_sound_wave_update;
++#if defined(HAVE_DYNAREC)
++  s->ram_translation_ptr = ram_translation_ptr;
++  s->last_ram_translation_ptr = last_ram_translation_ptr;
++  s->ram_block_tag = dynarec_ram_block_tag();
++  s->iwram_code_min = iwram_code_min;
++  s->iwram_code_max = iwram_code_max;
++  s->ewram_code_min = ewram_code_min;
++  s->ewram_code_max = ewram_code_max;
++#endif
++  s->instruction_count = instruction_count;
++  return true;
++}
++
++/* gba_load_state without the dynarec flush and without wiping the sound ring (see gba_snapshot_t above).
++ * main_read_savestate resets the link cable on the way; the look-ahead puts its own cable copy back right
++ * after this. */
++bool gba_snapshot_restore(const gba_snapshot_t *s)
++{
++  u32 i, tmp;
++  const u8 *srcptr;
++  if (!s)
++    return false;
++  srcptr = (const u8*)s->state;
++  if (bson_read_u32(srcptr) != GBA_STATE_MEM_SIZE)
++    return false;
++  if (!bson_read_int32(srcptr, "info-magic", &tmp) || tmp != GBA_STATE_MAGIC)
++    return false;
++  if (!bson_read_int32(srcptr, "info-version", &tmp) || tmp != GBA_STATE_VERSION)
++    return false;
++  if (!cpu_check_savestate(srcptr) ||
++      !input_check_savestate(srcptr) ||
++      !main_check_savestate(srcptr) ||
++      !memory_check_savestate(srcptr) ||
++      !sound_check_savestate(srcptr))
++    return false;
++  if (!(cpu_read_savestate(srcptr) &&
++      input_read_savestate(srcptr) &&
++      main_read_savestate(srcptr) &&
++      memory_read_savestate(srcptr) &&
++      sound_read_savestate_keep_ring(srcptr)))
++    return false;
++  for (i = 0; i < 512; i++)
++    palette_ram_converted[i] = convert_palette(eswap16(palette_ram[i]));
++  memcpy(iwram, s->iwram_tags, sizeof s->iwram_tags);
++  memcpy(&ewram[0x40000], s->ewram_tags, sizeof s->ewram_tags);
++  memcpy(gamepak_backup, s->backup, sizeof s->backup);
++  affine_reference_x[0] = s->affine_reference_x[0];
++  affine_reference_x[1] = s->affine_reference_x[1];
++  affine_reference_y[0] = s->affine_reference_y[0];
++  affine_reference_y[1] = s->affine_reference_y[1];
++  reg[OAM_UPDATED] = s->oam_updated;
++  gbc_sound_wave_update = s->wave_update;
++#if defined(HAVE_DYNAREC)
++  /* RAM code translated since the snapshot: its bytes are past the restored pointer, and an entry of the tag
++   * table (it is at the end of the RAM cache, not in the snapshot) may still lead to them once something else
++   * is written there. All the RAM translations go then; the machine itself is exact without them. */
++  const bool ram_code_new = ram_translation_ptr != s->ram_translation_ptr ||
++                            dynarec_ram_block_tag() != s->ram_block_tag;
++  ram_translation_ptr = s->ram_translation_ptr;
++  last_ram_translation_ptr = s->last_ram_translation_ptr;
++  dynarec_ram_block_tag_set(s->ram_block_tag);
++  iwram_code_min = s->iwram_code_min;
++  iwram_code_max = s->iwram_code_max;
++  ewram_code_min = s->ewram_code_min;
++  ewram_code_max = s->ewram_code_max;
++  if (ram_code_new)
++    dynarec_ram_cache_drop();
++#endif
++  instruction_count = s->instruction_count;
++  return true;
++}
++
+ void gba_save_state(void* dst)
+ {
+   u8 *stptr = (u8*)dst;
+diff --git a/savestate.h b/savestate.h
+index 7dac3f3..315642e 100644
+--- a/savestate.h
++++ b/savestate.h
+@@ -103,5 +103,35 @@ bool bson_read_bytes(const u8 *srcp, const char *key, void* buffer, unsigned cnt
+ bool gba_load_state(const void *src);
+ void gba_save_state(void *dst);
+ 
++/* A whole-machine snapshot for the link cable's look-ahead (serial_cable.c): the savestate above (CPU, memory,
++ * timers, sound, backup state, RTC, IO registers) plus what a savestate does not keep and a frame of
++ * look-ahead would otherwise leave changed: the dynarec's SMC tag mirrors in iwram/ewram and its RAM-cache
++ * pointers (the translation cache bytes are not copied; see gba_snapshot_restore), the backup RAM contents
++ * (SRAM/Flash/EEPROM live outside a savestate), the affine reference registers and OAM-updated flag (video
++ * runs without drawing during the look-ahead) and the wave-RAM update flag. Restoring does NOT flush the
++ * dynarec caches: translations appended during the look-ahead sit past the restored RAM-cache pointer and
++ * are discarded; if a RAM-cache flush happened during the look-ahead the restored cache is dropped and
++ * RAM code retranslates on demand (ROM code never changes and its cache is left alone). */
++typedef struct {
++  u8 state[GBA_STATE_MEM_SIZE];
++  u8 iwram_tags[0x8000];
++  u8 ewram_tags[0x40000];
++  u8 backup[1024 * 128];
++  s32 affine_reference_x[2];
++  s32 affine_reference_y[2];
++  u32 oam_updated;
++  u32 wave_update;
++#if defined(HAVE_DYNAREC)
++  u8 *ram_translation_ptr;
++  u8 *last_ram_translation_ptr;
++  u32 ram_block_tag;
++  u32 iwram_code_min, iwram_code_max, ewram_code_min, ewram_code_max;
++#endif
++  u32 instruction_count;
++} gba_snapshot_t;
++
++bool gba_snapshot_save(gba_snapshot_t *s);
++bool gba_snapshot_restore(const gba_snapshot_t *s);
++
+ #endif
+ 
+diff --git a/serial.h b/serial.h
+index 7d3b044..72bd504 100644
+--- a/serial.h
++++ b/serial.h
+@@ -75,6 +75,11 @@ bool serialcable_frame_end(void);
+ u32 serialcable_next_event(void);
+ bool serialcable_update(unsigned cycles);
+ void serialcable_net_receive(const void* buf, size_t len, uint16_t client_id);
++bool serialcable_exit_requested(void);
++bool serialcable_speculating(void);
++bool serialcable_lookahead_due(void);
++void serialcable_lookahead_run(void);
++void serialcable_note_cache_flush(void);
+ 
+ // GBP interface
+ u32 gbp_transfer(u32 value);
+diff --git a/serial_cable.c b/serial_cable.c
+index 252ae5a..3439322 100644
+--- a/serial_cable.c
++++ b/serial_cable.c
+@@ -131,7 +131,7 @@ void netpacket_message(const char *text);
+ 
+ #define cable_plugged() netpacket_active()
+ 
+-#define NET_CABLE_HEADER       0x4d434238   // MCB8 (Multiplayer CaBle, v8)
++#define NET_CABLE_HEADER       0x4d434239   // MCB9 (Multiplayer CaBle, v9)
+ #define NET_CABLE_FAMILY(h)    ((h) >> 8)   // "MCB": this cable, any version
+ 
+ #define PKT_STATUS             1    // a: status flags, b: STB_* flags
+@@ -140,6 +140,7 @@ void netpacket_message(const char *text);
+ #define PKT_REPLY              3    // a: data, b: transfer mode (multiplayer only) | REP_*
+ #define PKT_DONE               4    // a: words 0/1, b: words 2/3, c: parent clock
+ #define PKT_TICK               5    // a: tick flags, b: time to next frame, c: parent clock
++#define PKT_LOOK               6    // a: base seq (index 0's), b: count, c..: words for seq+1.. one packet per burst
+ 
+ // Status flags
+ #define ST_MULTI               0x1  // Console is in multiplayer mode
+@@ -222,6 +223,17 @@ static const u16 multi_cycles[4] = { 31457, 7864, 5242, 2621 };
+ 
+ #define ME   (netplay_client_id & 3)
+ 
++// Look-ahead (patch 0003): the child predicts its own words for the rest of a burst. See the child and parent
++// sections below.
++#define CBL_LA_MAX_BURST       32
++#define CBL_LA_SLOTS           64   // predictions indexed by seq & (SLOTS - 1)
++#define CBL_LA_SETTLE_CYCLES   1024  // SIOMLT_SEND left alone this long: its word is settled
++#define CBL_LA_WAIT_CYCLES     6000 // ...or the game is given this long to write it
++#define CBL_LA_TOTAL_CYCLES    100000 // cap on the whole speculation
++#define CBL_LA_SLICE_CYCLES    128  // emulated cycles between look-ahead checks
++#define CBL_LA_SKIP_FIRST      16    // bursts skipped after a miss, doubling...
++#define CBL_LA_SKIP_MAX        1024 // ...up to this; a clean run halves it back
++
+ typedef struct {
+   u8 type;
+   u32 seq, a, b, c, d, e;
+@@ -246,6 +258,10 @@ static struct {
+     // had when the transfer got to it (see child_send_word).
+     u8 first_valid;
+     u16 first;
++    // Parent: words a child predicted for its next transfers (PKT_LOOK), by seq & 63.
++    u32 la_seq[CBL_LA_SLOTS];
++    u16 la_word[CBL_LA_SLOTS];
++    u8 la_valid[CBL_LA_SLOTS];
+   } peer[4];
+ 
+   u8 status_sent;                // Last status we reported
+@@ -274,6 +290,10 @@ static struct {
+   u8 m_taken;                    // Children whose word was taken at the start
+   u16 m_tword[4];                // ...these
+   u32 m_xclock;                  // Clock the ongoing transfer started at
++  // Parent: burst boundary tracking for dropping stale look-ahead predictions
++  u8 m_la_prev_valid;
++  u32 m_la_prev_clock;
++  u32 m_la_usual;
+ 
+   // Child
+   cable_event queue[CBL_QUEUE_SIZE];
+@@ -324,14 +344,209 @@ static struct {
+   u32 s_pframe;                  // Parent clock at the end of its last frame
+   u8 s_pnext_valid;
+   u64 s_pnext;                   // Host time the parent expects to run its next frame
++
++  // Child: bursts seen and look-ahead predictions (patch 0003)
++  u8 la_have_prev;
++  u32 la_prev_pclock;
++  u32 la_usual;
++  u8 la_cur_open;
++  u32 la_cur_n;
++  u16 la_cur_pwords[CBL_LA_MAX_BURST];
++  u8 la_last_valid;
++  u32 la_last_n;
++  u16 la_last_pwords[CBL_LA_MAX_BURST];
++  u8 la_prev_valid;
++  u32 la_prev_n;
++  u32 la_this_idx;               // Index of the transfer in flight within the current burst
++  u8 la_this_multi;              // ...and whether it is a multiplayer transfer
++  u8 la_burst_eligible;          // This burst may look ahead at its index 0
++  u32 la_burst_pred_n;           // N predicted for this burst (last two bursts agreed)
++  u8 la_burst_active;            // Predictions were sent for the current burst
++  u8 la_burst_had_miss;
++  u8 la_burst_miss_counted;
++  u32 la_burst_sent;
++  u32 la_burst_checked;
++  // Our own predictions for the current burst, by seq & 63, to compare with the real word
++  u32 la_pred_seq[CBL_LA_SLOTS];
++  u16 la_pred_word[CBL_LA_SLOTS];
++  u8 la_pred_valid[CBL_LA_SLOTS];
++  u32 la_skip;                   // Bursts left to skip before looking ahead again
++  u32 la_backoff;                // Skip length the next miss asks for
+ } cbl;
+ 
++/* ---- Look-ahead (patch 0003): the child predicts its own words for a burst --------------------------------
++   In games like Four Swords the child's words of a frame do not depend on the parent's words of that same
++   frame (the SDK exchanges one packet per frame): all of them are loaded from a buffer the game composed at
++   VBlank, and the serial interrupt only hands over the next one. A burst is the transfers between two long
++   gaps (spacing > 1.5x the usual one). When the last two bursts had the same length N (2..64), at the end of
++   a burst's first transfer the child leaves the dynarec to C (as a frame end does), snapshots the machine in
++   memory (without flushing the translation caches), runs the game forward with fake transfers (no positions,
++   no spacing, no network, no drawing, no mixing, no saves) collecting the word the game puts in SIOMLT_SEND
++   for each of the next N-1 transfers, restores the snapshot and sends them all to the parent in one PKT_LOOK
++   packet. The parent takes a predicted word for exactly that seq at transfer start, like an early word, and
++   says so in the XFER (d/e). The child compares every real word with its prediction: a miss in a burst skips
++   8 bursts (doubling up to 1024; a clean run halves it). No look-ahead in normal mode or without a stable N. */
++static u8 la_spec;               // Inside the predicted run: no sends, no polls, no waits
++static u8 la_spec_stop;          // update_gba should exit to the prediction loop
++static u8 la_spec_abort;         // Prediction must end (cache flush, left multiplayer, cycle cap)
++static u8 la_spec_capped;        // ...because the total cycle cap was reached
++static u8 la_spec_written;       // Game wrote SIOMLT_SEND in this transfer's run
++static u32 la_spec_quiet;        // Cycles since it last wrote it
++static u32 la_spec_kcyc;         // Cycles in this transfer's run
++static u32 la_spec_total;        // Cycles in the whole prediction
++static u8 la_cache_flush_seen;   // A RAM-cache flush happened during the prediction
++static u8 la_exit_req;           // Leave the dynarec after burst index 0
++// The burst's first transfer reply is held until the prediction packet has
++// gone out, so that the parent has the predictions by the time it finishes
++// waiting for that first word (both arrive in order).
++static u8 la_reply_pending;
++static u32 la_reply_seq, la_reply_a, la_reply_b, la_reply_c;
++static gba_snapshot_t *la_snap;
++static u8 *la_cbl_save;
++static struct {
++  u32 runs, hits, misses, words, capped, aborted;
++  u64 snap_us, spec_us, restore_us;
++} la_stats;
++
++static void la_spec_tick(u32 cycles);
++
++static void la_pred_clear(void)
++{
++  memset(cbl.la_pred_valid, 0, sizeof cbl.la_pred_valid);
++}
++
++static void la_burst_closed(void)
++{
++  if (cbl.la_burst_active && !cbl.la_burst_had_miss &&
++      cbl.la_burst_checked >= cbl.la_burst_sent) {
++    if (cbl.la_backoff > CBL_LA_SKIP_FIRST)
++      cbl.la_backoff /= 2;
++    if (cbl.la_backoff < CBL_LA_SKIP_FIRST)
++      cbl.la_backoff = CBL_LA_SKIP_FIRST;
++  }
++  cbl.la_burst_active = 0;
++  cbl.la_burst_had_miss = 0;
++  cbl.la_burst_miss_counted = 0;
++  cbl.la_burst_sent = 0;
++  cbl.la_burst_checked = 0;
++}
++
++// Child: a multiplayer transfer started (its parent clock and parent word).
++static void la_child_xfer(u32 pclock, u16 pword)
++{
++  u8 new_burst = 0;
++  if (!cbl.la_have_prev)
++    new_burst = 1;
++  else {
++    const u32 spacing = pclock - cbl.la_prev_pclock;
++    if (!cbl.la_usual)
++      cbl.la_usual = spacing;
++    else if (spacing > (cbl.la_usual * 3) / 2)
++      new_burst = 1;
++    else
++      cbl.la_usual = spacing;
++  }
++  if (new_burst) {
++    if (cbl.la_cur_open) {
++      u32 i, n = cbl.la_cur_n;
++      la_burst_closed();
++      cbl.la_prev_valid = cbl.la_last_valid;
++      cbl.la_prev_n = cbl.la_last_n;
++      cbl.la_last_valid = 1;
++      cbl.la_last_n = n;
++      for (i = 0; i < CBL_LA_MAX_BURST; i++)
++        cbl.la_last_pwords[i] = (i < n) ? cbl.la_cur_pwords[i] : 0;
++    }
++    cbl.la_cur_open = 1;
++    cbl.la_cur_n = 0;
++    if (cbl.la_skip) {
++      cbl.la_skip--;
++      cbl.la_burst_eligible = 0;
++    }
++    else if (cbl.la_last_valid && cbl.la_prev_valid &&
++             cbl.la_last_n == cbl.la_prev_n &&
++             cbl.la_last_n >= 2 && cbl.la_last_n <= CBL_LA_MAX_BURST) {
++      cbl.la_burst_eligible = 1;
++      cbl.la_burst_pred_n = cbl.la_last_n;
++    }
++    else
++      cbl.la_burst_eligible = 0;
++    la_pred_clear();
++  }
++  cbl.la_prev_pclock = pclock;
++  cbl.la_have_prev = 1;
++  cbl.la_this_idx = cbl.la_cur_n;
++  if (cbl.la_cur_n < CBL_LA_MAX_BURST)
++    cbl.la_cur_pwords[cbl.la_cur_n] = pword;
++  if (cbl.la_cur_n != 0xFFFFFFFFu)
++    cbl.la_cur_n++;
++}
++
++// Child: the real word of a transfer just reached the wire; compare it with its prediction, if any.
++// Returns true when the parent had already taken that predicted word for this transfer (its XFER says
++// so): the wire already has it, so there is no reply to send for it.
++static bool la_check_real_word(u32 seq, u16 word)
++{
++  const u32 slot = seq & (CBL_LA_SLOTS - 1);
++  u16 pred;
++  if (!cbl.la_pred_valid[slot] || cbl.la_pred_seq[slot] != seq)
++    return false;
++  pred = cbl.la_pred_word[slot];
++  cbl.la_pred_valid[slot] = 0;
++  if (cbl.la_burst_active)
++    cbl.la_burst_checked++;
++  if (word == pred) {
++    la_stats.hits++;
++    return cbl.s_taken && cbl.s_tword == pred;
++  }
++  la_stats.misses++;
++  if (cbl.la_burst_active) {
++    cbl.la_burst_had_miss = 1;
++    if (!cbl.la_burst_miss_counted) {
++      u32 skip = cbl.la_backoff ? cbl.la_backoff : CBL_LA_SKIP_FIRST;
++      cbl.la_burst_miss_counted = 1;
++      cbl.la_skip = skip;
++      if (skip < CBL_LA_SKIP_MAX)
++        skip *= 2;
++      cbl.la_backoff = MIN(skip, CBL_LA_SKIP_MAX);
++    }
++  }
++  return cbl.s_taken && cbl.s_tword == pred;
++}
++
++// Parent: a multiplayer transfer starts; drop predictions left over from the previous burst at a long gap.
++static void la_parent_xfer_start(void)
++{
++  u8 new_burst = 0;
++  if (!cbl.m_la_prev_valid)
++    new_burst = 1;
++  else {
++    const u32 spacing = cbl.clock - cbl.m_la_prev_clock;
++    if (!cbl.m_la_usual)
++      cbl.m_la_usual = spacing;
++    else if (spacing > (cbl.m_la_usual * 3) / 2)
++      new_burst = 1;
++    else
++      cbl.m_la_usual = spacing;
++  }
++  cbl.m_la_prev_clock = cbl.clock;
++  cbl.m_la_prev_valid = 1;
++  if (new_burst) {
++    u32 i;
++    for (i = 1; i <= 3; i++)
++      memset(cbl.peer[i].la_valid, 0, sizeof cbl.peer[i].la_valid);
++  }
++}
++
++
+ static void cable_send2(u16 client_id, u32 type, u32 seq, u32 a, u32 b, u32 c,
+                         u32 d, u32 e) {
+   u32 pkt[8] = {
+     netorder32(NET_CABLE_HEADER), netorder32(type), netorder32(seq),
+     netorder32(a), netorder32(b), netorder32(c), netorder32(d), netorder32(e)
+   };
++  if (la_spec)
++    return;
+   netpacket_send(client_id, pkt, sizeof(pkt));
+ }
+ 
+@@ -348,6 +563,27 @@ static bool in_normal_mode(void) {
+   return !(read_ioreg(REG_RCNT) & 0x8000) && !(read_ioreg(REG_SIOCNT) & 0x2000);
+ }
+ 
++// Whether finishing this transfer will start the look-ahead of its burst.
++static bool la_will_lookahead(void) {
++  return ME && !la_spec && cbl.s_local && cbl.la_this_multi && cbl.la_this_idx == 0 &&
++         cbl.la_burst_eligible && !cbl.la_burst_active && !la_exit_req &&
++         cable_plugged() && in_multi_mode();
++}
++
++// Child: a look-ahead prediction is waiting for this seq (the parent takes it first, no need for an early word).
++static bool la_pred_for(u32 seq) {
++  const u32 slot = seq & (CBL_LA_SLOTS - 1);
++  return cbl.la_pred_valid[slot] && cbl.la_pred_seq[slot] == seq;
++}
++
++static void la_flush_reply(void) {
++  if (!la_reply_pending)
++    return;
++  la_reply_pending = 0;
++  if (!la_spec)
++    cable_send(0, PKT_REPLY, la_reply_seq, la_reply_a, la_reply_b, la_reply_c);
++}
++
+ // Whether every console on the cable is in multiplayer mode (SD line).
+ static bool parent_all_ready(void) {
+   u32 i;
+@@ -448,6 +684,38 @@ void serialcable_reset(void) {
+   cbl.so_out = 0;
+   cbl.status_sent = ST_UNKNOWN;
+   cbl.link_dirty = 1;
++  // Look-ahead state
++  cbl.la_have_prev = 0;
++  cbl.la_prev_pclock = 0;
++  cbl.la_usual = 0;
++  cbl.la_cur_open = 0;
++  cbl.la_cur_n = 0;
++  cbl.la_last_valid = 0;
++  cbl.la_last_n = 0;
++  cbl.la_prev_valid = 0;
++  cbl.la_prev_n = 0;
++  cbl.la_this_idx = 0;
++  cbl.la_this_multi = 0;
++  cbl.la_burst_eligible = 0;
++  cbl.la_burst_pred_n = 0;
++  cbl.la_burst_active = 0;
++  cbl.la_burst_had_miss = 0;
++  cbl.la_burst_miss_counted = 0;
++  cbl.la_burst_sent = 0;
++  cbl.la_burst_checked = 0;
++  memset(cbl.la_pred_valid, 0, sizeof cbl.la_pred_valid);
++  cbl.la_skip = 0;
++  cbl.la_backoff = CBL_LA_SKIP_FIRST;
++  cbl.m_la_prev_valid = 0;
++  cbl.m_la_prev_clock = 0;
++  cbl.m_la_usual = 0;
++  {
++    u32 i;
++    for (i = 0; i < 4; i++)
++      memset(cbl.peer[i].la_valid, 0, sizeof cbl.peer[i].la_valid);
++  }
++  la_exit_req = 0;
++  la_reply_pending = 0;
+ }
+ 
+ // Netplay session started/finished: (un)plug the cable.
+@@ -489,6 +757,11 @@ void serialcable_mode_changed(void) {
+ // The game is loading a word to send in multiplayer mode (SIOMLT_SEND),
+ // "oldval" is the one that was there.
+ void serialcable_send_written(u16 oldval, u16 newval) {
++  if (la_spec) {
++    la_spec_written = 1;
++    la_spec_quiet = 0;
++    return;
++  }
+   if (ME) {
+     if (cbl.s_wcount < 2)
+       cbl.s_wcount++;
+@@ -616,6 +889,20 @@ static void parent_commit(u32 *d, u32 *e) {
+     cbl.peer[i].first_valid = 0;
+     if (!(cbl.m_mask & (1 << i)))
+       continue;
++    {
++      const u32 slot = cbl.m_seq & (CBL_LA_SLOTS - 1);
++      if (cbl.peer[i].la_valid[slot] && cbl.peer[i].la_seq[slot] == cbl.m_seq) {
++        // A word the child predicted for this very transfer (look-ahead).
++        const u16 word = cbl.peer[i].la_word[slot];
++        cbl.peer[i].la_valid[slot] = 0;
++        cbl.m_taken |= 1 << i;
++        cbl.m_tword[i] = word;
++        if (i == 1) *d |= word;
++        if (i == 2) *d |= (u32)word << 16;
++        if (i == 3) *e |= word;
++        continue;
++      }
++    }
+     if (cbl.peer[i].reply[cbl.m_seq & 1].valid &&
+         cbl.peer[i].reply[cbl.m_seq & 1].seq == cbl.m_seq &&
+         cbl.peer[i].reply[cbl.m_seq & 1].mode == XMODE_MULTI &&
+@@ -672,6 +959,7 @@ u16 serialcable_multi_write(u16 oldval, u16 newval) {
+     cbl.m_taken = 0;
+     if (cbl.m_mask) {
+       u32 d, e;
++      la_parent_xfer_start();
+       parent_commit(&d, &e);
+       cable_send2(RETRO_NETPACKET_BROADCAST, PKT_XFER, cbl.m_seq, cbl.m_send,
+                   XMODE_MULTI | ((newval & 0x3) << 8) | (cbl.m_mask << 20),
+@@ -820,6 +1108,9 @@ static void child_send_word(void) {
+   const u16 word = cbl.s_latched ? cbl.s_lword :
+                    in_multi_mode() ? read_ioreg(REG_SIOMLT_SEND) : 0xFFFF;
+   u32 flags = 0;
++  const bool la_taken_pred = !la_spec && la_check_real_word(cbl.s_seq, word);
++
++  la_flush_reply();
+ 
+   // Words go early once the one we would have sent early has been the one
+   // the game had at the transfer many times in a row.
+@@ -866,8 +1157,22 @@ static void child_send_word(void) {
+   }
+   else
+     cbl.s_word = word;
+-  // What the game had (the parent waits for it if it took nothing).
+-  cable_send(0, PKT_REPLY, cbl.s_seq, word, XMODE_MULTI | flags, cbl.s_time);
++  // What the game had (the parent waits for it if it took nothing). When it
++  // already took our predicted word the wire has it, so there is nothing to
++  // send back (it would only queue behind the next burst's round trip).
++  // The burst's first word goes after the prediction packet (see
++  // serialcable_lookahead_run).
++  if (!la_taken_pred) {
++    if (!la_spec && cbl.s_local && la_will_lookahead()) {
++      la_reply_pending = 1;
++      la_reply_seq = cbl.s_seq;
++      la_reply_a = word;
++      la_reply_b = XMODE_MULTI | flags;
++      la_reply_c = cbl.s_time;
++    }
++    else
++      cable_send(0, PKT_REPLY, cbl.s_seq, word, XMODE_MULTI | flags, cbl.s_time);
++  }
+   cbl.s_esent = 0;
+ }
+ 
+@@ -892,7 +1197,7 @@ static void child_send_early(void) {
+   cbl.s_cand.word = word;
+   cbl.s_cand.seq = cbl.s_seq + 1;
+   cbl.s_cand.valid = 1;
+-  if (!cbl.s_live)
++  if (!cbl.s_live || la_pred_for(cbl.s_seq + 1))
+     return;
+   if (cbl.s_esent && cbl.s_eseq == cbl.s_seq + 1) {
+     if (cbl.s_eword == word || cbl.s_elog_n >= CBL_EARLY_LOG)
+@@ -913,6 +1218,7 @@ static void child_send_early(void) {
+ static void child_confirm_early(void) {
+   if (cbl.s_esent && cbl.s_eseq == cbl.s_seq + 1 && !cbl.s_inxfer &&
+       !cbl.q_count && !cbl.s_epost && in_multi_mode() &&
++      !la_pred_for(cbl.s_seq + 1) &&
+       cbl.s_elog_n < CBL_EARLY_LOG &&
+       (s32)(cbl.s_time - cbl.s_econf) >= CBL_EARLY_CONFIRM &&
+       read_ioreg(REG_SIOMLT_SEND) == cbl.s_eword)
+@@ -944,6 +1250,14 @@ static bool child_finish(u16 w0, u16 w1, u16 w2, u16 w3) {
+   write_ioreg(REG_SIOCNT, siocnt);
+   cable_update_pins();
+ 
++  if (!la_spec) {
++    if (la_will_lookahead())
++      la_exit_req = 1;
++    cbl.la_this_multi = 0;
++    if (la_reply_pending && !la_exit_req)
++      la_flush_reply();
++  }
++
+   return (siocnt & 0x4000) != 0;
+ }
+ 
+@@ -1061,6 +1375,8 @@ static bool child_xfer(const cable_event *ev) {
+     }
+ 
+     cbl.s_seq = ev->seq;
++    cbl.la_this_multi = 1;
++    la_child_xfer(ev->c, (u16)(ev->a & 0xFFFF));
+     // The word of ours the parent took when it started, if it did.
+     cbl.s_taken = (ev->e >> XFER_TAKEN_SHIFT) & (1 << ME) ? 1 : 0;
+     cbl.s_tword = ME == 1 ? (ev->d & 0xFFFF) : ME == 2 ? (ev->d >> 16) : (ev->e & 0xFFFF);
+@@ -1091,6 +1407,7 @@ static bool child_xfer(const cable_event *ev) {
+   }
+   else if (ME == 1) {
+     const bool bits32 = (ev->b >> 16) & 1;
++    cbl.la_this_multi = 0;
+     // We must be waiting for an external clock, with the same word size.
+     const bool ready = in_normal_mode() && (siocnt & 0x0081) == 0x0080 &&
+                        ((siocnt & 0x1000) != 0) == bits32;
+@@ -1265,6 +1582,194 @@ static bool child_update(unsigned cycles) {
+   return irq;
+ }
+ 
++/* ---- Look-ahead's predicted run and the snapshot around it ---------------------------------------------- */
++
++// Run the CPU exactly as retro_run does.
++static void la_run_cpu(void)
++{
++#ifdef HAVE_DYNAREC
++  if (dynarec_enable) {
++    execute_arm_translate(execute_cycles);
++    return;
++  }
++#endif
++  clear_gamepak_stickybits();
++  execute_arm(execute_cycles);
++}
++
++// Account for emulated cycles during the prediction and decide when a transfer's word is settled.
++static void la_spec_tick(u32 cycles)
++{
++  if (la_spec_stop)
++    return;
++  la_spec_kcyc += cycles;
++  la_spec_total += cycles;
++  if (la_spec_written) {
++    la_spec_quiet += cycles;
++    if (la_spec_quiet >= CBL_LA_SETTLE_CYCLES) {
++      la_spec_stop = 1;
++      return;
++    }
++  }
++  if (la_spec_kcyc >= CBL_LA_WAIT_CYCLES) {
++    la_spec_stop = 1;
++    return;
++  }
++  if (la_spec_total >= CBL_LA_TOTAL_CYCLES) {
++    la_spec_capped = 1;
++    la_spec_abort = 1;
++    la_spec_stop = 1;
++    return;
++  }
++  if (!in_multi_mode()) {
++    la_spec_abort = 1;
++    la_spec_stop = 1;
++  }
++}
++
++bool serialcable_exit_requested(void)
++{
++  return la_exit_req || (la_spec && la_spec_stop);
++}
++
++bool serialcable_speculating(void)
++{
++  return la_spec != 0;
++}
++
++bool serialcable_lookahead_due(void)
++{
++  return la_exit_req && !la_spec;
++}
++
++void serialcable_note_cache_flush(void)
++{
++  if (la_spec) {
++    la_cache_flush_seen = 1;
++    la_spec_abort = 1;
++    la_spec_stop = 1;
++  }
++}
++
++// The child left the dynarec after its burst's first transfer: predict the rest of the burst.
++void serialcable_lookahead_run(void)
++{
++  u32 base_seq, pred_n, k, count = 0;
++  u16 pred_words[CBL_LA_MAX_BURST];
++  u64 t0, t1, t2, t3;
++
++  if (la_spec)
++    return;
++  la_exit_req = 0;
++  if (!ME || !cbl.s_local || !cable_plugged() || !in_multi_mode())
++    { la_flush_reply(); return; }
++  if (!cbl.la_burst_eligible || cbl.la_this_idx != 0)
++    { la_flush_reply(); return; }
++  pred_n = cbl.la_burst_pred_n;
++  if (pred_n < 2 || pred_n > CBL_LA_MAX_BURST)
++    { la_flush_reply(); return; }
++  base_seq = cbl.s_seq;
++  if (!la_snap && !(la_snap = (gba_snapshot_t*)malloc(sizeof *la_snap)))
++    { la_flush_reply(); return; }
++  if (!la_cbl_save && !(la_cbl_save = (u8*)malloc(sizeof(cbl))))
++    { la_flush_reply(); return; }
++
++  t0 = netpacket_time_usec();
++  if (!gba_snapshot_save(la_snap)) {
++    la_stats.aborted++;
++    { la_flush_reply(); return; }
++  }
++  memcpy(la_cbl_save, &cbl, sizeof(cbl));
++  t1 = netpacket_time_usec();
++  la_stats.snap_us += t1 - t0;
++
++  la_spec = 1;
++  la_spec_stop = la_spec_abort = la_spec_capped = la_spec_written = 0;
++  la_spec_quiet = la_spec_kcyc = la_spec_total = 0;
++  la_cache_flush_seen = 0;
++  la_stats.runs++;
++  sound_speculating = 1;
++
++  for (k = 1; k < pred_n && !la_spec_abort; k++) {
++    la_spec_kcyc = 0;
++    la_spec_written = 0;
++    la_spec_quiet = 0;
++    la_spec_stop = 0;
++    while (!la_spec_stop && !la_spec_abort)
++      la_run_cpu();
++    if (la_spec_abort)
++      break;
++    {
++      const u16 word = read_ioreg(REG_SIOMLT_SEND);
++      u16 w[4] = { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
++      bool irq;
++      pred_words[count++] = word;
++      w[0] = (k < CBL_LA_MAX_BURST) ? cbl.la_last_pwords[k] : 0xFFFF;
++      w[ME & 3] = word;
++      irq = child_finish(w[0], w[1], w[2], w[3]);
++      if (irq) {
++        flag_interrupt(IRQ_SERIAL);
++        check_and_raise_interrupts();
++      }
++    }
++  }
++  la_stats.words += count;
++  if (la_spec_abort)
++    la_stats.aborted++;
++  if (la_spec_capped)
++    la_stats.capped++;
++  t2 = netpacket_time_usec();
++  la_stats.spec_us += t2 - t1;
++
++  sound_speculating = 0;
++  la_spec = 0;
++  {
++    // Savestate restore resets the cable (it cannot roll the other consoles
++    // back); keep the reply we are holding across it.
++    const u8 rpend = la_reply_pending;
++    const u32 rseq = la_reply_seq, ra = la_reply_a, rb = la_reply_b, rc = la_reply_c;
++    if (!gba_snapshot_restore(la_snap)) {
++      memcpy(&cbl, la_cbl_save, sizeof(cbl));
++      la_reply_pending = rpend;
++      la_reply_seq = rseq; la_reply_a = ra; la_reply_b = rb; la_reply_c = rc;
++      la_flush_reply();
++      return;
++    }
++    la_reply_pending = rpend;
++    la_reply_seq = rseq; la_reply_a = ra; la_reply_b = rb; la_reply_c = rc;
++  }
++  if (la_cache_flush_seen)
++    dynarec_ram_cache_drop();
++  memcpy(&cbl, la_cbl_save, sizeof(cbl));
++  t3 = netpacket_time_usec();
++  la_stats.restore_us += t3 - t2;
++
++  if (count) {
++    u32 j;
++    u32 pkt[4 + CBL_LA_MAX_BURST];
++    for (j = 0; j < count; j++) {
++      const u32 seq = base_seq + 1 + j;
++      const u32 slot = seq & (CBL_LA_SLOTS - 1);
++      cbl.la_pred_seq[slot] = seq;
++      cbl.la_pred_word[slot] = pred_words[j];
++      cbl.la_pred_valid[slot] = 1;
++    }
++    cbl.la_burst_active = 1;
++    cbl.la_burst_had_miss = 0;
++    cbl.la_burst_miss_counted = 0;
++    cbl.la_burst_sent = count;
++    cbl.la_burst_checked = 0;
++    pkt[0] = netorder32(NET_CABLE_HEADER);
++    pkt[1] = netorder32(PKT_LOOK);
++    pkt[2] = netorder32(base_seq);
++    pkt[3] = netorder32(count);
++    for (j = 0; j < count; j++)
++      pkt[4 + j] = netorder32(pred_words[j]);
++    netpacket_send(0, pkt, (4 + count) * 4);
++  }
++  la_flush_reply();
++}
++
+ // The frontend wants a frame.
+ void serialcable_frame_start(void) {
+   // Our status goes out again now and then, changed or not. A frontend may
+@@ -1344,6 +1849,16 @@ bool serialcable_frame_end(void) {
+     cbl.s_time -= MIN(ahead, CBL_ALIGN_CYCLES);
+   child_clamp_time();
+ 
++  // A burst's predictions are out and the parent has already sent us the
++  // next transfer with no prediction to answer it: do not go to sleep on it.
++  if (cbl.la_burst_active && cbl.q_count && !cbl.f_stayed) {
++    const cable_event *q = &cbl.queue[cbl.q_head];
++    if (q->type == PKT_XFER && (q->b & 0xFF) == XMODE_MULTI && !la_pred_for(q->seq)) {
++      cbl.f_stayed = 1;
++      return true;
++    }
++  }
++
+   // The parent is about to need us and we would not be back in time: stay.
+   if (cbl.s_pnext_valid && !cbl.f_stayed) {
+     const u64 back = frame_next_start(now);
+@@ -1368,6 +1883,8 @@ bool serialcable_frame_end(void) {
+ // How many cycles until the next cable event happens.
+ u32 serialcable_next_event(void) {
+   u32 next = ~0U;
++  if (la_spec)
++    return CBL_LA_SLICE_CYCLES;
+   if (!ME)
+     return cbl.m_busy ? cbl.m_cycles : ~0U;
+ 
+@@ -1402,6 +1919,10 @@ bool serialcable_update(unsigned cycles) {
+   // ages gone by: the link would be idle, children would lose the parent).
+   if ((s32)cycles < 0)
+     cycles = 0;
++  if (la_spec) {
++    la_spec_tick(cycles);
++    return false;
++  }
+   cbl.clock += cycles;
+ 
+   if (cbl.link_dirty) {
+@@ -1433,27 +1954,57 @@ bool serialcable_update(unsigned cycles) {
+ // record what happened, registers are updated from serialcable_update.
+ void serialcable_net_receive(const void* buf, size_t len, uint16_t client_id) {
+   u32 pkt[8];
+-  u32 type, seq, a, b, c;
++  u32 hdr, type, seq, a, b, c;
+ 
+   if (len < 4 || client_id > 3 || client_id == ME)
+     return;
+   // (The frontend's buffer is not ours to assume aligned.)
+-  memcpy(pkt, buf, MIN(len, sizeof(pkt)));
+-  if (netorder32(pkt[0]) != NET_CABLE_HEADER) {
++  memcpy(&hdr, buf, 4);
++  hdr = netorder32(hdr);
++  if (hdr != NET_CABLE_HEADER) {
+     // Another version of this cable: its words mean something else, the
+     // games would only see a cable that does not work. Tell the player
+     // why (once per session).
+-    if (NET_CABLE_FAMILY(netorder32(pkt[0])) == NET_CABLE_FAMILY(NET_CABLE_HEADER) &&
++    if (NET_CABLE_FAMILY(hdr) == NET_CABLE_FAMILY(NET_CABLE_HEADER) &&
+         !cbl.version_told) {
+       cbl.version_told = 1;
+       netpacket_message("Cable Link: the other console has another version of this core");
+     }
+     return;
+   }
++  if (len < 8)
++    return;
++  memcpy(&type, (const u8*)buf + 4, 4);
++  type = netorder32(type);
++
++  if (type == PKT_LOOK) {
++    // Look-ahead words for a child's burst (variable length, parent only).
++    u32 base, count, j;
++    if (ME || !client_id || len < 16 || len > (4 + CBL_LA_MAX_BURST) * 4)
++      return;
++    memcpy(&base, (const u8*)buf + 8, 4);
++    base = netorder32(base);
++    memcpy(&count, (const u8*)buf + 12, 4);
++    count = netorder32(count);
++    if (count > CBL_LA_MAX_BURST - 1 || len != (4 + count) * 4)
++      return;
++    cbl.peer[client_id].responsive = 1;
++    for (j = 0; j < count; j++) {
++      u32 w, slot, s = base + 1 + j;
++      memcpy(&w, (const u8*)buf + 16 + j * 4, 4);
++      w = netorder32(w);
++      slot = s & (CBL_LA_SLOTS - 1);
++      cbl.peer[client_id].la_seq[slot] = s;
++      cbl.peer[client_id].la_word[slot] = (u16)(w & 0xFFFF);
++      cbl.peer[client_id].la_valid[slot] = 1;
++    }
++    return;
++  }
++
+   if (len != sizeof(pkt))
+     return;
++  memcpy(pkt, buf, sizeof(pkt));
+ 
+-  type = netorder32(pkt[1]);
+   seq  = netorder32(pkt[2]);
+   a    = netorder32(pkt[3]);
+   b    = netorder32(pkt[4]);
+diff --git a/sound.c b/sound.c
+index 97380cb..418a201 100644
+--- a/sound.c
++++ b/sound.c
+@@ -27,6 +27,9 @@ u32 sound_frequency = GBA_SOUND_FREQUENCY;
+ u32 sound_freq_bits = 16;
+ 
+ u32 sound_on;
++/* Held during the link cable's look-ahead: the emulated sound state still advances (timers and DMA drive
++ * it), but nothing is mixed into the output ring, which stays exactly as it was. */
++u8 sound_speculating = 0;
+ /* Mix bus. Accumulates all six channels at full 16-bit output scale
+  * (PSG full swing +/-8192 per channel, direct sound +/-32768 per channel;
+  * worst-case |sum| = 4*8192 + 2*32768 = 98304, so s32 entries are required).
+@@ -36,6 +39,12 @@ u32 sound_on;
+ static s32 sound_buffer[BUFFER_SIZE];
+ static u32 sound_buffer_base;
+ 
++static inline void sound_mix_add(u32 index, s32 value)
++{
++  if (!sound_speculating)
++    sound_buffer[index & BUFFER_SIZE_MASK] += value;
++}
++
+ static fixed16_16 gbc_sound_tick_step;
+ 
+ /* Queue 4 samples to the top of the DS FIFO, wrap around circularly */
+@@ -108,7 +117,7 @@ unsigned sound_timer(fixed8_24 frequency_step, u32 channel)
+            s32 dest_sample = current_sample + (s32)
+               ((((s64)(next_sample - current_sample) * (fifo_fractional >> 8)) + (1 << 15)) >> 16);
+ 
+-           sound_buffer[buffer_index + 1]     += dest_sample;
++           sound_mix_add(buffer_index + 1, dest_sample);
+ 
+            fifo_fractional += frequency_step;
+            buffer_index = (buffer_index + 2) % BUFFER_SIZE;
+@@ -122,7 +131,7 @@ unsigned sound_timer(fixed8_24 frequency_step, u32 channel)
+            s32 dest_sample = current_sample + (s32)
+               ((((s64)(next_sample - current_sample) * (fifo_fractional >> 8)) + (1 << 15)) >> 16);
+ 
+-           sound_buffer[buffer_index]     += dest_sample;
++           sound_mix_add(buffer_index, dest_sample);
+ 
+            fifo_fractional += frequency_step;
+            buffer_index = (buffer_index + 2) % BUFFER_SIZE;
+@@ -136,8 +145,8 @@ unsigned sound_timer(fixed8_24 frequency_step, u32 channel)
+            s32 dest_sample = current_sample + (s32)
+               ((((s64)(next_sample - current_sample) * (fifo_fractional >> 8)) + (1 << 15)) >> 16);
+ 
+-           sound_buffer[buffer_index]     += dest_sample;
+-           sound_buffer[buffer_index + 1] += dest_sample;
++           sound_mix_add(buffer_index, dest_sample);
++           sound_mix_add(buffer_index + 1, dest_sample);
+            fifo_fractional += frequency_step;
+            buffer_index = (buffer_index + 2) % BUFFER_SIZE;
+         }
+@@ -331,12 +340,12 @@ u32 gbc_sound_master_volume;
+  * Overflow-safe in s32: the product spans [-2^31, 7 * 2^28] and adding the
+  * half-LSB 2^17 cannot exceed INT32_MAX nor underflow INT32_MIN. */
+ #define gbc_sound_render_sample_right()                                       \
+-  sound_buffer[buffer_index + 1] +=                                           \
+-   (current_sample * volume_right + (1 << 17)) >> 18                          \
++  sound_mix_add(buffer_index + 1,                                             \
++   (current_sample * volume_right + (1 << 17)) >> 18)                         \
+ 
+ #define gbc_sound_render_sample_left()                                        \
+-  sound_buffer[buffer_index] +=                                               \
+-   (current_sample * volume_left + (1 << 17)) >> 18                           \
++  sound_mix_add(buffer_index,                                                 \
++   (current_sample * volume_left + (1 << 17)) >> 18)                          \
+ 
+ #define gbc_sound_render_sample_both()                                        \
+   gbc_sound_render_sample_right();                                            \
+@@ -670,7 +679,7 @@ bool sound_check_savestate(const u8 *src)
+ }
+ 
+ 
+-bool sound_read_savestate(const u8 *src)
++static bool sound_read_savestate_internal(const u8 *src, bool clear_ring)
+ {
+   int i;
+   const u8 *snddoc = bson_find_key(src, "sound");
+@@ -683,8 +692,11 @@ bool sound_read_savestate(const u8 *src)
+    * against this zero-filled ring: any range that was 'in flight' at save
+    * time decodes as silence after load instead of random pre-load mix.
+    * This makes audio output deterministic across save/load at the cost of
+-   * up to one frame of silence at the load point. */
+-  memset(sound_buffer, 0, sizeof(sound_buffer));
++   * up to one frame of silence at the load point. The link cable's
++   * look-ahead restores a snapshot of this very frame and keeps the ring:
++   * it runs with sound_speculating set, so the ring was never touched. */
++  if (clear_ring)
++    memset(sound_buffer, 0, sizeof(sound_buffer));
+ 
+   if (!(
+     bson_read_int32(snddoc, "on", &sound_on) &&
+@@ -754,6 +766,16 @@ bool sound_read_savestate(const u8 *src)
+   return true;
+ }
+ 
++bool sound_read_savestate(const u8 *src)
++{
++  return sound_read_savestate_internal(src, true);
++}
++
++bool sound_read_savestate_keep_ring(const u8 *src)
++{
++  return sound_read_savestate_internal(src, false);
++}
++
+ unsigned sound_write_savestate(u8 *dst)
+ {
+   int i;
+diff --git a/sound.h b/sound.h
+index 5164cd8..dec7ca9 100644
+--- a/sound.h
++++ b/sound.h
+@@ -140,6 +140,7 @@ extern u32 gbc_sound_buffer_index;
+ extern u32 gbc_sound_last_cpu_ticks;
+ 
+ extern u32 sound_on;
++extern u8 sound_speculating;
+ 
+ void sound_timer_queue32(u32 channel, u32 value);
+ unsigned sound_timer(fixed8_24 frequency_step, u32 channel);
+@@ -150,6 +151,7 @@ void init_sound();
+ bool sound_check_savestate(const u8 *src);
+ unsigned sound_write_savestate(u8 *dst);
+ bool sound_read_savestate(const u8 *src);
++bool sound_read_savestate_keep_ring(const u8 *src);
+ 
+ u32 sound_read_samples(s16 *out, u32 frames);
+ 

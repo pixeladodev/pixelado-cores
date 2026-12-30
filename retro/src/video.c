@@ -1,14 +1,15 @@
 /* The picture. On the handhelds (kms): DRM master on the card with the two panels (the RG DS's DSI-1 and DSI-2, the
  * top one named by BANANADS_TOP, as BananaDS's frontend_kms finds them), the game on one panel, scaled to fit
  * keeping its aspect ratio (default) or by a whole number (2x on a 640x480 panel, 4x on 1024x768), centred; the card on
- * the other. Frames go to the screen
- * by page flips through three dumb buffers (the newest frame waits for the next flip: never a tear, never a wait).
- * The modes stay as they are; closing the device gives everything back.
+ * the other. Frames go to the screen by page flips through three dumb buffers (the newest frame waits for the next
+ * flip: never a tear, never a wait). The presenter thread below renders the newest frame and owns the buffers, the
+ * flips and their events, so the emu loop only copies the frame and goes on. Each output row is built once in a cached
+ * line and copied to the dumb buffer (write-combined memory, never read back), with the HUD and the toasts blended in
+ * a cached shadow. The modes stay as they are; closing the device gives everything back.
  * On muOS (fbdev, the H700: no DRM): the same scaling on the one panel of /dev/fb0 (XRGB8888), double buffered with
- * FBIOPAN_DISPLAY where the driver has the room, presented by a thread so the emu loop keeps its rate (the presenter
- * below); the mode and the frame as found are saved on open and handed back on close (the .muxapp path does not
- * restore the framebuffer, MUOS-APPS §7.6). While Party has the screen, nothing is presented (dropped); repaint draws
- * the last frame again.
+ * FBIOPAN_DISPLAY where the driver has the room, presented by the same thread so the emu loop keeps its rate; the mode
+ * and the frame as found are saved on open and handed back on close (the .muxapp path does not restore the framebuffer,
+ * MUOS-APPS §7.6). While Party has the screen, nothing is presented (dropped); repaint draws the last frame again.
  * Elsewhere (null): the same scaling into memory, for tests (--dump-frame). */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -16,6 +17,7 @@
 #include "px.h"
 
 #include "pixelado/hud.h"
+#include "pixelado/panel.h"
 #include "pixelado/partyctl.h"
 #include "pixelado/toast.h"
 
@@ -56,15 +58,25 @@ static int g_fw, g_fh;
 static int g_k = 1, g_ox, g_oy;   /* the whole-number scale, and where the picture starts */
 static int g_ow, g_oh;            /* the picture's size on the panel */
 static int g_scale = 1;           /* PX_SCALE_INTEGER 0, PX_SCALE_FIT 1 (default), PX_SCALE_STRETCH 2 */
-static unsigned g_dirty;          /* buffers whose borders are stale (bit per game buffer) */
 static uint16_t g_xmap[4096], g_ymap[4096];
 static uint32_t g_lut[65536];
+static uint32_t g_line[4096];     /* a cached output row: built once, copied to every row that repeats it */
+static uint32_t *g_view;          /* cached shadow of the panel: rendered and blended here, then copied to the target */
+static int g_view_dirty;          /* the shadow needs a full clear (a repaint, or a changed layout) */
+static int g_view_trows;          /* rows from the bottom the shadow's last frame has toasts in */
 static px_canvas g_card;
 static uint32_t *g_null_game;     /* null: the game panel as it would be shown */
 static int g_hud_on, g_hud_fps = -1;   /* Pixelado's HUD (px_video_hud) and the rate it shows */
 static pxtoast_queue *g_toasts;        /* Party's floating notices (px_party_toasts): the channel fills it, the loop and the presenter draw it (own lock) */
+static pxpanel *g_panel;               /* Party's picture for the second panel (px_party_panel): the channel fills it */
+static int g_panel_show;               /* show that picture there instead of the card (px_video_panel_show, under pr_mu) */
+static unsigned long g_panel_seen;     /* the presenter's last applied change (the presenter thread only) */
+static void panel_service(void);       /* (below, with the presenter: applies a changed picture to the second panel) */
+static void second_apply(void);        /* the second panel as it should now show (the presenter thread only) */
 
-static int g_trows[32];                /* per buffer: the rows from the bottom its last frame has toasts in */
+static void pr_lock(void);
+static void pr_unlock(void);
+static void pr_lock_idle(void);
 
 static void lut_init(void)
 {
@@ -125,53 +137,94 @@ void px_video_scale_set(int mode)
 {
     if (mode != PX_SCALE_INTEGER && mode != PX_SCALE_STRETCH) mode = PX_SCALE_FIT;
     if (mode == g_scale) return;
+    pr_lock_idle();   /* the presenter reads the layout while it renders */
     g_scale = mode;
     layout();
-    g_dirty = ~0u;   /* the borders change: every buffer cleared before it is drawn on again */
+    g_view_dirty = 1;   /* the borders change: the shadow is cleared before it is drawn on again */
+    pr_unlock();
 }
 int px_video_scale_get(void) { return g_scale; }
 
-/* the HUD over the game's picture just drawn (the video area is redrawn whole each frame, so nothing is left behind);
- * the toasts go over the picture as well, bottom-left, never on the HUD's corner or band (toast.h's geometry) */
-static void hud_over(uint32_t *dst, int pitch, int fbdev, int buf)
+/* black rows y0..y1-1 of a cached picture */
+static void clear_rows(uint32_t *dst, int pitch, int y0, int y1)
 {
-    const pxhud_values v = { "GBA", g_hud_fps };
-    if (g_hud_on) {
+    int y, x;
+    for (y = y0; y < y1; y++)
+        for (x = 0; x < g_W; x++) dst[(size_t)y * (size_t)pitch + (size_t)x] = 0xFF000000u;
+}
+
+/* the HUD over the game's picture just drawn; the toasts go over the picture as well, bottom-left, never on the HUD's
+ * corner or band (toast.h's geometry). Both blend in cached memory (the shadow, or a grab's buffer) */
+static int hud_over(uint32_t *dst, int pitch, int fbdev, int hud_on, int hud_fps)
+{
+    const pxhud_values v = { "GBA", hud_fps };
+    if (hud_on) {
         if (fbdev) pxhud_draw_corner(dst, pitch, g_W, g_H, &v);
         else {
             const pxhud_box video = { g_ox, g_oy, g_ow, g_oh };
             pxhud_draw_band(dst, pitch, g_W, g_H, video, &v);
         }
     }
-    g_trows[buf] = pxtoast_draw(g_toasts, dst, pitch, g_W, g_H);
+    return pxtoast_draw(g_toasts, dst, pitch, g_W, g_H);
 }
 
-/* a frame (src, g_fw wide, packed) into a panel-sized buffer (pitch in pixels); the border is left as it is. buf: which
- * buffer (the dirty bits say whether it still holds the old layout's borders) */
-static void render_into(uint32_t *dst, int pitch, int buf, const uint16_t *src)
+/* the game's picture (src, g_fw wide, packed) into a cached buffer (pitch in pixels): each output row is built once in
+ * g_line and copied to every output row that repeats it, so the destination is never read */
+static void draw_game(uint32_t *dst, int pitch, const uint16_t *src)
 {
-    static uint32_t row[4096];
-    int y, x;
+    int y = 0, x;
     if (!src || g_ow > 4096 || g_oh <= 0) return;
-    if (g_dirty & (1u << buf)) {
-        clear(dst, pitch, 0xFF000000u);
-        g_dirty &= ~(1u << buf);
-    } else if (g_trows[buf] > 0)   /* the toasts of this buffer's last frame may lie on the borders */
-        for (y = g_H - g_trows[buf]; y < g_H; y++)
-            for (x = 0; x < g_W; x++) dst[(size_t)y * (size_t)pitch + (size_t)x] = 0xFF000000u;
-    g_trows[buf] = 0;
-    for (y = 0; y < g_oh; y++) {
-        uint32_t *d = dst + (size_t)(g_oy + y) * (size_t)pitch + g_ox;
-        if (y > 0 && g_ymap[y] == g_ymap[y - 1]) {
-            memcpy(d, d - pitch, (size_t)g_ow * 4);
-            continue;
-        }
-        {
-            const uint16_t *s = src + (size_t)g_ymap[y] * (size_t)g_fw;
-            for (x = 0; x < g_ow; x++) row[x] = g_lut[s[g_xmap[x]]];
-        }
-        memcpy(d, row, (size_t)g_ow * 4);
+    while (y < g_oh) {
+        const int sy = g_ymap[y];
+        const uint16_t *s = src + (size_t)sy * (size_t)g_fw;
+        for (x = 0; x < g_ow; x++) g_line[x] = g_lut[s[g_xmap[x]]];
+        do {
+            uint32_t *d = dst + (size_t)(g_oy + y) * (size_t)pitch + g_ox;
+            memcpy(d, g_line, (size_t)g_ow * 4);
+            y++;
+        } while (y < g_oh && g_ymap[y] == sy);
     }
+}
+
+/* the panel's shadow: the borders are kept black between frames, the stale toast rows are cleared before the next
+ * game picture is drawn over them, then the HUD and the toasts blend here (cached memory) */
+static void render_shadow(const uint16_t *src, int hud_on, int hud_fps, int fbdev)
+{
+    if (!src || !g_view || g_ow > 4096 || g_oh <= 0) return;
+    if (g_view_dirty) {
+        clear(g_view, g_W, 0xFF000000u);
+        g_view_dirty = 0;
+    } else if (g_view_trows > 0) {
+        int y0 = g_H - g_view_trows;
+        if (y0 < 0) y0 = 0;
+        clear_rows(g_view, g_W, y0, g_H);
+    }
+    g_view_trows = 0;
+    draw_game(g_view, g_W, src);
+    g_view_trows = hud_over(g_view, g_W, fbdev, hud_on, hud_fps);
+}
+
+#if defined(PX_HAVE_KMS) || defined(PX_HAVE_FBDEV)
+/* the shadow into the panel's buffer: write-combined on the handhelds, so only memcpy into it, never a read */
+static void copy_view(uint32_t *dst, int pitch)
+{
+    int y;
+    if (!g_view || !dst) return;
+    if (pitch == g_W) {
+        memcpy(dst, g_view, (size_t)g_W * (size_t)g_H * 4);
+        return;
+    }
+    for (y = 0; y < g_H; y++)
+        memcpy(dst + (size_t)y * (size_t)pitch, g_view + (size_t)y * (size_t)g_W, (size_t)g_W * 4);
+}
+#endif
+
+/* a fresh cached copy of the panel (a grab): black borders, the game, the HUD and the toasts */
+static void render_fresh(uint32_t *dst, int pitch, const uint16_t *src, int hud_on, int hud_fps, int fbdev)
+{
+    clear(dst, pitch, 0xFF000000u);
+    draw_game(dst, pitch, src);
+    hud_over(dst, pitch, fbdev, hud_on, hud_fps);
 }
 
 /* ======================================== fbdev (muOS) ======================================== */
@@ -247,7 +300,7 @@ static int fbdev_open(const px_video_cfg *cfg)
     fbd.pan_y = fbd.can_pan ? (shown == 0 ? fbd.h : 0) : 0;
     g_W = fbd.w;
     g_H = fbd.h;
-    g_dirty = ~0u;
+    g_npanels = 1;   /* (one panel: no second panel to offer Party) */
     px_log("[fbdev] panel %dx%d, %d bpp, line %d, pan %s", fbd.w, fbd.h, fbd.bpp, fbd.line,
            fbd.can_pan ? "yes" : "no");
     return 1;
@@ -258,14 +311,9 @@ static int fbdev_open(const px_video_cfg *cfg)
 static void fbdev_present(const uint16_t *src, int hud_on, int hud_fps)
 {
     const int off = fbd.can_pan ? fbd.pan_y : 0;
-    const int idx = fbd.can_pan && off ? 1 : 0;
     uint32_t *dst = (uint32_t *)(void *)(fbd.map + (size_t)off * (size_t)fbd.line);
-    render_into(dst, fbd.line / 4, idx, src);
-    if (hud_on) {
-        const pxhud_values v = { "GBA", hud_fps };
-        pxhud_draw_corner(dst, fbd.line / 4, g_W, g_H, &v);
-    }
-    g_trows[idx] = pxtoast_draw(g_toasts, dst, fbd.line / 4, g_W, g_H);
+    render_shadow(src, hud_on, hud_fps, 1);
+    copy_view(dst, fbd.line / 4);
     if (fbd.can_pan) {
         struct fb_var_screeninfo var;
         if (ioctl(fbd.fd, FBIOGET_VSCREENINFO, &var) == 0) {
@@ -277,20 +325,24 @@ static void fbdev_present(const uint16_t *src, int hud_on, int hud_fps)
 }
 #endif /* PX_HAVE_FBDEV */
 
-/* ======================================== the presenter (muOS, and the null test) ========================================
- * FBIOPAN_DISPLAY returns at the panel's vsync, so presenting in the emu loop cost the loop a whole refresh after its
- * own render: 54 fps on the 60 Hz panel (PARTY-042). The loop now hands the frame over (a copy into the slot) and goes
- * on at the core's rate; this thread renders the newest frame and pans, and a frame not shown yet when the next one
- * comes is dropped. The lock covers the handover, the flags, and what the thread reads that the loop may change (the
- * layout, the buffers' borders, the HUD); the render and the pan run without it. Party's drop waits for a present to
- * end, so Party never draws under one. Joined on close. */
+/* ======================================== the presenter ========================================
+ * Both handheld backends present on this thread: on muOS FBIOPAN_DISPLAY returns at the panel's vsync, and on KMS the
+ * 240x160 -> 640x426 render into the write-combined dumb buffer cost the emu loop 7-8 ms a frame. The loop only copies
+ * the frame into the handover slot and signals; this thread renders the newest frame and presents it, and a frame not
+ * yet shown when the next one comes is dropped. On KMS it owns the render, the HUD, the three game buffers' states
+ * (k_front, k_pend, k_queued), the page flips and their events while it runs.
+ * The lock covers the handover, the flags, and what the thread reads that the loop may change (the layout, the HUD, the
+ * buffers' borders); the render and the present run without it. Party's drop waits for a present to end, marks the
+ * presenter dropped (it does no KMS ioctl until take_master) and repaint is a flag as before. Joined on close. */
 static struct {
     pthread_t th;
     int up;                  /* started, to be joined on close */
-    int stop, busy, dropped, pending, repaint, have_last;
+    int stop, busy, dropped, pending, repaint, service, have_last, panel_dirty;
     int test_ms;             /* the null test (--test-present-ms): each present sleeps this long, nothing else */
     uint16_t *slot;          /* the handover: the loop writes it (w*h, packed) */
     uint16_t *last;          /* the frame on the panel: the thread renders it again on a repaint */
+    int stat_on;
+    long long stat_sum, stat_max;   /* the presenter's present time (--stats) */
 } pr;
 static pthread_mutex_t pr_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pr_cv = PTHREAD_COND_INITIALIZER;     /* the thread: a frame, a repaint, the screen back, a stop */
@@ -305,11 +357,23 @@ static void pr_lock_idle(void)
     while (pr.busy) pthread_cond_wait(&pr_idle, &pr_mu);
 }
 
+#ifdef PX_HAVE_KMS
+static void kms_present(const uint16_t *src, int hud_on, int hud_fps);
+static void kms_service(void);
+static void kms_repaint(const uint16_t *src, int hud_on, int hud_fps);
+#endif
+
 static void present_frame(const uint16_t *src, int hud_on, int hud_fps)
 {
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
         fbdev_present(src, hud_on, hud_fps);
+        return;
+    }
+#endif
+#ifdef PX_HAVE_KMS
+    if (g_kms) {
+        kms_present(src, hud_on, hud_fps);
         return;
     }
 #endif
@@ -327,27 +391,55 @@ static void *pr_run(void *arg)
     (void)arg;
     pr_lock();
     for (;;) {
-        while (!pr.stop && (pr.dropped || !(pr.pending || pr.repaint))) pthread_cond_wait(&pr_cv, &pr_mu);
+        while (!pr.stop && (pr.dropped || !(pr.pending || pr.repaint || pr.service || pr.panel_dirty)))
+            pthread_cond_wait(&pr_cv, &pr_mu);
         if (pr.stop) break;
-        if (pr.pending) {   /* the newest frame: it becomes the one on the panel, its old buffer the handover */
-            uint16_t *t = pr.last;
-            pr.last = pr.slot;
-            pr.slot = t;
-            pr.pending = 0;
-            pr.have_last = 1;
-        }
-        if (pr.repaint) {   /* Party drew over the panel: every buffer's borders are cleared before they are drawn on */
-            pr.repaint = 0;
-            g_dirty = ~0u;
-        }
-        if (!pr.have_last) continue;
         {
-            const uint16_t *src = pr.last;
+            const int pending = pr.pending, repaint = pr.repaint, service = pr.service, panel_dirty = pr.panel_dirty;
+            if (panel_dirty) pr.panel_dirty = 0;
+            const int stats_on = pr.stat_on;
+            int present, mode_repaint = 0;
+            const uint16_t *src;
+            (void)mode_repaint;
+            long long t0 = 0, dt = 0;
             const int on = g_hud_on, fps = g_hud_fps;
+            if (pending) {   /* the newest frame: it becomes the one on the panel, its old buffer the handover */
+                uint16_t *t = pr.last;
+                pr.last = pr.slot;
+                pr.slot = t;
+                pr.pending = 0;
+                pr.have_last = 1;
+            }
+            if (repaint) {   /* Party drew over the panel: the shadow starts clean and the panel is modeset again */
+                pr.repaint = 0;
+                g_view_dirty = 1;
+                mode_repaint = 1;
+            }
+            if (service) pr.service = 0;
+            src = pr.last;
+            present = pending || repaint;
+            if (!present && !service && !panel_dirty) continue;
             pr.busy = 1;
             pr_unlock();
-            present_frame(src, on, fps);
+            if (stats_on) t0 = px_now_us();
+            if (present) {
+#ifdef PX_HAVE_KMS
+                if (g_kms && mode_repaint) kms_repaint(src, on, fps);
+                else
+#endif
+                    present_frame(src, on, fps);
+            } else {
+#ifdef PX_HAVE_KMS
+                if (g_kms) kms_service();
+#endif
+            }
+            if (panel_dirty || present || service) panel_service();   /* (Party's picture on the second panel, from here) */
+            if (stats_on) dt = px_now_us() - t0;
             pr_lock();
+            if (stats_on) {
+                pr.stat_sum += dt;
+                if (dt > pr.stat_max) pr.stat_max = dt;
+            }
             pr.busy = 0;
             pthread_cond_broadcast(&pr_idle);
         }
@@ -368,9 +460,12 @@ static int pr_resize(size_t n)
     return pr.slot && pr.last;
 }
 
-/* the presenter runs on muOS (fbdev), and in the null test that asks for a blocking present */
+/* the presenter runs on KMS, on muOS (fbdev), and in the null test that asks for a blocking present */
 static int pr_wanted(const px_video_cfg *cfg)
 {
+#ifdef PX_HAVE_KMS
+    if (g_kms) return 1;
+#endif
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) return 1;
 #endif
@@ -378,6 +473,9 @@ static int pr_wanted(const px_video_cfg *cfg)
 }
 static int pr_test_ms(const px_video_cfg *cfg)
 {
+#ifdef PX_HAVE_KMS
+    if (g_kms) return 0;
+#endif
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) return 0;
 #endif
@@ -408,7 +506,82 @@ static void pr_stop(void)
     free(pr.slot);
     free(pr.last);
     pr.slot = pr.last = NULL;
-    pr.pending = pr.repaint = pr.have_last = pr.busy = pr.dropped = 0;
+    pr.pending = pr.repaint = pr.service = pr.have_last = pr.busy = pr.dropped = pr.panel_dirty = 0;
+}
+
+/* Party's picture is up and wanted on the second panel (g_panel_show under pr_mu; the picture under its own) */
+static int panel_showing(void)
+{
+    int show;
+    if (!g_panel) return 0;
+    pr_lock();
+    show = g_panel_show;
+    pr_unlock();
+    return show && pxpanel_has(g_panel);
+}
+
+/* the presenter thread: a changed picture goes to the second panel's scanout buffer from here, never the game's.
+ * Also when only the show flag moved (same picture back up after our own pause): the changes counter alone
+ * misses that, so the wanted state is part of what counts as seen. */
+static int g_panel_show_seen = -1;
+static void panel_service(void)
+{
+    unsigned long ch;
+    int show;
+    if (!g_panel) return;
+    ch = pxpanel_changes(g_panel);
+    pr_lock();
+    show = g_panel_show;
+    pr_unlock();
+    if (ch == g_panel_seen && show == g_panel_show_seen) return;
+    g_panel_seen = ch;
+    g_panel_show_seen = show;
+    second_apply();
+}
+
+#ifndef PX_HAVE_KMS
+static void second_apply(void) {}   /* (null/fbdev: the second panel is what grab/dump hand out, drawn there) */
+#endif
+
+void px_video_panel_show(int on)
+{
+    pr_lock();
+    if (g_panel_show == (on != 0)) {
+        pr_unlock();
+        return;
+    }
+    g_panel_show = on != 0;
+    pr.panel_dirty = 1;
+    pthread_cond_signal(&pr_cv);
+    pr_unlock();
+}
+
+int px_video_second_panel(int *w, int *h)
+{
+    int two;
+#ifdef PX_HAVE_FBDEV
+    if (g_fbdev) two = 0;
+    else
+#endif
+        two = g_npanels == 2;
+    if (w) *w = g_W;
+    if (h) *h = g_H;
+    return two;
+}
+
+void px_video_stats(int on)
+{
+    pr_lock();
+    pr.stat_on = on != 0;
+    pr_unlock();
+}
+void px_video_stats_take(long long *sum_us, long long *max_us)
+{
+    pr_lock();
+    *sum_us = pr.stat_sum;
+    *max_us = pr.stat_max;
+    pr.stat_sum = pr.stat_max = 0;
+    pr_unlock();
 }
 
 void px_video_hud(int on)
@@ -441,6 +614,26 @@ static int kfd = -1;
 static kpanel kp[2];
 static kbuf gbuf[NGB], cbuf;
 static int k_front = -1, k_pend = -1, k_queued = -1;
+
+/* the card canvas into the second panel's buffer (the presenter thread, or card_commit with it idle) */
+static void copy_card_to_cbuf(void)
+{
+    int y;
+    if (!cbuf.map)
+        return;
+    for (y = 0; y < g_H; y++)
+        memcpy(cbuf.map + (size_t)y * cbuf.pitch, g_card.px + (size_t)y * (size_t)g_W, (size_t)g_W * 4);
+}
+
+/* the second panel as it should now show (the presenter thread only): Party's picture when one is up and wanted,
+ * else the core's own card. The copy into the scanout buffer happens here, off the game's thread */
+static void second_apply(void)
+{
+    if (!g_kms || g_npanels != 2 || g_ceded) return;
+    if (panel_showing() && pxpanel_draw(g_panel, (uint32_t *)(void *)cbuf.map, (int)(cbuf.pitch / 4), g_W, g_H))
+        return;
+    copy_card_to_cbuf();
+}
 
 static int mkbuf(kbuf *b)
 {
@@ -586,7 +779,7 @@ static int setcrtc(int panel, uint32_t fb)
 static void on_flip(int fd, unsigned seq, unsigned sec, unsigned usec, void *data)
 {
     (void)fd; (void)seq; (void)sec; (void)usec; (void)data;
-    k_front = k_pend;
+    if (k_pend >= 0) k_front = k_pend;
     k_pend = -1;
 }
 
@@ -615,6 +808,47 @@ static void k_flip_queued(void)
         k_front = k_queued;
         k_queued = -1;
     }
+}
+
+/* the flips' events and a rendered frame waiting for the next flip (the presenter's thread only, while it runs) */
+static void kms_service(void)
+{
+    k_events(0);
+    k_flip_queued();
+}
+
+/* the newest frame into a free dumb buffer and a page flip (the presenter's thread only) */
+static void kms_present(const uint16_t *src, int hud_on, int hud_fps)
+{
+    int t;
+    k_events(0);
+    t = k_queued;
+    if (t < 0) {
+        int i;
+        for (i = 0; i < NGB; i++)
+            if (i != k_front && i != k_pend) { t = i; break; }
+    }
+    if (t < 0) return;   /* (can't happen with three buffers) */
+    render_shadow(src, hud_on, hud_fps, 0);
+    copy_view((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4));
+    k_queued = t;
+    k_flip_queued();
+}
+
+/* after Party had the screen: our planes and modeset back, the last frame rendered again (the presenter's thread) */
+static void kms_repaint(const uint16_t *src, int hud_on, int hud_fps)
+{
+    int t = k_front >= 0 ? k_front : 0;
+    k_pend = k_queued = -1;
+    planes_clean();
+    render_shadow(src, hud_on, hud_fps, 0);
+    copy_view((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4));
+    if (setcrtc(game_i(), gbuf[t].fb)) px_log("[kms] repaint: the game panel (%s)", strerror(errno));
+    k_front = t;
+    second_apply();   /* (the last picture Party gave is up again on the second panel, or the card) */
+    if (g_panel) g_panel_seen = pxpanel_changes(g_panel);
+    if (g_npanels == 2 && setcrtc(1 - game_i(), cbuf.fb))
+        px_log("[kms] repaint: the card panel (%s)", strerror(errno));
 }
 
 static int kms_take(int ms)
@@ -647,6 +881,7 @@ static int kms_open(const px_video_cfg *cfg)
     planes_clean();
     if (setcrtc(game_i(), gbuf[0].fb)) { px_log("[kms] the game panel's modeset failed (%s)", strerror(errno)); return 0; }
     k_front = 0;
+    k_pend = k_queued = -1;
     if (g_npanels == 2 && setcrtc(1 - game_i(), cbuf.fb)) px_log("[kms] the card panel's modeset failed (%s)", strerror(errno));
     px_log("[kms] %s %dx%d (game on the %s panel, %s), %s %dx%d", kp[0].name, kp[0].mode.hdisplay, kp[0].mode.vdisplay,
            g_game ? "bottom" : "top", kp[game_i()].name, kp[1].name, kp[1].mode.hdisplay, kp[1].mode.vdisplay);
@@ -674,6 +909,9 @@ int px_video_open(const px_video_cfg *cfg)
     lut_init();
     g_toasts = px_party_toasts();
     pxtoast_set_log(toast_log);
+    g_panel = px_party_panel();
+    g_panel_show = 0;
+    g_panel_seen = pxpanel_changes(g_panel);
     g_game = cfg->game_panel ? 1 : 0;
     g_kms = 0;
 #ifdef PX_HAVE_FBDEV
@@ -700,6 +938,7 @@ int px_video_open(const px_video_cfg *cfg)
     ) {
         g_W = cfg->null_w > 0 ? cfg->null_w : 640;
         g_H = cfg->null_h > 0 ? cfg->null_h : 480;
+        g_npanels = cfg->null_panels == 1 ? 1 : 2;   /* (null: two panels as on the handheld, unless a test says one) */
         g_null_game = calloc((size_t)g_W * (size_t)g_H, 4);
         if (!g_null_game) return 0;
         clear(g_null_game, g_W, 0xFF000000u);
@@ -710,6 +949,15 @@ int px_video_open(const px_video_cfg *cfg)
     g_card.pitch = g_W;
     g_card.px = calloc((size_t)g_W * (size_t)g_H, 4);
     if (!g_card.px) return 0;
+    if (g_null_game) {
+        g_view = g_null_game;   /* null: the picture as the panel would have it is the cached shadow */
+    } else {
+        g_view = malloc((size_t)g_W * (size_t)g_H * 4);
+        if (!g_view) return 0;
+        clear(g_view, g_W, 0xFF000000u);
+    }
+    g_view_dirty = 0;
+    g_view_trows = 0;
     if (pr_wanted(cfg) && !pr_start(pr_test_ms(cfg))) {
         px_video_close();
         return 0;
@@ -729,12 +977,16 @@ void px_video_close(void)
         g_fbdev = 0;
     }
 #endif
+    if (g_view && g_view != g_null_game) free(g_view);
     free(g_null_game);
     free(g_card.px);
     free(g_frame);
     g_null_game = NULL;
     g_card.px = NULL;
+    g_view = NULL;
     g_frame = NULL;
+    g_view_trows = 0;
+    g_view_dirty = 0;
 }
 
 void px_video_frame(const uint16_t *src, int w, int h, int pitch)
@@ -751,7 +1003,7 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
             g_fw = w;
             g_fh = h;
             layout();
-            g_dirty = ~0u;   /* every buffer cleared before its next frame */
+            g_view_dirty = 1;   /* every pixel rewritten before the next present */
             if (pr.up) pr_resize((size_t)w * (size_t)h);
         }
         pr_unlock();
@@ -759,61 +1011,53 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
         px_log("[video] the game is %dx%d, shown %dx%d at %d,%d (%s)", w, h, g_ow, g_oh, g_ox, g_oy, g_scale == PX_SCALE_STRETCH ? "stretch" : g_scale == PX_SCALE_FIT ? "fit" : "integer");
     }
     for (y = 0; y < h; y++) memcpy(g_frame + (size_t)y * (size_t)w, src + (size_t)y * (size_t)pitch, (size_t)w * 2);
+    if (pr.up) {   /* the presenter renders and presents it; a frame not shown yet is dropped if it is behind */
+        if (!g_ceded || g_kms) {   /* (on KMS the live menu keeps the latest frame for the repaint) */
+            pr_lock();
+            if (pr.slot) {
+                memcpy(pr.slot, g_frame, (size_t)w * (size_t)h * 2);
+                pr.pending = 1;
+                pthread_cond_signal(&pr_cv);
+            }
+            pr_unlock();
+        }
+        return;
+    }
     if (g_ceded) return;   /* (the live menu: the game keeps its frames, Party's menu is on the panels) */
-    if (pr.up) {   /* muOS (and the null test): hand the frame over and go on; the presenter drops it if it is behind */
-        pr_lock();
-        if (pr.slot) {
-            memcpy(pr.slot, g_frame, (size_t)w * (size_t)h * 2);
-            pr.pending = 1;
-            pthread_cond_signal(&pr_cv);
-        }
-        pr_unlock();
-        return;
-    }
-#ifdef PX_HAVE_KMS
-    if (g_kms) {
-        int t = k_queued;
-        k_events(0);
-        if (t < 0) {
-            int i;
-            for (i = 0; i < NGB; i++)
-                if (i != k_front && i != k_pend) { t = i; break; }
-        }
-        if (t < 0) return;   /* (can't happen with three buffers) */
-        render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t, g_frame);
-        hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0, t);
-        k_queued = t;
-        k_flip_queued();
-        return;
-    }
-#endif
-    render_into(g_null_game, g_W, 0, g_frame);
-    hud_over(g_null_game, g_W, 0, 0);
+    render_shadow(g_frame, g_hud_on, g_hud_fps, 0);   /* (g_view is g_null_game on the null backend) */
 }
 
 px_canvas *px_video_card(void) { return &g_card; }
 
 void px_video_card_commit(void)
 {
-    if (g_ceded) return;
 #ifdef PX_HAVE_KMS
-    if (g_kms && g_npanels == 2 && cbuf.map) {
-        int y;
-        for (y = 0; y < g_H; y++)
-            memcpy(cbuf.map + (size_t)y * cbuf.pitch, g_card.px + (size_t)y * (size_t)g_W, (size_t)g_W * 4);
+    if (g_kms) {
+        const int showing = panel_showing();   /* (Party's picture owns the second panel's buffer then) */
+        pr_lock_idle();   /* the presenter is not using the card panel; no write while Party has it */
+        if (!showing && !g_ceded && g_npanels == 2 && cbuf.map)
+            copy_card_to_cbuf();
+        pr_unlock();
+        return;
     }
 #endif
+    if (g_ceded) return;
 }
 
 void px_video_service(void)
 {
-    if (g_ceded) return;
 #ifdef PX_HAVE_KMS
     if (g_kms) {
-        k_events(0);
-        k_flip_queued();
+        pr_lock();   /* the presenter owns the events and flips while it runs */
+        if (!pr.dropped && !g_ceded) {
+            pr.service = 1;
+            pthread_cond_signal(&pr_cv);
+        }
+        pr_unlock();
+        return;
     }
 #endif
+    if (g_ceded) return;
 }
 
 void px_video_panel_size(int *w, int *h)
@@ -828,19 +1072,24 @@ int px_video_grab(int panel, uint32_t *dst, int w, int h)
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
         pr_lock_idle();
-        clear(dst, w, 0xFF000000u);
-        render_into(dst, w, 31, g_frame);
-        hud_over(dst, w, 1, 31);
+        render_fresh(dst, w, g_frame, g_hud_on, g_hud_fps, 1);
         pr_unlock();
         return 1;
     }
 #endif
     if (panel == g_game && !g_kms && g_null_game) {   /* (null: the picture as the panel would have it) */
         memcpy(dst, g_null_game, (size_t)w * (size_t)h * 4);
+    } else if (panel != g_game && panel_showing()) {
+        pxpanel_draw(g_panel, dst, w, w, h);   /* (the second panel as shown: Party's picture) */
     } else if (panel == g_game || (g_kms && g_npanels < 2)) {
-        clear(dst, w, 0xFF000000u);
-        render_into(dst, w, 31, g_frame);
-        hud_over(dst, w, 0, 31);
+#ifdef PX_HAVE_KMS
+        if (g_kms) {
+            pr_lock_idle();
+            render_fresh(dst, w, g_frame, g_hud_on, g_hud_fps, 0);
+            pr_unlock();
+        } else
+#endif
+            render_fresh(dst, w, g_frame, g_hud_on, g_hud_fps, 0);
     } else
         memcpy(dst, g_card.px, (size_t)w * (size_t)h * 4);
     return 1;
@@ -850,9 +1099,19 @@ int px_video_drop_master(void)
 {
 #ifdef PX_HAVE_KMS
     if (g_kms) {
+        /* the presenter is idle and marked dropped before DRM master goes: no KMS ioctl of it until take_master */
+        pr_lock_idle();
+        pr.dropped = 1;
+        pr.service = 0;
         if (k_pend >= 0) k_events(50);   /* (the last flip done first: Party copies what is on screen) */
-        if (drmDropMaster(kfd) != 0) return 0;
+        if (drmDropMaster(kfd) != 0) {
+            pr.dropped = 0;
+            pthread_cond_signal(&pr_cv);
+            pr_unlock();
+            return 0;
+        }
         g_ceded = 1;
+        pr_unlock();
         return 1;
     }
 #endif
@@ -860,8 +1119,8 @@ int px_video_drop_master(void)
     if (g_fbdev) {
         pr_lock_idle();    /* Party draws on the panel while it has the screen: no present from now on */
         pr.dropped = 1;
-        pr_unlock();
         g_ceded = 1;
+        pr_unlock();
         return 1;
     }
 #endif
@@ -873,8 +1132,13 @@ int px_video_take_master(int ms)
 {
 #ifdef PX_HAVE_KMS
     if (g_kms) {
-        if (!kms_take(ms)) return 0;
+        if (!kms_take(ms)) return 0;   /* (the presenter stays dropped until master is ours again) */
+        pr_lock();
         g_ceded = 0;
+        pr.dropped = 0;
+        pr.repaint = 1;   /* (Party's buffers are on the CRTCs: nothing is flipped before our modeset) */
+        pthread_cond_signal(&pr_cv);
+        pr_unlock();
         return 1;
     }
 #endif
@@ -897,18 +1161,16 @@ void px_video_repaint(void)
 {
 #ifdef PX_HAVE_KMS
     if (g_kms) {
-        /* Party had its own buffers on the CRTCs: ours back with a full modeset */
-        int t = k_front >= 0 ? k_front : 0;
-        k_pend = k_queued = -1;
-        planes_clean();
-        render_into((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), t, g_frame);
-        hud_over((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4), 0, t);
-        if (setcrtc(game_i(), gbuf[t].fb)) px_log("[kms] repaint: the game panel (%s)", strerror(errno));
-        k_front = t;
-        if (g_npanels == 2) {
-            px_video_card_commit();
-            if (setcrtc(1 - game_i(), cbuf.fb)) px_log("[kms] repaint: the card panel (%s)", strerror(errno));
+        /* Party had its own buffers on the CRTCs: the presenter modesets ours back (only if master is back), with the
+         * card as it is now (what changed in it while Party had the screen was not copied) */
+        px_video_card_commit();
+        pr_lock();
+        if (!pr.dropped) {
+            pr.repaint = 1;
+            pthread_cond_signal(&pr_cv);
         }
+        pr_unlock();
+        return;
     }
 #endif
 #ifdef PX_HAVE_FBDEV
@@ -921,7 +1183,7 @@ void px_video_repaint(void)
 #endif
 }
 
-int px_video_dump_ppm(const char *path)
+static int dump_panel_ppm(const char *path, int panel)
 {
     FILE *f = fopen(path, "wb");
     uint32_t *buf;
@@ -929,7 +1191,7 @@ int px_video_dump_ppm(const char *path)
     if (!f) return 0;
     buf = malloc((size_t)g_W * (size_t)g_H * 4);
     if (!buf) { fclose(f); return 0; }
-    px_video_grab(g_game, buf, g_W, g_H);
+    px_video_grab(panel, buf, g_W, g_H);
     fprintf(f, "P6\n%d %d\n255\n", g_W, g_H);
     for (i = 0; i < g_W * g_H; i++) {
         unsigned char p[3] = {(unsigned char)(buf[i] >> 16), (unsigned char)(buf[i] >> 8), (unsigned char)buf[i]};
@@ -939,3 +1201,6 @@ int px_video_dump_ppm(const char *path)
     fclose(f);
     return 1;
 }
+
+int px_video_dump_ppm(const char *path) { return dump_panel_ppm(path, g_game); }
+int px_video_dump_second_ppm(const char *path) { return dump_panel_ppm(path, 1 - g_game); }

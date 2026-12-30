@@ -40,6 +40,14 @@ static pxfdq g_fdq;              /* the fds riding on the channel's lines (pixel
 static const px_party_host *g_h; /* the host of the call in progress (for the log of what the reader drops) */
 static pxtoast_queue g_toasts;   /* Party's floating notices: filled here, drawn by the core (px_party_toasts) */
 static int g_toasts_up;
+static pxpanel g_panel;          /* Party's picture for the second panel (px_party_panel); off unless offered */
+static int g_panel_up;
+static int g_panel_on, g_panel_w, g_panel_h;          /* offered with px_party_set_panel, before px_party_open */
+static int g_panel_sent_w, g_panel_sent_h;            /* the size last said in a PANEL line (0: none yet) */
+static char g_linkst_state[16];                       /* the LINKST last sent ("" none yet: the first call sends) */
+static int g_linkst_players = -1;
+static int g_states;      /* HELLO says states + statever: set with PIXELADO_STATES_DIR (px_party_set_states) */
+static int g_statever;
 static int g_mfd = -1;          /* the frame's memfd, sent with the first release and again when its size changes */
 static size_t g_msize;
 static uint8_t *g_map;
@@ -147,6 +155,16 @@ static void rlog(const char *fmt, ...)
     g_h->log(g_h->ctx, b);
 }
 
+/* the channel is gone: from now on the core's own card shows on the second panel again (PA-GAME-031), so the
+ * picture Party gave goes at once (once; the toasts up stay on their own time) */
+static void mark_dead(void)
+{
+    if (g_dead) return;
+    g_dead = 1;
+    pxfdq_clear(&g_fdq);   /* (no fds left queued for lines that will never be read) */
+    pxpanel_clear(px_party_panel());
+}
+
 /* the bytes Party has sent so far into the line buffer, the fds with them (no blocking). 0: the channel is gone */
 static int fill_rx(void)
 {
@@ -160,7 +178,7 @@ static int fill_rx(void)
         if (k > 0) { px_rx_feed(&g_rx, b, (size_t)k); continue; }
         if (k < 0 && errno == EINTR) continue;
         if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        g_dead = 1;   /* (0: Party closed its end) */
+        mark_dead();   /* (0: Party closed its end) */
         break;
     }
     return !g_dead;
@@ -184,6 +202,23 @@ static void toast_line(const px_line *l, int fd)
     }
 }
 
+/* a PANEL_IMG (with its fd, or none) or PANEL_CLEAR line: the core's one picture takes it here, so no caller can
+ * drop an fd. With no second panel offered the image is dropped (and its fd closed) */
+static void panel_line(const px_line *l, int fd)
+{
+    if (!strcmp(l->verb, "PANEL_CLEAR")) {
+        pxpanel_clear(px_party_panel());
+        return;
+    }
+    {
+        char why[96];
+        if (!pxpanel_receive(px_party_panel(), fd, (uint32_t)px_line_num(l, "seq", 0), (int)px_line_num(l, "w", 0),
+                             (int)px_line_num(l, "h", 0), g_panel_on ? g_panel_w : 0, g_panel_on ? g_panel_h : 0, why,
+                             sizeof why))
+            rlog("[panel] dropped: %s\n", why);
+    }
+}
+
 /* what Party has sent: waits at most ms for something, then takes every whole line (into out, up to max). Toast
  * lines are the core's and never come out; only a TOAST_IMG takes an fd (pixelado/fdq.h). 0: the channel is gone */
 static int read_lines(int ms, px_line *out, int max, int *n)
@@ -199,16 +234,20 @@ static int read_lines(int ms, px_line *out, int max, int *n)
     p.revents = 0;
     if (memchr(g_rx.buf, '\n', g_rx.len)) ms = 0;   /* (px_party_up has read a line already: no waiting) */
     r = poll(&p, 1, ms);
-    if (r < 0 && errno != EINTR) { g_dead = 1; return 0; }
+    if (r < 0 && errno != EINTR) { mark_dead(); return 0; }
     if (r > 0) fill_rx();
     while (*n < max && px_rx_next_at(&g_rx, line, sizeof line, &start)) {
         px_line l;
         int fd = -1;
         int has;
         px_line_parse(&l, line);
-        has = pxfdq_take(&g_fdq, start, !strcmp(l.verb, "TOAST_IMG"), &fd);
+        has = pxfdq_take(&g_fdq, start, !strcmp(l.verb, "TOAST_IMG") || !strcmp(l.verb, "PANEL_IMG"), &fd);
         if (!strcmp(l.verb, "TOAST_IMG") || !strcmp(l.verb, "TOAST_CLEAR")) {
             toast_line(&l, has ? fd : -1);
+            continue;
+        }
+        if (!strcmp(l.verb, "PANEL_IMG") || !strcmp(l.verb, "PANEL_CLEAR")) {
+            panel_line(&l, has ? fd : -1);
             continue;
         }
         out[(*n)++] = l;
@@ -286,6 +325,16 @@ pxtoast_queue *px_party_toasts(void)
     return &g_toasts;
 }
 
+/* Party's picture for the second panel (PA-GAME-031): the channel fills it, the core's presenter shows it */
+pxpanel *px_party_panel(void)
+{
+    if (!g_panel_up) {
+        pxpanel_init(&g_panel);
+        g_panel_up = 1;
+    }
+    return &g_panel;
+}
+
 /* the value of CMD op=set: an enum's name (integer 0, fit 1, stretch 2) or its number, kept as it is (the core
  * decides what an unknown number is) */
 static int set_value(const px_line *l)
@@ -297,12 +346,38 @@ static int set_value(const px_line *l)
     return (int)px_line_num(l, "value", 0);
 }
 
-static void send_opts(int vol, int bri, int fps, int scale, int hud)
+/* CMD op=state_save/state_load slot=1..8 (PA-GAME-029): only while Party's menu is open and the game paused
+ * (execute); the answer is one STATE line, and a refusal changed nothing. Outside that moment: unsupported. */
+static void state_cmd(const px_party_host *h, const px_line *l, int execute)
+{
+    const char *op = px_line_str(l, "op", "");
+    const char *why = "unsupported";
+    int slot = (int)px_line_num(l, "slot", 0), ok = 0;
+    if (execute && slot >= 1 && slot <= 8 && h) {
+        if (!strcmp(op, "state_save")) ok = h->state_save && h->state_save(h->ctx, slot, &why);
+        else ok = h->state_load && h->state_load(h->ctx, slot, &why);
+    }
+    if (ok)
+        sendf("STATE op=%s slot=%d ok=1", !strcmp(op, "state_save") ? "save" : "load", slot);
+    else {
+        char e[64];
+        px_line_esc(e, sizeof e, why);
+        sendf("STATE op=%s slot=%d ok=0 why=%s", !strcmp(op, "state_save") ? "save" : "load", slot, e);
+    }
+}
+
+static void send_online(int online)   /* (OPT key=online by itself, when it changes with the menu open) */
+{
+    sendf("OPT key=online type=bool value=%d", online ? 1 : 0);
+}
+
+static void send_opts(int vol, int bri, int fps, int scale, int hud, int online)
 {
     sendf("OPT key=volume type=int value=%d min=0 max=100", vol);
     sendf("OPT key=brightness type=int value=%d min=5 max=100", bri);
     if (fps >= 0) sendf("OPT key=fps type=bool value=%d", fps ? 1 : 0);
     if (hud >= 0) sendf("OPT key=hud type=bool value=%d", hud ? 1 : 0);
+    if (online >= 0) sendf("OPT key=online type=bool value=%d", online ? 1 : 0);   /* PA-GAME-029 */
     if (scale >= 0) sendf("OPT key=screen.scale type=enum value=%d choices=integer,fit,stretch", scale > 2 ? 1 : scale);
     send_raw("OPTS_END", -1);
 }
@@ -321,6 +396,7 @@ int px_party_open(int fd, const char *engine, const char *caps, const char *titl
     char t[400], g[80], b[PX_LINE_MAX];
     px_party_close();
     px_party_toasts();
+    px_party_panel();
     if (fd < 0) return 0;
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM) return 0;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -333,12 +409,65 @@ int px_party_open(int fd, const char *engine, const char *caps, const char *titl
     memset(&g_fdq, 0, sizeof g_fdq);
     px_line_esc(t, sizeof t, title ? title : "");
     px_line_esc(g, sizeof g, gid ? gid : "");
-    snprintf(b, sizeof b, "HELLO role=engine engine=%s proto=1 pid=%d caps=%s resume=%d%s%s title=%s", engine,
-             (int)getpid(), caps, resume, g[0] ? " gid=" : "", g, t);
-    return send_raw(b, -1);
+    snprintf(b, sizeof b, "HELLO role=engine engine=%s proto=1 pid=%d caps=%s%s%s resume=%d%s%s title=%s", engine,
+             (int)getpid(), caps, g_states ? ",states" : "", g_panel_on ? ",panel-image" : "", resume,
+             g[0] ? " gid=" : "", g, t);
+    if (g_states) {
+        char extra[32];
+        snprintf(extra, sizeof extra, " statever=%d", g_statever);
+        strncat(b, extra, sizeof b - strlen(b) - 1);
+    }
+    if (!send_raw(b, -1)) return 0;
+    if (g_panel_on) {   /* the second panel's size, right after the HELLO (PA-GAME-031; again when it changes) */
+        if (sendf("PANEL w=%d h=%d", g_panel_w, g_panel_h)) {
+            g_panel_sent_w = g_panel_w;
+            g_panel_sent_h = g_panel_h;
+        }
+    }
+    return 1;
 }
 
 int px_party_fd(void) { return g_dead ? -1 : g_fd; }
+
+void px_party_set_panel(int on, int w, int h)
+{
+    if (on && (w <= 0 || h <= 0)) on = 0;
+    g_panel_on = on != 0;
+    g_panel_w = g_panel_on ? w : 0;
+    g_panel_h = g_panel_on ? h : 0;
+    if (g_panel_on && g_fd >= 0 && !g_dead && (w != g_panel_sent_w || h != g_panel_sent_h)) {
+        if (sendf("PANEL w=%d h=%d", w, h)) {   /* (again, when the size changes) */
+            g_panel_sent_w = w;
+            g_panel_sent_h = h;
+        }
+    }
+}
+
+void px_party_send_linkst(const char *state, int players)
+{
+    char e[32];
+    if (!state || !*state) return;
+    if (players < 0) players = 0;
+    if (!strcmp(state, g_linkst_state) && players == g_linkst_players) return;   /* once per change */
+    px_line_esc(e, sizeof e, state);
+    if (sendf("LINKST state=%s players=%d", e, players)) {
+        snprintf(g_linkst_state, sizeof g_linkst_state, "%s", state);
+        g_linkst_players = players;
+    }
+}
+
+void px_party_send_link(int on, const char *name)
+{
+    char e[200];
+    px_line_esc(e, sizeof e, name ? name : "");
+    sendf("LINK state=%s name=%s", on ? "on" : "off", on ? e : "");
+}
+
+void px_party_set_states(int on, int statever)
+{
+    g_states = on;
+    g_statever = statever;
+}
 
 int px_party_up(void)
 {
@@ -354,6 +483,10 @@ void px_party_close(void)
     if (g_fd >= 0) close(g_fd);
     g_fd = -1;
     pxfdq_clear(&g_fdq);   /* (the toasts up stay up: they leave on their own time) */
+    if (g_panel_up) pxpanel_clear(&g_panel);   /* (the second panel's picture goes with the channel) */
+    g_panel_sent_w = g_panel_sent_h = 0;
+    g_linkst_state[0] = 0;
+    g_linkst_players = -1;
     memset(&g_fdq, 0, sizeof g_fdq);
     g_dead = 0;
     if (g_map) munmap(g_map, g_msize);
@@ -369,7 +502,7 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
     g_h = h;
     static px_line in[32];
     char names[512] = "", n2[512], lan[2048] = "", l2[2048];
-    int fresh = 0, vol = 50, bri = 80, fps = -1, scale = -1, hud = -1, hold_n = 0, nin, i;
+    int fresh = 0, vol = 50, bri = 80, fps = -1, scale = -1, hud = -1, hold_n = 0, nin, i, online = -1;
     int taken = 0, held = ours, wanted = 0, quitting = 0, have_lan = 0;
     long long t0, heard, ticked, lan_at, hold_at;
     px_party_menu_result out = PX_PARTY_DONE;
@@ -382,12 +515,13 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
     }
     if (h->opts_open) h->opts_open(h->ctx, &vol, &bri, &fps, &scale);
     if (h->hud_get) hud = h->hud_get(h->ctx);
+    if (h->online_get) online = h->online_get(h->ctx);
     if (h->hold_others) hold_n = h->hold_others(h->ctx, names, sizeof names);
     if (h->lan_lines) have_lan = h->lan_lines(h->ctx, lan, sizeof lan);
     if (h->drop_master && !h->drop_master(h->ctx))
         hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
     /* what Party needs to draw first, then the screen */
-    send_opts(vol, bri, fps, scale, hud);
+    send_opts(vol, bri, fps, scale, hud, h->online_get ? h->online_get(h->ctx) : -1);
     if (have_lan) send_block(lan);
     send_hold(hold_n, names);
     {
@@ -429,6 +563,8 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
                     if (h->opt_set) h->opt_set(h->ctx, px_line_str(l, "key", ""), num);
                     px_line_esc(e, sizeof e, px_line_str(l, "key", ""));
                     sendf("OK op=set key=%s", e);
+                } else if (!strcmp(op, "state_save") || !strcmp(op, "state_load")) {
+                    state_cmd(h, l, 1);   /* (the game is paused with Party's menu) */
                 } else if (!strcmp(op, "lan")) {
                     if (h->lan_set && h->lan_set(h->ctx, (int)px_line_num(l, "mode", 0), (int)px_line_num(l, "players", 0),
                                                  px_line_str(l, "addr", ""))) {
@@ -518,13 +654,15 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
             }
         }
         if (t - ticked >= 500) {
-            int v = vol, br = bri;
+            int v = vol, br = bri, on = h->online_get ? h->online_get(h->ctx) : -1, online_changed = on != online;
             ticked = t;
+            online = on;
             if (h->opts_tick && h->opts_tick(h->ctx, &v, &br) && (v != vol || br != bri)) {
                 vol = v;
                 bri = br;
-                send_opts(vol, bri, fps, scale, hud);
-            }
+                send_opts(vol, bri, fps, scale, hud, online);
+            } else if (online_changed && online >= 0)
+                send_online(online);   /* (OPT key=online by itself when it changed, PA-GAME-029) */
         }
     }
     /* the screen back */
@@ -545,7 +683,7 @@ px_party_menu_result px_party_menu(const px_party_host *h, int ours)
 /* ---- the live menu (caps=live-menu): Party has the screen while the game keeps running behind it ---- */
 static int g_live;
 static long long g_lv_t0, g_lv_heard, g_lv_ticked, g_lv_lan_at;
-static int g_lv_taken, g_lv_vol, g_lv_bri, g_lv_fps, g_lv_scale, g_lv_hud;
+static int g_lv_taken, g_lv_vol, g_lv_bri, g_lv_fps, g_lv_scale, g_lv_hud, g_lv_online = -1;
 static char g_lv_lan[2048];
 
 int px_party_live_active(void) { return g_live; }
@@ -568,7 +706,7 @@ int px_party_live_begin(const px_party_host *h)
     if (h->lan_lines) h->lan_lines(h->ctx, lan, sizeof lan);
     if (h->drop_master && !h->drop_master(h->ctx))
         hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
-    send_opts(vol, bri, fps, scale, hud);
+    send_opts(vol, bri, fps, scale, hud, h->online_get ? h->online_get(h->ctx) : -1);
     send_block(lan);
     /* no HOLD line: a live menu never holds the group (PA-GAME-016) */
     snprintf(b, sizeof b, "SCREEN state=released reason=menu live=1 seq=%llu", (unsigned long long)g_seq);
@@ -586,6 +724,7 @@ int px_party_live_begin(const px_party_host *h)
     g_lv_fps = fps;
     g_lv_scale = scale;
     g_lv_hud = hud;
+    g_lv_online = h->online_get ? h->online_get(h->ctx) : -1;
     snprintf(g_lv_lan, sizeof g_lv_lan, "%s", lan);
     hlog(h, "[party] live menu: the screen to Party, the game goes on\n");
     return 1;
@@ -619,6 +758,8 @@ int px_party_live_poll(const px_party_host *h)
                 if (h->opt_set) h->opt_set(h->ctx, px_line_str(l, "key", ""), num);
                 px_line_esc(e, sizeof e, px_line_str(l, "key", ""));
                 sendf("OK op=set key=%s", e);
+            } else if (!strcmp(op, "state_save") || !strcmp(op, "state_load")) {
+                state_cmd(h, l, 0);   /* (the live menu never pauses: refused, nothing changes) */
             } else if (!strcmp(op, "lan")) {
                 if (h->lan_set && h->lan_set(h->ctx, (int)px_line_num(l, "mode", 0),
                                              (int)px_line_num(l, "players", 0), px_line_str(l, "addr", ""))) {
@@ -702,13 +843,15 @@ int px_party_live_poll(const px_party_host *h)
         }
     }
     if (t - g_lv_ticked >= 500) {
-        int v = g_lv_vol, br = g_lv_bri;
+        int v = g_lv_vol, br = g_lv_bri, on = h->online_get ? h->online_get(h->ctx) : -1, changed = on != g_lv_online;
         g_lv_ticked = t;
+        g_lv_online = on;
         if (h->opts_tick && h->opts_tick(h->ctx, &v, &br) && (v != g_lv_vol || br != g_lv_bri)) {
             g_lv_vol = v;
             g_lv_bri = br;
-            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, g_lv_scale, g_lv_hud);
-        }
+            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, g_lv_scale, g_lv_hud, g_lv_online);
+        } else if (changed && g_lv_online >= 0)
+            send_online(g_lv_online);
     }
     return PX_PARTY_LIVE_STILL;
 }
@@ -738,6 +881,8 @@ int px_party_poll(const px_party_host *h)
                 if (h && h->opt_set) h->opt_set(h->ctx, px_line_str(l, "key", ""), num);
                 px_line_esc(e, sizeof e, px_line_str(l, "key", ""));
                 sendf("OK op=set key=%s", e);
+            } else if (!strcmp(op, "state_save") || !strcmp(op, "state_load")) {
+                state_cmd(h, l, 0);   /* (no menu open, game running: refused, nothing changes) */
             } else if (!strcmp(op, "lan")) {
                 if (h && h->lan_set && h->lan_set(h->ctx, (int)px_line_num(l, "mode", 0),
                                                  (int)px_line_num(l, "players", 0), px_line_str(l, "addr", "")))

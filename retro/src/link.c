@@ -16,6 +16,9 @@
  *   5 HOLD    both           u16 who, u8 on
  *   6 PING / 7 PONG          u64 the sender's clock (ms), echoed
  *   8 PEER    host -> guest  u16 id, u8 present, name
+ *   9 AWAY    both           u8 on (autodiscovery: a side paused/fast-forwarding unplugs both, PA-EMU-026)
+ * Autodiscovery sessions (autolink.c) reuse this wire with role set by px_link_auto_*: the guest's HELLO
+ * carries auto=1 and its key; an auto host refuses a room guest and a room host refuses an auto guest.
  * Text payloads are PXROOM lines' key=value pairs (common/include/pixelado/line.h). */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -43,7 +46,7 @@
 #define MAXFRAME (70 * 1024)
 #define PING_MS 1000
 #define SILENT_MS 10000
-enum { T_HELLO = 1, T_WELCOME, T_DENY, T_PKT, T_HOLD, T_PING, T_PONG, T_PEER };
+enum { T_HELLO = 1, T_WELCOME, T_DENY, T_PKT, T_HOLD, T_PING, T_PONG, T_PEER, T_AWAY };
 
 typedef struct conn {
     int fd;
@@ -54,7 +57,7 @@ typedef struct conn {
 } conn;
 
 typedef struct peer {
-    int present, hold, rtt;
+    int present, hold, rtt, away;
     char name[48];
 } peer;
 
@@ -76,6 +79,8 @@ static qpkt *g_qh, *g_qt;
 static size_t g_qbytes;
 static long long g_try_until, g_next_try;
 static int g_in_deliver;
+static int g_auto, g_auto_port;   /* an autodiscovery session (autolink.c drives it; the menu never HOLDs) */
+static char g_auto_key[64];
 
 static void set_reason(const char *r) { snprintf(g_reason, sizeof g_reason, "%s", r); }
 
@@ -281,6 +286,7 @@ static void host_leave(conn *c, const char *why)
     px_log("[link] %s (client %d) left: %s", g_peer[id].name, id, why);
     g_peer[id].present = 0;
     g_peer[id].hold = 0;
+    g_peer[id].away = 0;
     host_broadcast_except(-1, put_peer2, id, 0);
     if (g_cb && g_cb->disconnected && g_started) g_cb->disconnected((uint16_t)id);
 }
@@ -298,6 +304,17 @@ static void host_hello(conn *c, const char *text)
         conn_flush(c);
         conn_free(c);
         return;
+    }
+    {   /* (an auto host only takes auto guests with its key; a room host refuses an auto guest) */
+        const int gauto = px_line_num(&l, "auto", 0) != 0;
+        if ((g_auto && (!gauto || strcmp(px_line_str(&l, "key", ""), g_auto_key))) ||
+            (!g_auto && gauto)) {
+            px_log("[link] a guest from the other mode (auto=%d, ours %d): refused", gauto, g_auto);
+            put_text(c, T_DENY, "reason=auto");
+            conn_flush(c);
+            conn_free(c);
+            return;
+        }
     }
     want = (int)px_line_num(&l, "player", -1);
     if (want > 0 && want < MAXP && want < g_cfg.players && !g_peer[want].present) id = want;
@@ -358,7 +375,7 @@ static int handle(conn *c, int type, const uint8_t *p, size_t n)
             snprintf(g_peer[g_me].name, sizeof g_peer[g_me].name, "%s", g_name);
             g_peer[g_me].present = 1;
             px_log("[link] in the host's session as client %d", g_me);
-            core_start(g_me);
+            if (!g_auto) core_start(g_me);   /* (an auto guest plugs only when autolink says so) */
         }
         return 1;
     case T_DENY:
@@ -375,8 +392,10 @@ static int handle(conn *c, int type, const uint8_t *p, size_t n)
             from = (uint16_t)c->id;   /* (a guest speaks for itself only) */
             if (to == 0 || to == 0xFFFF) enqueue(from, p + 4, n - 4);
             for (i = 0; i < MAXP; i++)
-                if (g_c[i].fd >= 0 && g_c[i].id > 0 && g_c[i].id != from && (to == 0xFFFF || to == g_c[i].id))
+                if (g_c[i].fd >= 0 && g_c[i].id > 0 && g_c[i].id != from && (to == 0xFFFF || to == g_c[i].id)) {
                     put_pkt(&g_c[i], from, to, p + 4, n - 4);
+                    conn_flush(&g_c[i]);   /* (a guest's packet for another guest goes out now, not at the next service) */
+                }
         } else
             enqueue(from, p + 4, n - 4);
         return 1;
@@ -393,7 +412,15 @@ static int handle(conn *c, int type, const uint8_t *p, size_t n)
         g_peer[who].hold = on;
         if (g_cfg.role == 1)
             for (i = 0; i < MAXP; i++)
-                if (g_c[i].fd >= 0 && g_c[i].id > 0 && g_c[i].id != who) put_hold(&g_c[i], who, on);
+                if (g_c[i].fd >= 0 && g_c[i].id > 0 && g_c[i].id != who) {
+                    put_hold(&g_c[i], who, on);
+                    conn_flush(&g_c[i]);
+                }
+        return 1;
+    }
+    case T_AWAY: {   /* (autodiscovery: the other side paused or fast-forwards: both unplug) */
+        const int id = g_cfg.role == 1 ? c->id : 0;
+        if (n >= 1 && c->id >= 0 && id >= 0 && id < MAXP) g_peer[id].away = p[0] != 0;
         return 1;
     }
     case T_PING: {
@@ -408,7 +435,10 @@ static int handle(conn *c, int type, const uint8_t *p, size_t n)
         int id = g_cfg.role == 1 ? c->id : 0;
         if (n >= 8)
             for (i = 0; i < 8; i++) t = t << 8 | p[i];
-        if (id >= 0 && id < MAXP) g_peer[id].rtt = (int)(px_now_ms() - (long long)t);
+        if (id >= 0 && id < MAXP) {
+            const long long d = px_now_ms() - (long long)t;
+            g_peer[id].rtt = d < 0 || d > 60000 ? -1 : (int)d;   /* (a peer clock far from ours: no RTT, no overflow) */
+        }
         return 1;
     }
     case T_PEER: {
@@ -494,10 +524,12 @@ static void guest_try(void)
 
 static void guest_connected(conn *c)
 {
-    char h[300], n[150], pr[150];
+    char h[512], n[150], pr[150], k[150];
     px_line_esc(n, sizeof n, g_name);
     px_line_esc(pr, sizeof pr, g_proto);
-    snprintf(h, sizeof h, "proto=%s player=%d name=%s", pr, g_cfg.player, n);
+    px_line_esc(k, sizeof k, g_auto_key);
+    snprintf(h, sizeof h, "proto=%s player=%d name=%s%s%s", pr, g_cfg.player, n,
+             g_auto ? " auto=1 key=" : "", g_auto ? k : "");
     put_text(c, T_HELLO, h);
     conn_flush(c);
     c->id = 0;   /* (the host, from here on; a member once it says WELCOME) */
@@ -694,6 +726,7 @@ int px_link_peers(void)
 void px_link_hold(int on)
 {
     int i;
+    if (g_auto) return;   /* (autodiscovery: a menu never pauses the other side; AWAY carries the pause) */
     if (g_me < 0 || g_me >= MAXP) return;
     if (g_peer[g_me].hold == on) return;
     g_peer[g_me].hold = on;
@@ -711,6 +744,7 @@ int px_link_holders(char *names, size_t cap)
     int i, k = 0;
     size_t o = 0;
     if (cap) names[0] = 0;
+    if (g_auto) return 0;   /* (autodiscovery: nobody's menu pauses anybody else's game) */
     if (g_state != PX_LINK_CONNECTED && g_state != PX_LINK_LISTENING) return 0;
     for (i = 0; i < MAXP; i++)
         if (i != g_me && g_peer[i].present && g_peer[i].hold) {
@@ -743,6 +777,149 @@ int px_link_lan_lines(char *out, size_t cap)
     }
     if (o > 0 && (size_t)o < cap) snprintf(out + o, cap - (size_t)o, "\nLAN_END");
     return 1;
+}
+
+/* ---- autodiscovery sessions (autolink.c): the same wire, driven by the pick ---- */
+int px_link_is_auto(void) { return g_auto; }
+
+int px_link_auto_role(void) { return g_auto ? g_cfg.role : 0; }
+
+int px_link_auto_port(void) { return g_auto && g_cfg.role == 1 ? g_auto_port : 0; }
+
+static void auto_setup_fields(const char *proto, const char *name, const char *key)
+{
+    snprintf(g_proto, sizeof g_proto, "%s", proto ? proto : "");
+    snprintf(g_name, sizeof g_name, "%s", name && *name ? name : "P1");
+    snprintf(g_auto_key, sizeof g_auto_key, "%s", key ? key : "");
+    g_cfg.proto = g_proto;
+    g_cfg.name = g_name;
+}
+
+/* listen on the first free port of 7067..7075 (said in the beacon); the core is not plugged yet */
+int px_link_auto_host(int max_players, const char *proto, const char *name, const char *key,
+                      const struct retro_netpacket_callback *cb)
+{
+    int port;
+    if (g_auto && g_cfg.role == 1 && g_lfd >= 0) return g_auto_port;
+    g_cb = cb;
+    auto_setup_fields(proto, name, key);
+    g_cfg.role = 1;
+    g_cfg.player = 0;
+    g_cfg.players = max_players < 2 ? 2 : max_players > MAXP ? MAXP : max_players;
+    for (port = 7067; port <= 7075; port++) {
+        struct sockaddr_in a;
+        int one = 1;
+        g_lfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (g_lfd < 0) return 0;
+        setsockopt(g_lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        fcntl(g_lfd, F_SETFL, fcntl(g_lfd, F_GETFL) | O_NONBLOCK);
+        fcntl(g_lfd, F_SETFD, FD_CLOEXEC);
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t)port);
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(g_lfd, (struct sockaddr *)&a, sizeof a) == 0 && listen(g_lfd, 4) == 0) break;
+        close(g_lfd);
+        g_lfd = -1;
+    }
+    if (port > 7075) {
+        px_log("[link] no free port of 7067-7075 to host on");
+        g_cfg.role = 0;
+        return 0;
+    }
+    g_auto = 1;
+    g_auto_port = port;
+    g_me = 0;
+    g_peer[0].present = 1;
+    g_peer[0].away = 0;
+    g_peer[0].rtt = 0;
+    snprintf(g_peer[0].name, sizeof g_peer[0].name, "%s", g_name);
+    g_state = PX_LINK_LISTENING;
+    return port;
+}
+
+int px_link_auto_join(const char *addr, int port, const char *proto, const char *name, const char *key,
+                      const struct retro_netpacket_callback *cb)
+{
+    if (g_auto && g_cfg.role == 2 &&
+        (g_state == PX_LINK_CONNECTING || g_state == PX_LINK_CONNECTED || g_c[0].fd >= 0))
+        return 1;   /* (already joining or joined) */
+    g_cb = cb;
+    auto_setup_fields(proto, name, key);
+    g_cfg.role = 2;
+    g_cfg.port = port;
+    snprintf(g_addr, sizeof g_addr, "%s", addr ? addr : "");
+    g_cfg.addr = g_addr;
+    g_auto = 1;
+    g_auto_port = 0;
+    g_me = -1;
+    g_state = PX_LINK_CONNECTING;
+    g_try_until = px_now_ms() + 5000;
+    g_next_try = 0;
+    return 1;
+}
+
+void px_link_auto_stop(void)
+{
+    int i;
+    core_stop();
+    for (i = 0; i < MAXP; i++) conn_free(&g_c[i]);
+    drop_queue();
+    if (g_lfd >= 0) close(g_lfd);
+    g_lfd = -1;
+    g_auto = 0;
+    g_auto_port = 0;
+    g_cfg.role = 0;
+    g_me = -1;
+    memset(g_peer, 0, sizeof g_peer);
+    for (i = 0; i < MAXP; i++) g_peer[i].rtt = -1;
+    g_state = PX_LINK_OFF;
+}
+
+void px_link_away(int on)
+{
+    int i;
+    uint8_t v = on ? 1 : 0;
+    if (g_cfg.role == 1) {
+        for (i = 0; i < MAXP; i++)
+            if (g_c[i].fd >= 0 && g_c[i].id > 0) { conn_put(&g_c[i], T_AWAY, &v, 1, NULL, 0); conn_flush(&g_c[i]); }
+    } else if (g_cfg.role == 2 && g_c[0].fd >= 0 && g_state == PX_LINK_CONNECTED) {
+        conn_put(&g_c[0], T_AWAY, &v, 1, NULL, 0);
+        conn_flush(&g_c[0]);
+    }
+}
+
+int px_link_peer_away(void)
+{
+    int i;
+    for (i = 0; i < MAXP; i++)
+        if (i != g_me && g_peer[i].present && g_peer[i].away) return 1;
+    return 0;
+}
+
+const char *px_link_other_name(void)
+{
+    int i;
+    for (i = 0; i < MAXP; i++)
+        if (i != g_me && g_peer[i].present && g_peer[i].name[0]) return g_peer[i].name;
+    return "";
+}
+
+void px_link_plug(void)
+{
+    if (!g_started && g_me >= 0) core_start(g_me);
+}
+
+void px_link_unplug(void) { core_stop(); }
+
+int px_link_plugged(void) { return g_started; }
+
+/* in a room: as today (a session is up). In autodiscovery: plugged, with a peer, and the game using the link */
+int px_link_using(void)
+{
+    if (g_auto)
+        return g_started && px_link_peers() > 1 && px_core_link_in_use();
+    return g_cfg.role != 0 && (g_state == PX_LINK_LISTENING || g_state == PX_LINK_CONNECTED);
 }
 
 void px_link_stop(void)
