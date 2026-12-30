@@ -143,6 +143,7 @@ typedef struct px_link_cfg {
 int px_link_start(const px_link_cfg *cfg, const struct retro_netpacket_callback *cb);
 void px_link_service(int deliver);    /* the sockets; deliver: packets to the core (between frames only) */
 int px_link_state(void);
+int px_link_retrying(void);   /* a lost room guest is retrying the host (no lost/failed to the room yet) */
 const char *px_link_reason(void);
 int px_link_peers(void);              /* players in the session, us included (0: no session) */
 int px_link_id(void);

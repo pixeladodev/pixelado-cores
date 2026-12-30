@@ -472,7 +472,9 @@ static void room_track(void)
     if (st == g_said_state) return;
     if (st == PX_LINK_LISTENING && g_said_state < 0) px_room_session("listening", NULL);
     else if (st == PX_LINK_CONNECTED && g_role == 2) px_room_session("connected", NULL);
-    else if (st == PX_LINK_LOST) px_room_session("lost", px_link_reason());
+    else if (st == PX_LINK_LOST) {
+        if (!px_link_retrying()) px_room_session("lost", px_link_reason());   /* (while retrying, the room hears nothing: it reconnects or fails at the deadline) */
+    }
     else if (st == PX_LINK_FAILED) px_room_session("failed", px_link_reason());
     g_said_state = st;
 }

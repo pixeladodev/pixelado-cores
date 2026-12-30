@@ -78,6 +78,7 @@ static peer g_peer[MAXP];  /* by client id */
 static qpkt *g_qh, *g_qt;
 static size_t g_qbytes;
 static long long g_try_until, g_next_try;
+static long long g_retry_until;   /* a lost room guest retries the host until here (2 min) */
 static int g_in_deliver;
 static int g_auto, g_auto_port;   /* an autodiscovery session (autolink.c drives it; the menu never HOLDs) */
 static char g_auto_key[64];
@@ -316,6 +317,22 @@ static void host_hello(conn *c, const char *text)
             return;
         }
     }
+    {   /* a guest whose connection dropped and came back (the host has not
+         * noticed yet): the same name takes its old seat over */
+        const char *nm = px_line_str(&l, "name", "");
+        if (nm[0])
+            for (i = 1; i < MAXP; i++)
+                if (g_peer[i].present && !strcmp(g_peer[i].name, nm)) {
+                    int k;
+                    /* only a connection that went quiet: two players may well have the same name */
+                    for (k = 0; k < MAXP; k++)
+                        if (g_c[k].fd >= 0 && g_c[k].id == i && px_now_ms() - g_c[k].heard > 3 * PING_MS) {
+                            host_leave(&g_c[k], "replaced");
+                            break;
+                        }
+                    if (k < MAXP) break;
+                }
+    }
     want = (int)px_line_num(&l, "player", -1);
     if (want > 0 && want < MAXP && want < g_cfg.players && !g_peer[want].present) id = want;
     for (i = 1; id < 0 && i < MAXP && i < g_cfg.players; i++)
@@ -363,7 +380,9 @@ static int handle(conn *c, int type, const uint8_t *p, size_t n)
         if (g_cfg.role == 1 && c->id < 0) host_hello(c, text);
         return c->fd >= 0;
     case T_WELCOME:
-        if (g_cfg.role == 2 && g_state == PX_LINK_CONNECTING) {
+        if (g_cfg.role == 2 && (g_state == PX_LINK_CONNECTING ||
+                                (g_state == PX_LINK_LOST && g_retry_until > px_now_ms()))) {
+            g_retry_until = 0;
             char line[PX_LINE_MAX];
             px_line l;
             snprintf(line, sizeof line, "WELCOME %s", text);
@@ -379,6 +398,8 @@ static int handle(conn *c, int type, const uint8_t *p, size_t n)
         }
         return 1;
     case T_DENY:
+        /* coming back while our old seat still looks taken: tried again until the host lets it go */
+        if (g_state == PX_LINK_LOST && g_retry_until > px_now_ms() && strstr(text, "full")) return 0;
         px_log("[link] the host refused us (%s)", text);
         set_reason(strstr(text, "version") ? "version" : strstr(text, "full") ? "full" : "denied");
         g_state = PX_LINK_FAILED;
@@ -615,6 +636,19 @@ void px_link_service(int deliver_now)
             guest_try();
         }
     }
+    if (g_state == PX_LINK_LOST && g_cfg.role == 2 && !g_auto) {
+        if (now >= g_retry_until) {
+            px_log("[link] the host did not come back in 2 min");
+            conn_free(&g_c[0]);
+            g_state = PX_LINK_FAILED;   /* (the reason stays host-gone/host-silent) */
+            return;
+        }
+        if (g_c[0].fd >= 0 && now - g_c[0].opened > 6000) conn_free(&g_c[0]);   /* (a try the network swallowed) */
+        if (g_c[0].fd < 0 && now >= g_next_try) {
+            g_next_try = now + 2000;
+            guest_try();
+        }
+    }
     if (g_lfd >= 0) {
         pf[n].fd = g_lfd;
         pf[n].events = POLLIN;
@@ -663,6 +697,11 @@ void px_link_service(int deliver_now)
                         for (i = 0; i < MAXP; i++) g_peer[i].hold = 0;
                         set_reason("host-gone");
                         g_state = PX_LINK_LOST;
+                        if (!g_auto) {
+                            g_retry_until = now + 120000;
+                            g_next_try = now + 2000;
+                            px_log("[link] retrying the host for 2 min");
+                        }
                         core_stop();
                         return;
                     } else
@@ -698,6 +737,11 @@ void px_link_service(int deliver_now)
                 for (i = 0; i < MAXP; i++) g_peer[i].hold = 0;
                 set_reason("host-silent");
                 g_state = PX_LINK_LOST;
+                if (!g_auto) {
+                    g_retry_until = now + 120000;
+                    g_next_try = now + 2000;
+                    px_log("[link] retrying the host for 2 min");
+                }
                 core_stop();
                 return;
             }
@@ -712,6 +756,7 @@ void px_link_service(int deliver_now)
 }
 
 int px_link_state(void) { return g_state; }
+int px_link_retrying(void) { return g_state == PX_LINK_LOST && g_retry_until > px_now_ms(); }
 const char *px_link_reason(void) { return g_reason; }
 int px_link_id(void) { return g_me; }
 
@@ -926,6 +971,16 @@ void px_link_stop(void)
 {
     int i;
     core_stop();
+    if (g_cfg.role == 1) {
+        for (i = 0; i < MAXP; i++)
+            if (g_c[i].fd >= 0 && g_c[i].id > 0) {
+                put_text(&g_c[i], T_DENY, "reason=bye");
+                conn_flush(&g_c[i]);
+            }
+        for (i = 0; i < MAXP; i++)
+            if (g_c[i].fd >= 0 && g_c[i].id > 0)
+                conn_flush(&g_c[i]);
+    }
     for (i = 0; i < MAXP; i++) {
         if (g_c[i].fd >= 0) conn_flush(&g_c[i]);
         conn_free(&g_c[i]);
