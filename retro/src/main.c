@@ -4,6 +4,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "cable_tune.h"
 #include "ffsound.h"
 #include "px.h"
 #include "pixelado/line.h"
@@ -130,6 +131,24 @@ static void cab_line(long long dt_ms)
            g_cab.late,
            px_audio_underruns_total() - g_cab.under0,
            child ? (g_cab.win_ahead ? "on" : "off") : "-");
+}
+/* Runtime cable options (patch 0009): PIXELADO_CABLE_TUNE="key=value,...", read once here at start and applied
+ * through the core. One summary line with the number of keys the core accepted and one line per rejected key;
+ * values are never logged. The guest-ahead switch below (cable.ahead / PIXELADO_CABLE_AHEAD) is applied after
+ * this and wins for the "ahead" key. A missing or malformed variable changes nothing. */
+static void cab_tune_reject(void *ctx, const char *key)
+{
+    (void)ctx;
+    px_log("[cable] tune rejected: %s", key);
+}
+static void cab_tune_apply(void)
+{
+    const char *e = getenv("PIXELADO_CABLE_TUNE");
+    int applied;
+    if (!e)
+        return;
+    applied = px_cable_tune_apply(e, px_core_cable_tune, cab_tune_reject, NULL);
+    px_log("[cable] tune: %d keys applied", applied);
 }
 static void cab_roll(long long now_ms)
 {
@@ -951,6 +970,7 @@ int main(int argc, char **argv)
         g_cab.win_index = 0;
         g_cab.win_ahead = cab_ahead_for(0);
         g_cab.under0 = px_audio_underruns_total();
+        cab_tune_apply();
         if (g_cab.active)
             px_core_cable_set_ahead(g_cab.win_ahead);
     }

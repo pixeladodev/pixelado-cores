@@ -191,6 +191,8 @@ int px_core_link_child(void);
  * cable core) and the guest-ahead switch (patch 0006) */
 int px_core_cable_stats(unsigned long long *vals, int n, int reset);
 void px_core_cable_set_ahead(int on);
+/* runtime cable options (patch 0009): one key by name, 1 = known and in range, 0 = unknown or clamped */
+int px_core_cable_tune(const char *key, int value);
 int px_core_cable_want_next(void);   /* the guest asks for the next frame right away (present this one first) */
 /* the core's link lifecycle: the game is using the link, and a peer may be plugged/unplugged now (no transfer in flight);
  * weak in the core, as the cable pacer's: without them 0 and 1 */

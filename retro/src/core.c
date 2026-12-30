@@ -403,6 +403,11 @@ void px_core_cable_set_ahead(int on)
 {
     if (pixelado_core_cable_set_ahead) pixelado_core_cable_set_ahead(on);
 }
+extern int pixelado_core_cable_tune(const char *key, int value) __attribute__((weak));
+int px_core_cable_tune(const char *key, int value)
+{
+    return pixelado_core_cable_tune ? pixelado_core_cable_tune(key, value) : 0;
+}
 extern int pixelado_core_cable_want_next(void) __attribute__((weak));
 int px_core_cable_want_next(void)
 {

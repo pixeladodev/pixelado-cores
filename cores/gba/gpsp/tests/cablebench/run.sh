@@ -14,5 +14,5 @@ set -- -v "$REPO:/cores:ro"
 if [ -n "${PIXELADO_CORE_GPSP_GIT:-}" ]; then set -- "$@" -v "$PIXELADO_CORE_GPSP_GIT:/gpsp-git:ro" -e PIXELADO_CORE_GPSP_GIT=/gpsp-git; fi
 docker run --rm --platform linux/arm64 -e FS="${FS:-}" -e FS_PLAYERS="${FS_PLAYERS:-}" -e FS_DELAYS="${FS_DELAYS:-}" \
     -e FS_JITTER="${FS_JITTER:-}" -e FS_SPIKE="${FS_SPIKE:-}" -e FS_SPIKE_EVERY="${FS_SPIKE_EVERY:-}" \
-    -e FS_FRAMES="${FS_FRAMES:-}" -e FRAMES="${FRAMES:-}" "$@" "$IMAGE" \
+    -e FS_FRAMES="${FS_FRAMES:-}" -e FRAMES="${FRAMES:-}" -e PIXELADO_CABLE_TUNE="${PIXELADO_CABLE_TUNE:-}" "$@" "$IMAGE" \
     sh /cores/cores/gba/gpsp/tests/cablebench/in-container.sh

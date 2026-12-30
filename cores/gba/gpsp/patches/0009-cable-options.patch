@@ -1,0 +1,529 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index d7c2578..587639d 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -512,6 +512,13 @@ void pixelado_core_cable_set_ahead(int on) {
+     serialcable_set_ahead(on);
+ }
+ 
++// Pixelado frontend (patch 0009): set one runtime cable option by key name (see serialcable_tune). Unlike the
++// guest-ahead switch it is not gated on the serial mode: it is applied once at start, before a link begins,
++// and is inert outside a cable session.
++int pixelado_core_cable_tune(const char *key, int value) {
++  return serialcable_tune(key, value);
++}
++
+ int pixelado_core_cable_want_next(void) {
+   return serial_mode == SERIAL_MODE_SERIAL_CABLE ? serialcable_want_next() : 0;
+ }
+diff --git a/serial.h b/serial.h
+index 6368a1b..10493d6 100644
+--- a/serial.h
++++ b/serial.h
+@@ -97,6 +97,7 @@ void serialcable_lookahead_run(void);
+ void serialcable_note_cache_flush(void);
+ long long serialcable_parent_frame_us(void);
+ void serialcable_set_ahead(int on);
++int serialcable_tune(const char *key, int value);  // patch 0009: one runtime cable option by key (see serial_cable.c)
+ int serialcable_want_next(void);
+ int serialcable_stats(unsigned long long *vals, int n, int reset);
+ bool serialcable_link_child(void);
+diff --git a/serial_cable.c b/serial_cable.c
+index c035c63..f833529 100644
+--- a/serial_cable.c
++++ b/serial_cable.c
+@@ -175,20 +175,12 @@ void netpacket_message(const char *text);
+ #define CBL_POLL_CYCLES        4096      // Children poll the network ~68 times per frame
+ #define CBL_TICK_CYCLES        35112     // Parent reports its clock 8 times per frame
+ #define CBL_ACTIVE_CYCLES      (60 * CBL_FRAME_CYCLES)  // The link is in use for ~1s after a transfer
+-#define CBL_SLACK_CYCLES       2048      // How far past the parent clock a child can run
+ #define CBL_FRAME_CYCLES        280896
+ #define CBL_ALIGN_CYCLES       (CBL_FRAME_CYCLES / 16)   // Frame alignment step
+-#define CBL_AHEAD_MAX_CYCLES   (CBL_FRAME_CYCLES / 4)    // Longest wait for a transfer we get ahead of
+-#define CBL_AHEAD_MARGIN       256       // ...and how much further we go, just in case
+-#define CBL_EARLY_STREAK       64        // Well behaved transfers it takes to send words early
+-#define CBL_EARLY_STREAK_MAX   4096      // ...twice as many after each wrong one, up to this
+-#define CBL_EARLY_CONFIRM      (CBL_FRAME_CYCLES / 8)    // A child says its early word still holds this often
+-#define CBL_EARLY_FRESH        (CBL_FRAME_CYCLES * 3 / 2)  // The parent takes it if it held this recently
+ #define CBL_EARLY_LOG          64        // Early words a child keeps track of, per transfer
+ #define CBL_MAX_LAG_CYCLES     CBL_FRAME_CYCLES   // A child that fell behind does not owe more than this
+ #define CBL_MAX_SPACING_CYCLES CBL_ACTIVE_CYCLES  // Time between transfers a child gives its game too
+ #define CBL_STATUS_EVERY       60        // Frames between two status reports, changed or not
+-#define CBL_CATCHUP_CYCLES     (CBL_FRAME_CYCLES * 3 / 2)  // A child this far behind runs an extra frame
+ 
+ // Host-time limits for the blocking waits (microseconds).
+ // Giving up on a word means the game gets a console that is not there, and
+@@ -201,18 +193,67 @@ void netpacket_message(const char *text);
+ // The price is a console that freezes this long, once, when the other one
+ // really stops (paused, in the menu): it is not waited for again until it
+ // is back.
+-#define CBL_PARENT_TIMEOUT_US  1000000   // Waiting for the children words
+-#define CBL_CHILD_TIMEOUT_US   1000000   // Waiting for the parent to catch up
+-#define CBL_SPIN_US            1000      // An answer this close is waited for spinning
+-#define CBL_SHORT_NAP_US       100       // ...later ones with short naps (if they are short)
+ #define CBL_NAP_COARSE_US      1500      // A short nap that took this long was not
+ #define CBL_NAP_COARSE_MAX     3         // That many in a row: this system has none
+-#define CBL_NAP_AFTER_US       8000      // Peer is stuck: longer naps while we wait
+-#define CBL_NAP_US             500
+ #define CBL_NOCLOCK_POLLS      20000     // Clock did not move in this many polls: there is none
+ #define CBL_NOCLOCK_MAX_POLLS  100000    // Limit for the waits in that case
+ #define CBL_FRAME_US           16743     // A frame (59.73 fps)
+ 
++// Runtime cable options (patch 0009): the timing values that were #defines in the patches above, held in one
++// struct and read in the hot paths as plain ints. serialcable_tune() (near serialcable_set_ahead) sets one key
++// at a time, before a link starts; the defaults are the ones below. la_burst is clamped to
++// the burst arrays' capacity (CBL_LA_CAPACITY) and may be 0, which switches the look-ahead off. ahead mirrors
++// the guest-ahead switch: serialcable_set_ahead() is the same switch, live, and wins over a set value.
++typedef struct {
++  int la_burst;          // longest burst the look-ahead predicts (0 = off)
++  int la_settle;         // emulated cycles SIOMLT_SEND is left alone before its word counts as settled
++  int la_wait;           // ...or the cycles the game is given to write it
++  int la_total;          // cap on the cycles of one speculation
++  int la_slice;          // cycles between two look-ahead checks
++  int la_skip_first;     // bursts skipped after a miss
++  int la_skip_max;       // ...doubling up to this
++  int early_streak;      // well behaved transfers before words go early
++  int early_streak_max;  // ...twice as many after each wrong one, up to this
++  int early_confirm;     // cycles between two confirmations of an early word
++  int early_fresh;       // the parent takes an early word confirmed this recently
++  int ahead_max;         // longest wait for a transfer a child gets ahead of
++  int ahead_margin;      // ...and how much further it goes
++  int catchup;           // a child this far behind runs an extra frame
++  int slack;             // how far past the parent clock a child can run
++  int spin_us;           // an answer this close is waited for spinning
++  int nap_us;            // a long nap
++  int short_nap_us;      // ...later ones with short naps
++  int nap_after_us;      // the peer is stuck: longer naps from here
++  int parent_timeout_us; // giving up on the children words
++  int child_timeout_us;  // giving up on the parent clock
++  int ahead;             // the guest-ahead switch (serialcable_set_ahead); see above
++} cable_tuning_t;
++
++static cable_tuning_t ctune = {
++  32,      // la_burst
++  1024,     // la_settle
++  6000,    // la_wait
++  100000,  // la_total
++  128,     // la_slice
++  16,       // la_skip_first
++  1024,    // la_skip_max
++  256,      // early_streak
++  8192,    // early_streak_max
++  35112,   // early_confirm (CBL_FRAME_CYCLES / 8)
++  421344,  // early_fresh (CBL_FRAME_CYCLES * 3 / 2)
++  70224,   // ahead_max (CBL_FRAME_CYCLES / 4)
++  256,     // ahead_margin
++  421344,  // catchup (CBL_FRAME_CYCLES * 3 / 2)
++  2048,    // slack
++  1000,    // spin_us
++  500,     // nap_us
++  100,     // short_nap_us
++  8000,    // nap_after_us
++  1000000, // parent_timeout_us
++  1000000, // child_timeout_us
++  0,       // ahead (off by default, as cbl_ahead_on)
++};
++
+ // Transfer timings, see serial.c
+ static const u16 multi_cycles[4] = { 31457, 7864, 5242, 2621 };
+ #define NORMAL_CYC_256KHZ_8BIT   524
+@@ -222,14 +263,8 @@ static const u16 multi_cycles[4] = { 31457, 7864, 5242, 2621 };
+ 
+ // Look-ahead (patch 0003): the child predicts its own words for the rest of a burst. See the child and parent
+ // sections below.
+-#define CBL_LA_MAX_BURST       32
++#define CBL_LA_CAPACITY        64  // Burst arrays and prediction packets hold at most this many words; la_burst (below) may only lower it
+ #define CBL_LA_SLOTS           64   // predictions indexed by seq & (SLOTS - 1)
+-#define CBL_LA_SETTLE_CYCLES   1024  // SIOMLT_SEND left alone this long: its word is settled
+-#define CBL_LA_WAIT_CYCLES     6000 // ...or the game is given this long to write it
+-#define CBL_LA_TOTAL_CYCLES    100000 // cap on the whole speculation
+-#define CBL_LA_SLICE_CYCLES    128  // emulated cycles between look-ahead checks
+-#define CBL_LA_SKIP_FIRST      16    // bursts skipped after a miss, doubling...
+-#define CBL_LA_SKIP_MAX        1024 // ...up to this; a clean run halves it back
+ 
+ typedef struct {
+   u8 type;
+@@ -360,10 +395,10 @@ static struct {
+   u32 la_usual;
+   u8 la_cur_open;
+   u32 la_cur_n;
+-  u16 la_cur_pwords[CBL_LA_MAX_BURST];
++  u16 la_cur_pwords[CBL_LA_CAPACITY];
+   u8 la_last_valid;
+   u32 la_last_n;
+-  u16 la_last_pwords[CBL_LA_MAX_BURST];
++  u16 la_last_pwords[CBL_LA_CAPACITY];
+   u8 la_prev_valid;
+   u32 la_prev_n;
+   u32 la_this_idx;               // Index of the transfer in flight within the current burst
+@@ -435,10 +470,10 @@ static void la_burst_closed(void)
+ {
+   if (cbl.la_burst_active && !cbl.la_burst_had_miss &&
+       cbl.la_burst_checked >= cbl.la_burst_sent) {
+-    if (cbl.la_backoff > CBL_LA_SKIP_FIRST)
++    if (cbl.la_backoff > (u32)ctune.la_skip_first)
+       cbl.la_backoff /= 2;
+-    if (cbl.la_backoff < CBL_LA_SKIP_FIRST)
+-      cbl.la_backoff = CBL_LA_SKIP_FIRST;
++    if (cbl.la_backoff < (u32)ctune.la_skip_first)
++      cbl.la_backoff = (u32)ctune.la_skip_first;
+   }
+   cbl.la_burst_active = 0;
+   cbl.la_burst_had_miss = 0;
+@@ -470,7 +505,7 @@ static void la_child_xfer(u32 pclock, u16 pword)
+       cbl.la_prev_n = cbl.la_last_n;
+       cbl.la_last_valid = 1;
+       cbl.la_last_n = n;
+-      for (i = 0; i < CBL_LA_MAX_BURST; i++)
++      for (i = 0; i < CBL_LA_CAPACITY; i++)
+         cbl.la_last_pwords[i] = (i < n) ? cbl.la_cur_pwords[i] : 0;
+     }
+     cbl.la_cur_open = 1;
+@@ -481,7 +516,7 @@ static void la_child_xfer(u32 pclock, u16 pword)
+     }
+     else if (cbl.la_last_valid && cbl.la_prev_valid &&
+              cbl.la_last_n == cbl.la_prev_n &&
+-             cbl.la_last_n >= 2 && cbl.la_last_n <= CBL_LA_MAX_BURST) {
++             cbl.la_last_n >= 2 && cbl.la_last_n <= (u32)ctune.la_burst) {
+       cbl.la_burst_eligible = 1;
+       cbl.la_burst_pred_n = cbl.la_last_n;
+     }
+@@ -492,7 +527,7 @@ static void la_child_xfer(u32 pclock, u16 pword)
+   cbl.la_prev_pclock = pclock;
+   cbl.la_have_prev = 1;
+   cbl.la_this_idx = cbl.la_cur_n;
+-  if (cbl.la_cur_n < CBL_LA_MAX_BURST)
++  if (cbl.la_cur_n < CBL_LA_CAPACITY)
+     cbl.la_cur_pwords[cbl.la_cur_n] = pword;
+   if (cbl.la_cur_n != 0xFFFFFFFFu)
+     cbl.la_cur_n++;
+@@ -519,12 +554,12 @@ static bool la_check_real_word(u32 seq, u16 word)
+   if (cbl.la_burst_active) {
+     cbl.la_burst_had_miss = 1;
+     if (!cbl.la_burst_miss_counted) {
+-      u32 skip = cbl.la_backoff ? cbl.la_backoff : CBL_LA_SKIP_FIRST;
++      u32 skip = cbl.la_backoff ? cbl.la_backoff : (u32)ctune.la_skip_first;
+       cbl.la_burst_miss_counted = 1;
+       cbl.la_skip = skip;
+-      if (skip < CBL_LA_SKIP_MAX)
++      if (skip < (u32)ctune.la_skip_max)
+         skip *= 2;
+-      cbl.la_backoff = MIN(skip, CBL_LA_SKIP_MAX);
++      cbl.la_backoff = MIN(skip, (u32)ctune.la_skip_max);
+     }
+   }
+   return cbl.s_taken && cbl.s_tword == pred;
+@@ -733,7 +768,7 @@ void serialcable_reset(void) {
+   cbl.la_burst_checked = 0;
+   memset(cbl.la_pred_valid, 0, sizeof cbl.la_pred_valid);
+   cbl.la_skip = 0;
+-  cbl.la_backoff = CBL_LA_SKIP_FIRST;
++  cbl.la_backoff = (u32)ctune.la_skip_first;
+   cbl.m_la_prev_valid = 0;
+   cbl.m_la_prev_clock = 0;
+   cbl.m_la_usual = 0;
+@@ -843,16 +878,16 @@ static bool cable_wait_step(cable_wait_t *w, u32 timeout_us) {
+   }
+   // Answers take a couple of ms at most. Past that the other console is
+   // stuck somewhere (menu, pause), and there is no point in spinning.
+-  if (elapsed > CBL_NAP_AFTER_US)
+-    usleep(CBL_NAP_US);
+-  else if (elapsed > CBL_SPIN_US && nap_coarse < CBL_NAP_COARSE_MAX) {
++  if (elapsed > ctune.nap_after_us)
++    usleep(ctune.nap_us);
++  else if (elapsed > ctune.spin_us && nap_coarse < CBL_NAP_COARSE_MAX) {
+     // Not that close after all (the network takes its milliseconds): a CPU
+     // core spinning all that time, on every wait, is most of what this
+     // cable would cost (heat and battery on a handheld). A short nap makes
+     // the answer a fraction of a millisecond late at worst, where timers
+     // are fine; where they are not, we go on spinning.
+     w->napped = now;
+-    usleep(CBL_SHORT_NAP_US);
++    usleep(ctune.short_nap_us);
+   }
+   else
+     // The answer is on its way: let whatever brings it in (the network
+@@ -941,7 +976,7 @@ static void parent_commit(u32 *d, u32 *e) {
+         cbl.peer[i].reply[cbl.m_seq & 1].seq == cbl.m_seq &&
+         cbl.peer[i].reply[cbl.m_seq & 1].mode == XMODE_MULTI &&
+         cbl.peer[i].reply[cbl.m_seq & 1].early &&
+-        (s32)(cbl.clock - cbl.peer[i].reply[cbl.m_seq & 1].clock) <= (s32)CBL_EARLY_FRESH) {
++        (s32)(cbl.clock - cbl.peer[i].reply[cbl.m_seq & 1].clock) <= (s32)ctune.early_fresh) {
+       // Its word is here already (sent early), and the child said it still
+       // had it a moment ago: the game would have to change it right before
+       // the transfer for it to be wrong (a WiFi hiccup that kept the child
+@@ -1100,7 +1135,7 @@ static bool parent_complete(void) {
+   // they arrive: that is what keeps the transfer consistent on both ends.
+   // (Receiving packets re-enters serialcable_net_receive)
+   while ((missing = parent_missing())) {
+-    if (!cable_wait_step(&wait, CBL_PARENT_TIMEOUT_US)) {
++    if (!cable_wait_step(&wait, ctune.parent_timeout_us)) {
+       // Do not stall again until they show signs of life.
+       for (i = 1; i <= 3; i++)
+         if (missing & (1 << i))
+@@ -1218,7 +1253,7 @@ static bool child_wait(u32 timeout_us) {
+ #define CBL_EARLY_SETTLE(c)    ((c) * 3)
+ 
+ static bool cand_ready(void) {
+-  return cbl.s_cand.streak >= MAX(cbl.s_cand.need, CBL_EARLY_STREAK);
++  return cbl.s_cand.streak >= MAX(cbl.s_cand.need, ctune.early_streak);
+ }
+ 
+ // Latch the word the game wants to send and hand it to the parent. It is
+@@ -1235,10 +1270,10 @@ static void child_send_word(void) {
+   // the game had at the transfer many times in a row.
+   if (cbl.s_cand.valid && cbl.s_cand.seq == cbl.s_seq) {
+     cbl.s_cand.streak = (word == cbl.s_cand.word) ?
+-      cbl.s_cand.streak + (cbl.s_cand.streak < CBL_EARLY_STREAK_MAX) : 0;
++      cbl.s_cand.streak + (cbl.s_cand.streak < ctune.early_streak_max) : 0;
+     // A long good run: the extra streak a wrong word asked for goes.
+-    if (cbl.s_cand.streak >= MAX(cbl.s_cand.need, CBL_EARLY_STREAK) * 2 &&
+-        cbl.s_cand.need > CBL_EARLY_STREAK)
++    if (cbl.s_cand.streak >= MAX(cbl.s_cand.need, ctune.early_streak) * 2 &&
++        cbl.s_cand.need > ctune.early_streak)
+       cbl.s_cand.need /= 2;
+   }
+   cbl.s_cand.valid = 0;
+@@ -1250,7 +1285,7 @@ static void child_send_word(void) {
+     // have taken it then).
+     u32 i;
+     for (i = 0; i < cbl.s_elog_n; i++)
+-      if ((s32)(cbl.s_xclock - cbl.s_elog_conf[i]) <= (s32)CBL_EARLY_FRESH) {
++      if ((s32)(cbl.s_xclock - cbl.s_elog_conf[i]) <= (s32)ctune.early_fresh) {
+         cbl.s_taken = 1;
+         cbl.s_tword = cbl.s_elog_word[i];
+         break;
+@@ -1269,8 +1304,8 @@ static void child_send_word(void) {
+         // streak each time before words go early again.
+         CBL_DEBUG_LOG("Early word for %u was wrong\n", cbl.s_seq);
+         cbl.s_cand.streak = 0;
+-        cbl.s_cand.need = MIN(MAX(cbl.s_cand.need, CBL_EARLY_STREAK) * 2,
+-                              CBL_EARLY_STREAK_MAX);
++        cbl.s_cand.need = MIN(MAX(cbl.s_cand.need, ctune.early_streak) * 2,
++                              ctune.early_streak_max);
+       }
+     }
+   }
+@@ -1339,7 +1374,7 @@ static void child_confirm_early(void) {
+       !cbl.q_count && !cbl.s_epost && in_multi_mode() &&
+       !la_pred_for(cbl.s_seq + 1) &&
+       cbl.s_elog_n < CBL_EARLY_LOG &&
+-      (s32)(cbl.s_time - cbl.s_econf) >= CBL_EARLY_CONFIRM &&
++      (s32)(cbl.s_time - cbl.s_econf) >= ctune.early_confirm &&
+       read_ioreg(REG_SIOMLT_SEND) == cbl.s_eword)
+     child_early_out();
+ }
+@@ -1504,7 +1539,7 @@ static bool child_xfer(const cable_event *ev) {
+     // or a bit less if we are ahead (never by much, the game needs its time).
+     if (cbl.s_live && !cbl.s_resync) {
+       s32 behind = (s32)(ev->c - wait - cbl.s_time);
+-      if (behind > CBL_SLACK_CYCLES) {        // (Clocks are not that accurate)
++      if (behind > ctune.slack) {        // (Clocks are not that accurate)
+         // How far behind the parent clock we are at this transfer: one round
+         // trip of emulated time, give or take the pacing. Remember it (EWMA)
+         // to run ahead by that much below (child_ahead_extra).
+@@ -1512,14 +1547,14 @@ static bool child_xfer(const cable_event *ev) {
+         cbl.s_lag = cbl.s_lag ? (cbl.s_lag * 7 + lag) / 8 : lag;
+         wait += MIN((u32)behind, CBL_ALIGN_CYCLES);
+       }
+-      else if (behind < -CBL_SLACK_CYCLES) {
++      else if (behind < -ctune.slack) {
+         const u32 ahead = (u32)-behind;
+         const u32 extra = child_ahead_extra();
+         // Ahead by our own extrapolation: the time the game needed is
+         // already run, so none of the wait is left. Ahead by more than that
+         // is a clock that jumped: give back at most half the wait, and snap
+         // back only past the extrapolated amount.
+-        const u32 less = ahead <= extra + CBL_SLACK_CYCLES ? MIN(ahead, wait)
++        const u32 less = ahead <= extra + ctune.slack ? MIN(ahead, wait)
+                                                            : MIN(ahead, wait / 2);
+         wait -= less;
+         behind += less;
+@@ -1674,9 +1709,9 @@ static bool child_update(unsigned cycles) {
+       // The next one should come as this one did: be there by then. But
+       // not past the end of the parent frame, ours ends right after it and
+       // we must not leave before the parent does.
+-      if (cbl.s_spacing <= CBL_AHEAD_MAX_CYCLES && cbl.s_live && cbl.s_pframe_valid) {
++      if (cbl.s_spacing <= (u32)ctune.ahead_max && cbl.s_live && cbl.s_pframe_valid) {
+         const u32 frame_end = cbl.s_pframe + CBL_FRAME_CYCLES;
+-        cbl.s_ahead_until = cbl.s_fin_pclock + cbl.s_spacing + CBL_AHEAD_MARGIN;
++        cbl.s_ahead_until = cbl.s_fin_pclock + cbl.s_spacing + ctune.ahead_margin;
+         if ((s32)(frame_end - cbl.s_time) > 0 && (s32)(frame_end - cbl.s_time) < CBL_FRAME_CYCLES) {
+           if ((s32)(cbl.s_ahead_until - frame_end) > 0)
+             cbl.s_ahead_until = frame_end;
+@@ -1703,10 +1738,10 @@ static bool child_update(unsigned cycles) {
+     // Past the reported parent clock by the estimated lag (capped): the
+     // parent clock we hear is a round trip old, and running to it exactly
+     // would prepare every word that much later than the parent needs it.
+-    if ((s32)(cbl.s_time - cbl.s_pclock) <= (s32)(CBL_SLACK_CYCLES + child_ahead_extra()))
++    if ((s32)(cbl.s_time - cbl.s_pclock) <= (s32)(ctune.slack + child_ahead_extra()))
+       break;
+ 
+-    if (!child_wait(CBL_CHILD_TIMEOUT_US)) {
++    if (!child_wait(ctune.child_timeout_us)) {
+       // Parent is not running (paused?), carry on until it shows up again.
+       CBL_DEBUG_LOG("Parent clock timed out\n");
+       cbl.s_live = cbl.s_pframe_valid = cbl.s_pnext_valid = 0;
+@@ -1771,16 +1806,16 @@ static void la_spec_tick(u32 cycles)
+   la_spec_total += cycles;
+   if (la_spec_written) {
+     la_spec_quiet += cycles;
+-    if (la_spec_quiet >= CBL_LA_SETTLE_CYCLES) {
++    if (la_spec_quiet >= ctune.la_settle) {
+       la_spec_stop = 1;
+       return;
+     }
+   }
+-  if (la_spec_kcyc >= CBL_LA_WAIT_CYCLES) {
++  if (la_spec_kcyc >= ctune.la_wait) {
+     la_spec_stop = 1;
+     return;
+   }
+-  if (la_spec_total >= CBL_LA_TOTAL_CYCLES) {
++  if (la_spec_total >= ctune.la_total) {
+     la_spec_capped = 1;
+     la_spec_abort = 1;
+     la_spec_stop = 1;
+@@ -1820,7 +1855,7 @@ void serialcable_note_cache_flush(void)
+ void serialcable_lookahead_run(void)
+ {
+   u32 base_seq, pred_n, k, count = 0;
+-  u16 pred_words[CBL_LA_MAX_BURST];
++  u16 pred_words[CBL_LA_CAPACITY];
+   u64 t0, t1, t2, t3;
+ 
+   if (la_spec)
+@@ -1831,7 +1866,7 @@ void serialcable_lookahead_run(void)
+   if (!cbl.la_burst_eligible || cbl.la_this_idx != 0)
+     { la_flush_reply(); return; }
+   pred_n = cbl.la_burst_pred_n;
+-  if (pred_n < 2 || pred_n > CBL_LA_MAX_BURST)
++  if (pred_n < 2 || pred_n > (u32)ctune.la_burst)
+     { la_flush_reply(); return; }
+   base_seq = cbl.s_seq;
+   if (!la_snap && !(la_snap = (gba_snapshot_t*)malloc(sizeof *la_snap)))
+@@ -1869,7 +1904,7 @@ void serialcable_lookahead_run(void)
+       u16 w[4] = { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
+       bool irq;
+       pred_words[count++] = word;
+-      w[0] = (k < CBL_LA_MAX_BURST) ? cbl.la_last_pwords[k] : 0xFFFF;
++      w[0] = (k < CBL_LA_CAPACITY) ? cbl.la_last_pwords[k] : 0xFFFF;
+       w[ME & 3] = word;
+       irq = child_finish(w[0], w[1], w[2], w[3]);
+       if (irq) {
+@@ -1911,7 +1946,7 @@ void serialcable_lookahead_run(void)
+ 
+   if (count) {
+     u32 j;
+-    u32 pkt[4 + CBL_LA_MAX_BURST];
++    u32 pkt[4 + CBL_LA_CAPACITY];
+     for (j = 0; j < count; j++) {
+       const u32 seq = base_seq + 1 + j;
+       const u32 slot = seq & (CBL_LA_SLOTS - 1);
+@@ -1976,10 +2011,63 @@ static void st_hist_add(u32 *hist, u32 us)
+ void serialcable_set_ahead(int on)
+ {
+   cbl_ahead_on = on ? 1 : 0;
++  ctune.ahead = cbl_ahead_on;
+   if (!on)
+     cbl.s_lag = 0;
+ }
+ 
++// Runtime cable options (patch 0009): set one value of the cable_tuning struct by key name, once before a
++// link starts. Returns 1 when the key is known and the value was in range; an out-of-range value is clamped
++// to the documented range (la_burst hard-clamped to the burst arrays' capacity, CBL_LA_CAPACITY) and applied,
++// and 0 is returned; an unknown key changes nothing and returns 0. Ranges are in docs/OPTIONS.md (gpsp core).
++// "ahead" is the guest-ahead switch itself (0/1): serialcable_set_ahead() afterwards wins over it, live.
++int serialcable_tune(const char *key, int value)
++{
++  struct cable_tune_key { const char *name; int *field; int lo, hi; } *t;
++  static const struct cable_tune_key keys[] = {
++    { "la_burst",          &ctune.la_burst,          0, 64 },
++    { "la_settle",         &ctune.la_settle,         0, 1000000 },
++    { "la_wait",           &ctune.la_wait,           0, 1000000 },
++    { "la_total",          &ctune.la_total,          0, 5000000 },
++    { "la_slice",          &ctune.la_slice,          1, 100000 },
++    { "la_skip_first",     &ctune.la_skip_first,     0, 100000 },
++    { "la_skip_max",       &ctune.la_skip_max,       0, 1000000 },
++    { "early_streak",      &ctune.early_streak,      0, 1000000 },
++    { "early_streak_max",  &ctune.early_streak_max,  0, 1000000 },
++    { "early_confirm",     &ctune.early_confirm,     0, 10000000 },
++    { "early_fresh",       &ctune.early_fresh,       0, 10000000 },
++    { "ahead_max",         &ctune.ahead_max,         0, 10000000 },
++    { "ahead_margin",      &ctune.ahead_margin,      0, 1000000 },
++    { "catchup",           &ctune.catchup,           0, 10000000 },
++    { "slack",             &ctune.slack,             0, 1000000 },
++    { "spin_us",           &ctune.spin_us,           0, 1000000 },
++    { "nap_us",            &ctune.nap_us,            0, 1000000 },
++    { "short_nap_us",      &ctune.short_nap_us,      0, 1000000 },
++    { "nap_after_us",      &ctune.nap_after_us,      0, 10000000 },
++    { "parent_timeout_us", &ctune.parent_timeout_us, 0, 60000000 },
++    { "child_timeout_us",  &ctune.child_timeout_us,  0, 60000000 },
++  };
++  unsigned i;
++  if (!key)
++    return 0;
++  if (!strcmp(key, "ahead")) {
++    serialcable_set_ahead(value);
++    return (value == 0 || value == 1) ? 1 : 0;
++  }
++  for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++    t = &keys[i];
++    if (strcmp(key, t->name))
++      continue;
++    if (value < t->lo || value > t->hi) {
++      *t->field = value < t->lo ? t->lo : t->hi;
++      return 0;
++    }
++    *t->field = value;
++    return 1;
++  }
++  return 0;
++}
++
+ // Diagnostics snapshot for the frontend (see serial.h for the indices).
+ // With reset, the window counters are cleared after filling (the current
+ // frame's partial accumulators are kept). Returns the number of values
+@@ -2133,7 +2221,7 @@ bool serialcable_frame_end(void) {
+   // frontends do not make up for lost time: we would stay that far behind
+   // the parent for good, and it would wait for all of it the next time it
+   // needs our word. Catch up instead, a frame at a time.
+-  if (!cbl.f_stayed && (s32)(cbl.s_pclock - cbl.s_time) > (s32)CBL_CATCHUP_CYCLES) {
++  if (!cbl.f_stayed && (s32)(cbl.s_pclock - cbl.s_time) > (s32)ctune.catchup) {
+     cbl.f_stayed = 1;
+     return true;
+   }
+@@ -2147,7 +2235,7 @@ bool serialcable_frame_end(void) {
+ u32 serialcable_next_event(void) {
+   u32 next = ~0U;
+   if (la_spec)
+-    return CBL_LA_SLICE_CYCLES;
++    return (u32)ctune.la_slice;
+   if (!ME)
+     return cbl.m_busy ? cbl.m_cycles : ~0U;
+ 
+@@ -2254,13 +2342,13 @@ void serialcable_net_receive(const void* buf, size_t len, uint16_t client_id) {
+   if (type == PKT_LOOK) {
+     // Look-ahead words for a child's burst (variable length, parent only).
+     u32 base, count, j;
+-    if (ME || !client_id || len < 16 || len > (4 + CBL_LA_MAX_BURST) * 4)
++    if (ME || !client_id || len < 16 || len > (4 + CBL_LA_CAPACITY) * 4)
+       return;
+     memcpy(&base, (const u8*)buf + 8, 4);
+     base = netorder32(base);
+     memcpy(&count, (const u8*)buf + 12, 4);
+     count = netorder32(count);
+-    if (count > CBL_LA_MAX_BURST - 1 || len != (4 + count) * 4)
++    if (count > CBL_LA_CAPACITY - 1 || len != (4 + count) * 4)
+       return;
+     cbl.peer[client_id].responsive = 1;
+     for (j = 0; j < count; j++) {
+@@ -2323,7 +2411,7 @@ void serialcable_net_receive(const void* buf, size_t len, uint16_t client_id) {
+     // that still held a moment before the start, or else the one the child
+     // had when the transfer got there.
+     if (seq == cbl.m_seq && cbl.m_busy && (b & 0xFF) == XMODE_MULTI &&
+-        (!(b & REP_EARLY) || (s32)(cbl.m_xclock - c) <= (s32)CBL_EARLY_FRESH) &&
++        (!(b & REP_EARLY) || (s32)(cbl.m_xclock - c) <= (s32)ctune.early_fresh) &&
+         cbl.m_mode == XMODE_MULTI && !(cbl.m_taken & (1 << client_id)) &&
+         !cbl.peer[client_id].first_valid) {
+       cbl.peer[client_id].first = a & 0xFFFF;

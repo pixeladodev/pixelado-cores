@@ -32,7 +32,7 @@ endif
 LINK_SRC := $(wildcard src/link_$(SYS).c)
 SRC := src/main.c src/core.c src/video.c src/audio.c src/input.c src/link.c src/card.c src/system.c src/log.c \
        ../common/src/line.c ../common/src/fdq.c ../common/src/partyctl.c ../common/src/roomctl.c ../common/src/hud.c ../common/src/toast.c ../common/src/panel.c \
-       src/states.c src/autolink.c src/ffsound.c \
+       src/states.c src/autolink.c src/ffsound.c src/cable_tune.c \
        $(LINK_SRC)
 HDR := $(wildcard src/*.h include/*.h ../common/include/pixelado/*.h)
 # (CFLAGS and LDFLAGS are the caller's, added after ours)
@@ -84,8 +84,9 @@ $(OUT)/pixelado-core-fake: $(SRC) $(HDR) tests/fake_core.c
 	@mkdir -p $(OUT)
 	$(CC) $(PXFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) tests/fake_core.c $(LIBS)
 
-test: $(OUT)/pixelado-core-fake $(OUT)/audio_test $(OUT)/states_test $(OUT)/autolink_test $(OUT)/ffsound_test
+test: $(OUT)/pixelado-core-fake $(OUT)/audio_test $(OUT)/states_test $(OUT)/autolink_test $(OUT)/ffsound_test $(OUT)/cable_tune_test
 	$(OUT)/ffsound_test
+	$(OUT)/cable_tune_test
 	sh tests/loopback.sh $(OUT)/pixelado-core-fake
 	sh tests/scale.sh $(OUT)/pixelado-core-fake
 	sh tests/toast.sh $(OUT)/pixelado-core-fake
@@ -110,6 +111,10 @@ $(OUT)/autolink_test: src/autolink.c tests/autolink_test.c $(HDR)
 $(OUT)/ffsound_test: src/ffsound.c tests/ffsound_test.c src/ffsound.h
 	@mkdir -p $(OUT)
 	$(CC) $(PXFLAGS) $(CFLAGS) $(LDFLAGS) -Isrc -o $@ src/ffsound.c tests/ffsound_test.c $(LIBS)
+
+$(OUT)/cable_tune_test: src/cable_tune.c src/cable_tune.h tests/cable_tune_test.c
+	@mkdir -p $(OUT)
+	$(CC) $(PXFLAGS) -Isrc -o $@ src/cable_tune.c tests/cable_tune_test.c $(LIBS)
 
 $(OUT)/audio_test: src/audio.c src/log.c tests/audio_test.c $(HDR)
 	@mkdir -p $(OUT)
