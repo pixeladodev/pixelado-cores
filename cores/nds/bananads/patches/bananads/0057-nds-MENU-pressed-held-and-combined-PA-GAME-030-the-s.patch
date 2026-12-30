@@ -1,0 +1,671 @@
+From 33bdcd703d9e0c70538cfe2ff429f016b6eabb40 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:00:57 +0000
+Subject: [PATCH 57/58] nds: MENU pressed, held and combined (PA-GAME-030); the
+ stylus touches with R1
+
+On fbdev with the stylus mode: a tap opens the menu on the release, a hold does nothing, MENU + START quits, and MENU + any
+other button runs its chord or nothing; either way that button is not the game's. touch= takes l and r, R1 by default.
+
+Co-Authored-By: opencode-agent[bot] <opencode-agent[bot]@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/ds_buttons.cpp        |  75 +++++++++---
+ bananads/src/ds_buttons.h          |  53 ++++++---
+ bananads/src/frontend_fbdev.cpp    |  97 +++++++++++-----
+ bananads/tests/ds_buttons_test.cpp | 181 ++++++++++++++++++++++++++---
+ 4 files changed, 337 insertions(+), 69 deletions(-)
+
+diff --git a/bananads/src/ds_buttons.cpp b/bananads/src/ds_buttons.cpp
+index 80a9bcb..6005de3 100644
+--- a/bananads/src/ds_buttons.cpp
++++ b/bananads/src/ds_buttons.cpp
+@@ -129,7 +129,7 @@ bool ds_face_touches(const DsButtons& db, DsFaceId id) {
+ DsTouchTarget ds_touch_resolve(const DsButtons& db, bool abxy_moves) {
+     DsTouchTarget t = db.touch;
+     if (t == DST_DEFAULT) {
+-        t = DST_R2;  // the default (PA-EMU-024): r2=ff, touch=r2
++        t = DST_R;  // the default (PA-EMU-024): R1 touches, the right hand, so R2 keeps its fast-forward
+         bool found = false;
+         for (int i = 0; i < DSB_COUNT; i++) {
+             if (!(db.act[i] & DSB_TOUCH)) continue;
+@@ -138,14 +138,14 @@ DsTouchTarget ds_touch_resolve(const DsButtons& db, bool abxy_moves) {
+             break;
+         }
+         if (!found) {
+-            bool said = false;   // nothing said at all: the mode's default, R2 (not the older Party's A)
++            bool said = false;   // nothing said at all: the mode's default, R1 (not the older Party's A)
+             for (const uint32_t a : db.act) said |= a != DSB_DEFAULT;
+             for (const DsButtonAction a : db.face) said |= a != DSB_DEFAULT;
+             if (said && ds_face_touches(db, DSF_A)) t = DST_A;
+             else if (said && ds_face_touches(db, DSF_X)) t = DST_X;
+         }
+     }
+-    if (abxy_moves && (t == DST_A || t == DST_X)) t = DST_R2;  // moving wins over touch (PA-EMU-024)
++    if (abxy_moves && (t == DST_A || t == DST_X)) t = DST_R;  // moving wins over touch (PA-EMU-024): R1 touches
+     return t;
+ }
+ 
+@@ -174,37 +174,82 @@ bool TouchGate::step(bool down, bool mode_changed) {
+ }
+ 
+ MenuChords::Out MenuChords::step(bool enabled, bool menu, bool r2, bool l2, bool b, bool select,
+-                                 const uint32_t jobs[DSM_COUNT]) {
++                                 const uint32_t jobs[DSM_COUNT], long long now_ms, bool start, uint32_t dpad) {
+     Out o;
+     const bool sec[DSM_COUNT] = {l2, r2, b, select};
+-    for (int i = 0; i < DSM_COUNT; i++) {
+-        const uint32_t j = jobs ? jobs[i] : 0;
+-        const bool active = j != 0 && j != DSB_DEFAULT && j != DSB_NONE;
+-        if (enabled && active && menu && sec[i]) {
+-            consumed_ = hide_[i] = true;
+-            if (!sec_[i] || !menu_) o.fire[i] = j;  // (the second button newly completes the chord)
++    if (enabled && menu && !menu_) {  // (MENU went down: time the press, and remember what was already down)
++        since_ms_ = now_ms;
++        armed_ = true;
++        for (int i = 0; i < DSM_COUNT; i++) pre_[i] = sec[i];
++        pre_start_ = start;
++        pre_dpad_ = dpad;
++    }
++    for (int i = 0; i < DSM_COUNT; i++)
++        if (!sec[i]) pre_[i] = false;  // (let go: a fresh press meanwhile counts again)
++    if (!start) pre_start_ = false;
++    pre_dpad_ &= dpad;
++    if (enabled && menu) {
++        for (int i = 0; i < DSM_COUNT; i++) {
++            if (!sec[i] || pre_[i]) continue;  // (already the game's, from before MENU)
++            const uint32_t j = jobs ? jobs[i] : 0;
++            const bool active = j != 0 && j != DSB_DEFAULT && j != DSB_NONE;
++            consumed_ = hide_[i] = true;  // (a chord's jobs, or nothing: either way the game does not get it)
++            if (active && !(menu_ && sec_[i])) o.fire[i] = j;  // (newly completing the chord, once)
++            if (active && (j & DSB_BLOW)) o.blow = true;
++        }
++        if (start && !pre_start_) {
++            consumed_ = hide_start_ = true;
++            if (!(menu_ && start_)) o.quit = true;  // (MENU + START, on the START press)
++        }
++        if (const uint32_t fresh = dpad & ~dpad_ & ~pre_dpad_; fresh) {
++            consumed_ = true;
++            hide_dpad_ |= fresh;  // (each direction hidden until let go, MENU or not)
++        }
++    } else if (enabled) {
++        // MENU is up: a held blow (whose button is still down) lasts until that button is let go
++        for (int i = 0; i < DSM_COUNT; i++) {
++            const uint32_t j = jobs ? jobs[i] : 0;
++            if (hide_[i] && sec[i] && (j & DSB_BLOW) && j != DSB_NONE) o.blow = true;
+         }
+-        if (enabled && active && hide_[i] && sec[i] && (j & DSB_BLOW)) o.blow = true;  // held while its button is held
+-        if (!sec[i]) hide_[i] = false;
+     }
++    for (int i = 0; i < DSM_COUNT; i++)
++        if (!sec[i]) hide_[i] = false;
++    if (!start) hide_start_ = false;
++    hide_dpad_ &= dpad;
+     o.consumed = consumed_;
+     o.hide_l2 = hide_[DSM_L2] && l2;
+     o.hide_r2 = hide_[DSM_R2] && r2;
+     o.hide_b = hide_[DSM_B] && b;
+     o.hide_select = hide_[DSM_SELECT] && select;
+-    if (!menu) consumed_ = false;  // (o.consumed this call still says this press was a chord)
++    o.hide_start = hide_start_ && start;
++    o.hide_dpad = hide_dpad_ & dpad;
++    if (!menu && menu_) {  // (MENU let go on this call)
++        if (enabled && armed_ && !consumed_ && now_ms - since_ms_ < kMenuTapMaxMs) o.open = true;  // (a tap)
++        armed_ = false;
++    }
++    if (!menu) consumed_ = false;  // (o.consumed this call still says this press was a chord or a tap-spoiler)
+     menu_ = menu;
++    start_ = start;
++    dpad_ = dpad;
+     for (int i = 0; i < DSM_COUNT; i++) sec_[i] = sec[i];
+     return o;
+ }
+ 
+-void MenuChords::reset(bool menu, bool r2, bool l2, bool b, bool select) {
++void MenuChords::reset(bool menu, bool r2, bool l2, bool b, bool select, bool start, uint32_t dpad) {
+     const bool sec[DSM_COUNT] = {l2, r2, b, select};
+     menu_ = menu;
++    start_ = start;
++    dpad_ = dpad;
+     for (int i = 0; i < DSM_COUNT; i++) {
+         sec_[i] = sec[i];
+         hide_[i] = hide_[i] && sec[i];
++        pre_[i] = menu && sec[i];  // (held through the menu: the game's, and no chord from it)
+     }
++    pre_start_ = menu && start;
++    pre_dpad_ = menu ? dpad : 0;
++    hide_start_ = hide_start_ && start;
++    hide_dpad_ &= dpad;
++    armed_ = false;
+     consumed_ = false;
+ }
+ 
+@@ -264,6 +309,8 @@ DsButtons ds_buttons_parse(const char* env) {
+                     if (v == "none") out.touch = DST_NONE;
+                     else if (v == "a") out.touch = DST_A;
+                     else if (v == "x") out.touch = DST_X;
++                    else if (v == "l" || v == "l1") out.touch = DST_L;   // L1, the game's L
++                    else if (v == "r" || v == "r1") out.touch = DST_R;   // R1, the game's R
+                     else {
+                         for (int i = 0; i < DSB_COUNT; i++)
+                             if (v == ds_buttons_name((DsButtonId)i)) out.touch = (DsTouchTarget)(DST_L2 + i);
+diff --git a/bananads/src/ds_buttons.h b/bananads/src/ds_buttons.h
+index b0d219d..5d24999 100644
+--- a/bananads/src/ds_buttons.h
++++ b/bananads/src/ds_buttons.h
+@@ -12,7 +12,7 @@
+ // before: F + SELECT swaps on KMS, and nothing on fbdev. With the stylus mode present it takes the same job list
+ // as the other MENU chords (below) and runs as a fourth chord of theirs; without the mode it stays as it was.
+ // The stylus mode (PA-EMU-024): with PIXELADO_DS_STYLUS_MODE present, "touch=l2|r2|l3|r3|a|x|none" says which
+-// button touches while the mode is on, apart from what that button does while it is off (default R2). While the
++// button touches while the mode is on, apart from what that button does while it is off (default R1). While the
+ // mode is on that button only touches: none of its other jobs, nor the game, see it (ds_touch_resolve).
+ // Personalizable (2026-12-27): "menu_l2=", "menu_r2=" and "menu_b=" give MENU + that button the same jobs as a
+ // button (swap, cycle, ff, blow, stylus; several joined), as does "menu_select=" with the mode present, and
+@@ -41,8 +41,9 @@ inline constexpr uint32_t kDsMenuShared = DSB_CYCLE | DSB_SWAP | DSB_FF | DSB_BL
+ enum DsMenuChordId { DSM_L2 = 0, DSM_R2, DSM_B, DSM_SELECT, DSM_COUNT };
+ 
+ // the touch button while the stylus mode is on (PA-EMU-024): not said, none, or one physical button
++// (DST_L/DST_R are L1/R1, the game's L and R; appended last so DST_L2 + i stays the buttons' own order)
+ enum DsTouchTarget : int {
+-    DST_DEFAULT = -1, DST_NONE = 0, DST_L2, DST_R2, DST_L3, DST_R3, DST_A, DST_X
++    DST_DEFAULT = -1, DST_NONE = 0, DST_L2, DST_R2, DST_L3, DST_R3, DST_A, DST_X, DST_L, DST_R
+ };
+ 
+ struct DsButtons {
+@@ -69,9 +70,11 @@ DsButtons ds_buttons_defaults();
+ // buttons and no face: they stay the game's.
+ bool ds_face_touches(const DsButtons& db, DsFaceId id);
+ 
+-// the touch button while the stylus mode is on (PA-EMU-024): as said in "touch=", or derived when nothing was
+-// said (a "touch" job on L2..R3, else A/X as touch, else R2, the default). Touch on a button that moves the
+-// cursor loses: with ABXY as the mover (abxy_moves), either of A/X as the touch becomes R2.
++// the touch button while the stylus mode is on (PA-EMU-024): as said in "touch=" (l2|r2|l3|r3|a|x|l|r|none,
++// L1/R1 written l1/r1 too), or derived when nothing was said (a "touch" job on L2..R3, else A/X as touch, else
++// R1, the default). Touch on a button that moves the cursor loses: with ABXY as the mover (abxy_moves), either
++// of A/X as the touch becomes R1. While the mode is on the touch button only touches: as L or R it does not
++// reach the game either (the frontend strips it).
+ DsTouchTarget ds_touch_resolve(const DsButtons& db, bool abxy_moves);
+ 
+ // the MENU chords' jobs (PA-EMU-024): as said in menu_l2/menu_r2/menu_b when any of them is present (Party sends
+@@ -100,25 +103,47 @@ private:
+     bool prev_ = false, touching_ = false, suppressed_ = false;
+ };
+ 
+-// MENU held + a second button, while the stylus mode exists (PA-EMU-024): the chord's jobs are the ones resolved
+-// for that button (ds_menu_chords_resolve). A chord never opens the menu (consumed stays set until MENU is let
+-// go) and its second button never reaches the game nor its own jobs (hidden until that button is let go, even if
+-// MENU goes first); a held job (blow) lasts while the second button is held, MENU or not.
++// MENU itself (PA-GAME-030), while the stylus mode exists: a tap (down and up in under 500 ms, nothing else
++// pressed meanwhile) opens on the release; holding it 500 ms or more does nothing, not even on release; MENU +
++// START quits on the START press; MENU + any other button does its chord's jobs if it has them, else nothing --
++// either way MENU's release opens nothing and that button/direction is hidden from the game until let go, even
++// if MENU goes first (a held job like blow lasts while its button is held). A button or direction already down
++// before MENU stays the game's for that press. The D-pad's directions arrive as a kMenuDpad mask (the hat, and
++// the left stick when it is the D-pad).
++inline constexpr uint32_t kMenuDpadUp = 1, kMenuDpadDown = 2, kMenuDpadLeft = 4, kMenuDpadRight = 8;
++// the buttons with no chord of their own ride in the same mask: MENU + any of them does nothing, and is not the game's
++inline constexpr uint32_t kMenuA = 1u << 4, kMenuX = 1u << 5, kMenuY = 1u << 6, kMenuL = 1u << 7, kMenuR = 1u << 8,
++                          kMenuL3 = 1u << 9, kMenuR3 = 1u << 10;
++inline constexpr long long kMenuTapMaxMs = 500;
+ class MenuChords {
+ public:
+     struct Out {
+-        uint32_t fire[DSM_COUNT] = {0, 0, 0};  // the jobs that fired on this call, by DsMenuChordId (press jobs)
+-        bool blow = false;                     // a chord with blow is being held (its second button is down)
+-        bool hide_r2 = false, hide_l2 = false, hide_b = false, hide_select = false, consumed = false;
++        uint32_t fire[DSM_COUNT] = {0, 0, 0, 0};  // the jobs that fired on this call, by DsMenuChordId (press jobs)
++        bool blow = false;                        // a chord with blow is being held (its second button is down)
++        bool quit = false;                        // MENU + START pressed on this call (once)
++        bool open = false;                        // a tap ended on this call: open the menu (once)
++        bool hide_r2 = false, hide_l2 = false, hide_b = false, hide_select = false, hide_start = false;
++        uint32_t hide_dpad = 0;                   // the mask's bits (D-pad, A, X, Y, L, R, L3, R3) kept from the game until released
++        bool consumed = false;
+     };
+-    Out step(bool enabled, bool menu, bool r2, bool l2, bool b, bool select, const uint32_t jobs[DSM_COUNT]);
++    Out step(bool enabled, bool menu, bool r2, bool l2, bool b, bool select, const uint32_t jobs[DSM_COUNT],
++             long long now_ms = 0, bool start = false, uint32_t dpad = 0);
+     bool consumed() const { return consumed_; }
+     // after the menu had the input: what is held now triggers and opens nothing
+-    void reset(bool menu, bool r2, bool l2, bool b, bool select);
++    void reset(bool menu, bool r2, bool l2, bool b, bool select, bool start = false, uint32_t dpad = 0);
+ 
+ private:
+     bool menu_ = false, sec_[DSM_COUNT] = {false, false, false, false};
++    bool start_ = false;
++    uint32_t dpad_ = 0;
++    bool pre_[DSM_COUNT] = {false, false, false, false};  // second buttons already down when MENU went down
++    bool pre_start_ = false;
++    uint32_t pre_dpad_ = 0;
++    long long since_ms_ = 0;
++    bool armed_ = false;   // a MENU press is in flight (its tap may still open)
+     bool consumed_ = false, hide_[DSM_COUNT] = {false, false, false, false};
++    bool hide_start_ = false;
++    uint32_t hide_dpad_ = 0;
+ };
+ 
+ // A or X as the touch (PA-EMU-016; product decision 2026-12-26). The game always gets the button. A press made while the
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 9adb925..3aafba0 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -741,8 +741,8 @@ struct FbFrontend {
+         movers = stylus_movers_for(stylus_move, stylus_sticks);
+         touch_target = ds_touch_resolve(ds_env, movers.abxy);
+     }
+-    DsTouchTarget touch_target = DST_R2;   // resolved in apply_ds_buttons (ds_touch_resolve)
+-    DsTouchTarget touch_target_prev = DST_R2;
++    DsTouchTarget touch_target = DST_R;   // resolved in apply_ds_buttons (ds_touch_resolve)
++    DsTouchTarget touch_target_prev = DST_R;
+     MenuChords menu_chords;
+     TouchGate touch_gate;
+     FaceCursor face_cursor;
+@@ -783,6 +783,8 @@ struct FbFrontend {
+             case DST_R3: return input.down(BTN_THUMBR);
+             case DST_A: return input.down(BTN_SOUTH) || input.down(KEY_ENTER);
+             case DST_X: return input.down(BTN_NORTH);
++            case DST_L: return input.down(BTN_TL);   // L1, the game's L
++            case DST_R: return input.down(BTN_TR);   // R1, the game's R
+             default: return false;
+         }
+     }
+@@ -1972,7 +1974,7 @@ struct FbFrontend {
+         const int wake_slot = queue.wake_fd >= 0 ? (int)pfd.size() : -1;
+         if (wake_slot >= 0) pfd.push_back({queue.wake_fd, POLLIN, 0});
+         bool prev_combo = false;
+-        bool menu_was_down = false, menu_armed = false;  // with the mode, MENU alone opens on its release (PA-EMU-024)
++        // (with the mode, MENU's tap/hold/chords are MenuChords' business, PA-GAME-030)
+         unsigned prev_btns = 0;
+         bool blow_latched = false;
+         long shown = 0, shown_mark = 0;
+@@ -2051,28 +2053,48 @@ struct FbFrontend {
+             // the menu nor reaching the game
+             const bool menu_down_now = input.down(BTN_MODE);
+             const DsMenuChords chord_jobs = ds_menu_chords_resolve(ds_env, stylus_sticks);
++            // the D-pad as MENU sees it (PA-GAME-030): the hat, and the left stick when it is the D-pad
++            uint32_t dpad_mask = 0;
++            if (input.haty < 0) dpad_mask |= kMenuDpadUp;
++            if (input.haty > 0) dpad_mask |= kMenuDpadDown;
++            if (input.hatx < 0) dpad_mask |= kMenuDpadLeft;
++            if (input.hatx > 0) dpad_mask |= kMenuDpadRight;
++            if (!(stylus_mode_on && movers.left)) {
++                if (input.lstick_y < -0.01f) dpad_mask |= kMenuDpadUp;
++                if (input.lstick_y > 0.01f) dpad_mask |= kMenuDpadDown;
++                if (input.lstick_x < -0.01f) dpad_mask |= kMenuDpadLeft;
++                if (input.lstick_x > 0.01f) dpad_mask |= kMenuDpadRight;
++            }
++            if (input.down(BTN_SOUTH) || input.down(KEY_ENTER)) dpad_mask |= kMenuA;   // (and the buttons with no chord)
++            if (input.down(BTN_NORTH)) dpad_mask |= kMenuX;
++            if (input.down(BTN_WEST)) dpad_mask |= kMenuY;
++            if (input.down(BTN_TL)) dpad_mask |= kMenuL;
++            if (input.down(BTN_TR)) dpad_mask |= kMenuR;
++            if (btn_down(DSB_L3)) dpad_mask |= kMenuL3;
++            if (btn_down(DSB_R3)) dpad_mask |= kMenuR3;
+             const MenuChords::Out chords = menu_chords.step(stylus_mode_present, menu_down_now, btn_down(DSB_R2), btn_down(DSB_L2),
+                                                             input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE),
+-                                                            input.down(BTN_SELECT), chord_jobs.jobs);
++                                                            input.down(BTN_SELECT), chord_jobs.jobs, now, input.down(BTN_START), dpad_mask);
+             for (int i = 0; i < DSM_COUNT; i++)
+                 if (chords.fire[i]) exec_press_jobs(chords.fire[i]);
+-            // with the mode, MENU alone opens on its release (unless a chord consumed that press); the other
+-            // triggers (Start + Select, a menu-job button) still open on the press, and MENU + SELECT stays
+-            bool menu_release_open = false;
+-            if (stylus_mode_present && !ms_on) {
+-                if (menu_down_now && !menu_was_down) menu_armed = true;
+-                if (!menu_down_now && menu_was_down && menu_armed && !chords.consumed) menu_release_open = true;
+-                if (!menu_down_now) menu_armed = false;
++            if (chords.quit) {   // MENU + START: exactly the CMD op=quit exit (progress saved below, same code)
++                Log(LogLevel::Info, "[fbdev] MENU + START: quitting\n");
++                quit = true;
++                g_quit = true;
++                in_keys = 0;
++                in_touch = -1;
++                break;
+             }
+-            menu_was_down = menu_down_now;
+-            const bool combo = menu_on && !chords.consumed &&
+-                               (ms.open || menu_release_open || menu_trigger_down(stylus_mode_present ? false : !ms_on));
++            // with the mode, a MENU tap opens on its release (chords.open, PA-GAME-030); Start + Select and a
++            // menu-job button keep opening it as today, unless a chord consumed this MENU press
++            const bool combo = menu_on && (chords.open ||
++                                           (!chords.consumed && (ms.open || menu_trigger_down(stylus_mode_present ? false : !ms_on))));
+             if (combo && !prev_combo) {
+                 open_menu(0);
+                 menu_select.reset(input.down(BTN_MODE), input.down(BTN_SELECT));
+                 menu_chords.reset(input.down(BTN_MODE), btn_down(DSB_R2), btn_down(DSB_L2),
+-                                  input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE), input.down(BTN_SELECT));
+-                menu_armed = false;
++                                  input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE), input.down(BTN_SELECT),
++                                  input.down(BTN_START), dpad_mask);
+                 touch_gate.reset();
+                 prev_combo = menu_trigger_down(ds_env.menu_select != DSB_SWAP);  // (Party's menu may have changed it)
+                 prev_btns = btn_mask();
+@@ -2082,6 +2104,7 @@ struct FbFrontend {
+             prev_combo = combo;
+             const auto job_hidden = [&](int i) {
+                 if ((i == DSB_R2 && chords.hide_r2) || (i == DSB_L2 && chords.hide_l2)) return true;
++                if ((i == DSB_L3 && (chords.hide_dpad & kMenuL3)) || (i == DSB_R3 && (chords.hide_dpad & kMenuR3))) return true;
+                 if (stylus_mode_present && stylus_mode_on && touch_target == (DsTouchTarget)(DST_L2 + i)) return true;
+                 if (stylus_mode_present && touch_gate.suppressed() &&
+                     (touch_target == (DsTouchTarget)(DST_L2 + i) || touch_target_prev == (DsTouchTarget)(DST_L2 + i)))
+@@ -2104,7 +2127,15 @@ struct FbFrontend {
+                 // the touch button with the mode (PA-EMU-024): only touches while on; held through a mode change,
+                 // it is consumed until released (TouchGate)
+                 if (stylus_mode_present) {
+-                    const bool any_touch_down = touch_target_down(touch_target) || touch_target_down(touch_target_prev);
++                    // (a touch button taken by MENU does not touch either)
++                    const auto touches = [&](DsTouchTarget t) {
++                        const bool taken = (t == DST_L2 && chords.hide_l2) || (t == DST_R2 && chords.hide_r2) ||
++                                           (t == DST_L3 && (chords.hide_dpad & kMenuL3)) || (t == DST_R3 && (chords.hide_dpad & kMenuR3)) ||
++                                           (t == DST_A && (chords.hide_dpad & kMenuA)) || (t == DST_X && (chords.hide_dpad & kMenuX)) ||
++                                           (t == DST_L && (chords.hide_dpad & kMenuL)) || (t == DST_R && (chords.hide_dpad & kMenuR));
++                        return !taken && touch_target_down(t);
++                    };
++                    const bool any_touch_down = touches(touch_target) || touches(touch_target_prev);
+                     touch_gate.step(any_touch_down, stylus_mode_changed);
+                     stylus_mode_changed = false;
+                     touch_target_prev = touch_target;
+@@ -2119,15 +2150,29 @@ struct FbFrontend {
+                     if (stylus_mode_on) {
+                         if (touch_target == DST_A) k &= ~KeyA;  // the touch button only touches (PA-EMU-024)
+                         if (touch_target == DST_X) k &= ~KeyX;
++                        if (touch_target == DST_L) k &= ~KeyL;  // (L1/R1 touch: the game's L/R does not reach it)
++                        if (touch_target == DST_R) k &= ~KeyR;
+                         if (movers.abxy) k &= ~(KeyA | KeyB | KeyX | KeyY);  // they move the cursor, never the game
+                         if (touch_target == DST_R2 && (btn_job[DSB_R2] & DSB_R)) k &= ~KeyR;
+                     }
+                     if (touch_gate.suppressed()) {  // held through the change: consumed until released
+                         if (touch_target_prev == DST_A || touch_target == DST_A) k &= ~KeyA;
+                         if (touch_target_prev == DST_X || touch_target == DST_X) k &= ~KeyX;
++                        if (touch_target_prev == DST_L || touch_target == DST_L) k &= ~KeyL;
++                        if (touch_target_prev == DST_R || touch_target == DST_R) k &= ~KeyR;
+                     }
+                     if (chords.hide_b) k &= ~KeyB;
+                     if (chords.hide_select) k &= ~KeySelect;  // MENU + SELECT taken by its chord (mode present)
++                    if (chords.hide_start) k &= ~KeyStart;    // MENU + START (PA-GAME-030)
++                    if (chords.hide_dpad & kMenuDpadUp) k &= ~KeyUp;      // MENU + a direction: hidden until let go
++                    if (chords.hide_dpad & kMenuDpadDown) k &= ~KeyDown;
++                    if (chords.hide_dpad & kMenuDpadLeft) k &= ~KeyLeft;
++                    if (chords.hide_dpad & kMenuDpadRight) k &= ~KeyRight;
++                    if (chords.hide_dpad & kMenuA) k &= ~KeyA;
++                    if (chords.hide_dpad & kMenuX) k &= ~KeyX;
++                    if (chords.hide_dpad & kMenuY) k &= ~KeyY;
++                    if (chords.hide_dpad & kMenuL) k &= ~KeyL;
++                    if (chords.hide_dpad & kMenuR) k &= ~KeyR;
+                     if (chords.hide_r2 && (btn_job[DSB_R2] & DSB_R)) k &= ~KeyR;
+                     if (chords.hide_l2 && (btn_job[DSB_L2] & DSB_L)) k &= ~KeyL;
+                     in_keys = k & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
+@@ -2197,16 +2242,16 @@ struct FbFrontend {
+                     if (movers.abxy || movers.dpad) {
+                         uint32_t face = 0;  // (the stepper's directions: A right, Y left, X up, B down)
+                         if (movers.abxy) {
+-                            if (input.down(BTN_SOUTH) || input.down(KEY_ENTER)) face |= kStylusFaceA;
++                            if ((input.down(BTN_SOUTH) || input.down(KEY_ENTER)) && !(chords.hide_dpad & kMenuA)) face |= kStylusFaceA;
+                             if ((input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE)) && !chords.hide_b) face |= kStylusFaceB;
+-                            if (input.down(BTN_NORTH)) face |= kStylusFaceX;
+-                            if (input.down(BTN_WEST)) face |= kStylusFaceY;
++                            if (input.down(BTN_NORTH) && !(chords.hide_dpad & kMenuX)) face |= kStylusFaceX;
++                            if (input.down(BTN_WEST) && !(chords.hide_dpad & kMenuY)) face |= kStylusFaceY;
+                         }
+                         if (movers.dpad) {   // the D-pad: the same steps and acceleration as ABXY
+-                            if (input.hatx > 0) face |= kStylusFaceA;
+-                            if (input.hatx < 0) face |= kStylusFaceY;
+-                            if (input.haty < 0) face |= kStylusFaceX;
+-                            if (input.haty > 0) face |= kStylusFaceB;
++                            if (input.hatx > 0 && !(chords.hide_dpad & kMenuDpadRight)) face |= kStylusFaceA;
++                            if (input.hatx < 0 && !(chords.hide_dpad & kMenuDpadLeft)) face |= kStylusFaceY;
++                            if (input.haty < 0 && !(chords.hide_dpad & kMenuDpadUp)) face |= kStylusFaceX;
++                            if (input.haty > 0 && !(chords.hide_dpad & kMenuDpadDown)) face |= kStylusFaceB;
+                         }
+                         face_cursor.step(stylus, face, dt, now);
+                     } else
+@@ -2239,8 +2284,8 @@ struct FbFrontend {
+                 open_menu(-1);
+                 menu_select.reset(input.down(BTN_MODE), input.down(BTN_SELECT));
+                 menu_chords.reset(input.down(BTN_MODE), btn_down(DSB_R2), btn_down(DSB_L2),
+-                                  input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE), input.down(BTN_SELECT));
+-                menu_armed = false;
++                                  input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE), input.down(BTN_SELECT),
++                                  input.down(BTN_START), dpad_mask);
+                 touch_gate.reset();
+                 continue;
+             }
+diff --git a/bananads/tests/ds_buttons_test.cpp b/bananads/tests/ds_buttons_test.cpp
+index 50ce66c..6358cc8 100644
+--- a/bananads/tests/ds_buttons_test.cpp
++++ b/bananads/tests/ds_buttons_test.cpp
+@@ -170,28 +170,34 @@ int main() {
+         o = m.step(false, true, true);  // off: nothing of this
+         CHECK(!o.swap && !o.open && !o.hide_select);
+     }
+-    // the stylus mode's touch button (PA-EMU-024): touch=..., apart from the button's own job; default R2
++    // the stylus mode's touch button (PA-EMU-024): touch=..., apart from the button's own job; default L1
+     {
+         CHECK(ds_buttons_parse("touch=r2,r2=ff").touch == DST_R2);
+         CHECK(ds_buttons_parse("touch=l2").touch == DST_L2 && ds_buttons_parse("touch=l3").touch == DST_L3 &&
+               ds_buttons_parse("touch=r3").touch == DST_R3 && ds_buttons_parse("touch=a").touch == DST_A &&
+-              ds_buttons_parse("touch=x").touch == DST_X && ds_buttons_parse("touch=none").touch == DST_NONE);
++              ds_buttons_parse("touch=x").touch == DST_X && ds_buttons_parse("touch=none").touch == DST_NONE &&
++              ds_buttons_parse("touch=l").touch == DST_L && ds_buttons_parse("touch=r").touch == DST_R &&
++              ds_buttons_parse("touch=l1").touch == DST_L && ds_buttons_parse("touch=r1").touch == DST_R);
++        CHECK(ds_touch_resolve(ds_buttons_parse("touch=l1"), false) == DST_L &&
++              ds_touch_resolve(ds_buttons_parse("touch=r"), true) == DST_R);   // (R1 never moves the cursor)
+         CHECK(ds_buttons_parse("touch=bogus").touch == DST_DEFAULT);
+         const DsButtons live = ds_buttons_merge(ds_buttons_parse("touch=r2,r2=ff"), ds_buttons_parse("touch=a"));
+         CHECK(live.touch == DST_A && live.act[DSB_R2] == DSB_FF);
+         CHECK(ds_buttons_merge(ds_buttons_parse("touch=a"), ds_buttons_parse("r2=swap")).touch == DST_A);
+-        // resolution: explicit, derived from a touch job / A or X, else R2; touch on the mover loses (moving
+-        // wins, R2 touches): with ABXY moving, A/X as the touch become R2, whatever the stick count
++        // resolution: explicit, derived from a touch job / A or X, else R1; touch on the mover loses (moving
++        // wins, R1 touches): with ABXY moving, A/X as the touch become R1, whatever the stick count
+         for (bool abxy : {false, true}) {
+             CHECK(ds_touch_resolve(ds_buttons_parse("r2=ff,touch=r2"), abxy) == DST_R2);
+             CHECK(ds_touch_resolve(ds_buttons_parse("touch=none"), abxy) == DST_NONE);
+             CHECK(ds_touch_resolve(ds_buttons_parse("touch=l3"), abxy) == DST_L3);
+-            CHECK(ds_touch_resolve(ds_buttons_parse(nullptr), abxy) == DST_R2);
++            CHECK(ds_touch_resolve(ds_buttons_parse(nullptr), abxy) == DST_R);
+             CHECK(ds_touch_resolve(ds_buttons_parse("l2=touch"), abxy) == DST_L2);
+-            CHECK(ds_touch_resolve(ds_buttons_parse("a=touch"), abxy) == (abxy ? DST_R2 : DST_A));
+-            CHECK(ds_touch_resolve(ds_buttons_parse("touch=a"), abxy) == (abxy ? DST_R2 : DST_A));
+-            CHECK(ds_touch_resolve(ds_buttons_parse("touch=x"), abxy) == (abxy ? DST_R2 : DST_X));
+-            CHECK(ds_touch_resolve(ds_buttons_parse("x=touch"), abxy) == (abxy ? DST_R2 : DST_X));
++            CHECK(ds_touch_resolve(ds_buttons_parse("a=touch"), abxy) == (abxy ? DST_R : DST_A));
++            CHECK(ds_touch_resolve(ds_buttons_parse("touch=a"), abxy) == (abxy ? DST_R : DST_A));
++            CHECK(ds_touch_resolve(ds_buttons_parse("touch=x"), abxy) == (abxy ? DST_R : DST_X));
++            CHECK(ds_touch_resolve(ds_buttons_parse("x=touch"), abxy) == (abxy ? DST_R : DST_X));
++            CHECK(ds_touch_resolve(ds_buttons_parse("touch=l"), abxy) == DST_L);
++            CHECK(ds_touch_resolve(ds_buttons_parse("touch=r"), abxy) == DST_R);
+         }
+         CHECK(ds_touch_resolve(ds_buttons_parse("a=touch,x=touch"), false) == DST_A);
+     }
+@@ -282,15 +288,18 @@ int main() {
+             CHECK(!o.fire[DSM_L2] && o.hide_l2);
+             MenuChords e;
+             e.step(true, true, false, false, false, false, js);
+-            o = e.step(true, true, false, false, true, false, js);                   // MENU + B blow (0 sticks)
+-            CHECK(o.blow == (sticks == 0) && o.consumed == (sticks == 0) && o.hide_b == (sticks == 0));
++            o = e.step(true, true, false, false, true, false, js);                   // MENU + B (blow at 0 sticks)
++            CHECK(o.blow == (sticks == 0) && o.consumed && o.hide_b);   // (no chord at 1-2 sticks: still nothing, still hidden)
+             o = e.step(true, false, false, false, true, false, js);
+-            CHECK(o.blow == (sticks == 0) && o.hide_b == (sticks == 0));      // MENU first: the blow lasts while B is held
++            CHECK(o.blow == (sticks == 0) && o.hide_b);      // MENU first: the blow lasts while B is held, B hidden either way
+             o = e.step(true, false, false, false, false, false, js);
+             CHECK(!o.blow && !o.hide_b);
+-            MenuChords f;   // R2 first, then MENU: the chord still lands on the MENU edge
++            MenuChords f;   // R2 first, then MENU: already down, so it stays the game's (PA-GAME-030)
+             f.step(true, false, true, false, false, false, js);
+             o = f.step(true, true, true, false, false, false, js);
++            CHECK(!o.fire[DSM_R2] && !o.hide_r2 && !o.consumed);
++            o = f.step(true, true, false, false, false, false, js);   // let go, then press again under MENU held
++            o = f.step(true, true, true, false, false, false, js);
+             CHECK(o.fire[DSM_R2] == DSB_STYLUS && o.hide_r2 && o.consumed);
+             MenuChords g;   // no mode present: nothing
+             g.step(true, true, false, false, false, false, js);
+@@ -300,13 +309,13 @@ int main() {
+             o = g.step(false, false, false, false, false, false, js);
+             CHECK(!o.consumed);
+         }
+-        // a chord with none there is no chord: the button keeps its own life
++        // a chord with none there: no jobs, but MENU + that button still hides it and spoils the tap (PA-GAME-030)
+         {
+             const uint32_t js[DSM_COUNT] = {0, DSB_NONE, DSB_SWAP};
+             MenuChords c;
+             c.step(true, true, false, false, false, false, js);
+             MenuChords::Out o = c.step(true, true, true, false, true, false, js);
+-            CHECK(!o.fire[DSM_R2] && !o.hide_r2 && o.fire[DSM_B] == DSB_SWAP && o.hide_b && o.consumed);
++            CHECK(!o.fire[DSM_R2] && o.hide_r2 && o.fire[DSM_B] == DSB_SWAP && o.hide_b && o.consumed);
+         }
+         // MENU + SELECT as the fourth chord (with the mode): fires once, blow while SELECT is held, SELECT hidden
+         // until released, MENU's release opens nothing (consumed)
+@@ -346,6 +355,148 @@ int main() {
+             CHECK(!o.consumed && !o.fire[DSM_R2]);
+         }
+     }
++    // MENU itself (PA-GAME-030): a tap opens on the release, 500 ms does not, MENU + START quits, an unknown
++    // button or a D-pad direction under MENU hides until released and spoils the tap either order, what was
++    // down before MENU stays the game's, and reset after Party's menu re-arms cleanly
++    {
++        const uint32_t js[DSM_COUNT] = {DSB_CYCLE, DSB_STYLUS, DSB_BLOW, DSB_SWAP};
++        const uint32_t none_js[DSM_COUNT] = {0, 0, 0, 0};
++        // tap: 499 ms opens on release; exactly 500 and a long hold do not
++        {
++            MenuChords c;
++            MenuChords::Out o = c.step(true, true, false, false, false, false, js, 1000);
++            CHECK(!o.open && !o.quit && !o.consumed);
++            o = c.step(true, false, false, false, false, false, js, 1499);
++            CHECK(o.open && !o.consumed);
++            MenuChords d;
++            d.step(true, true, false, false, false, false, js, 1000);
++            o = d.step(true, false, false, false, false, false, js, 1500);
++            CHECK(!o.open);   // 500 ms: held, nothing
++            MenuChords e;
++            e.step(true, true, false, false, false, false, js, 0);
++            o = e.step(true, true, false, false, false, false, js, 5000);
++            CHECK(!o.open);
++            o = e.step(true, false, false, false, false, false, js, 9000);
++            CHECK(!o.open);   // (not even on release)
++        }
++        // a chord meanwhile spoils the tap, whichever of the two goes up first
++        {
++            MenuChords c;
++            c.step(true, true, false, false, false, false, js, 0);
++            MenuChords::Out o = c.step(true, true, true, false, false, false, js, 50);
++            CHECK(o.fire[DSM_R2] == DSB_STYLUS);
++            o = c.step(true, true, false, false, false, false, js, 60);   // R2 up first
++            CHECK(!o.open && o.consumed);
++            o = c.step(true, false, false, false, false, false, js, 100);
++            CHECK(!o.open);
++            MenuChords d;
++            d.step(true, true, false, false, false, false, js, 0);
++            d.step(true, true, true, false, false, false, js, 50);
++            o = d.step(true, false, true, false, false, false, js, 60);   // MENU up first, R2 still held
++            CHECK(!o.open && o.consumed && o.hide_r2);
++        }
++        // MENU + START quits on the START press, once; START pre-held keeps it the game's (no quit)
++        {
++            MenuChords c;
++            c.step(true, true, false, false, false, false, js, 0);
++            MenuChords::Out o = c.step(true, true, false, false, false, false, js, 100, true);
++            CHECK(o.quit && o.hide_start && o.consumed && !o.open);
++            o = c.step(true, true, false, false, false, false, js, 200, true);
++            CHECK(!o.quit);   // (once)
++            o = c.step(true, false, false, false, false, false, js, 300, true);
++            CHECK(!o.open && o.hide_start);   // MENU first: START still hidden until let go
++            o = c.step(true, false, false, false, false, false, js, 400, false);
++            CHECK(!o.hide_start);
++            MenuChords d;
++            d.step(true, false, false, false, false, false, js, 0, true);   // START first
++            o = d.step(true, true, false, false, false, false, js, 10, true);
++            CHECK(!o.quit && !o.hide_start && !o.consumed);
++            o = d.step(true, false, false, false, false, false, js, 100, true);
++            CHECK(o.open);   // (a tap with START already the game's: opens)
++        }
++        // an unknown button (no chord jobs at all): nothing fires, the button hides, the tap is spoiled
++        {
++            MenuChords c;
++            c.step(true, true, false, false, false, false, none_js, 0);
++            MenuChords::Out o = c.step(true, true, false, false, true, false, none_js, 50);
++            CHECK(!o.fire[DSM_B] && !o.blow && o.hide_b && o.consumed && !o.open);
++            o = c.step(true, false, false, false, true, false, none_js, 80);   // MENU up first
++            CHECK(!o.open && o.hide_b);
++            o = c.step(true, false, false, false, false, false, none_js, 120);
++            CHECK(!o.hide_b);
++            MenuChords d;
++            d.step(true, true, false, false, false, false, none_js, 0);
++            d.step(true, true, false, false, true, false, none_js, 50);
++            d.step(true, true, false, false, false, false, none_js, 60);   // B up first
++            o = d.step(true, false, false, false, false, false, none_js, 100);
++            CHECK(!o.open);   // (pressed meanwhile: no tap open)
++        }
++        // the D-pad: a fresh direction hides until let go (either order) and spoils the tap; one held from
++        // before MENU stays the game's and does not spoil it
++        {
++            MenuChords c;
++            c.step(true, true, false, false, false, false, js, 0, false, 0);
++            MenuChords::Out o = c.step(true, true, false, false, false, false, js, 50, false, kMenuDpadUp);
++            CHECK(o.consumed && (o.hide_dpad & kMenuDpadUp) && !o.open);
++            o = c.step(true, false, false, false, false, false, js, 80, false, kMenuDpadUp);   // MENU up first
++            CHECK(!o.open && (o.hide_dpad & kMenuDpadUp));
++            o = c.step(true, false, false, false, false, false, js, 120, false, 0);
++            CHECK(!o.hide_dpad);
++            MenuChords d;
++            d.step(true, false, false, false, false, false, js, 0, false, kMenuDpadLeft);   // direction first
++            o = d.step(true, true, false, false, false, false, js, 10, false, kMenuDpadLeft);
++            CHECK(!o.consumed && !o.hide_dpad);
++            o = d.step(true, false, false, false, false, false, js, 100, false, kMenuDpadLeft);
++            CHECK(o.open);   // (a tap; the held direction was the game's throughout)
++            MenuChords e;
++            e.step(true, true, false, false, false, false, js, 0, false, 0);
++            e.step(true, true, false, false, false, false, js, 50, false, kMenuDpadRight);
++            e.step(true, true, false, false, false, false, js, 60, false, 0);   // direction up first
++            o = e.step(true, false, false, false, false, false, js, 100, false, 0);
++            CHECK(!o.open && !o.hide_dpad);
++        }
++        // reset after Party's menu: held-through buttons neither fire nor open; a fresh tap works after
++        {
++            MenuChords c;
++            c.step(true, true, false, false, false, false, js, 0);
++            c.step(true, true, true, false, false, false, js, 10);
++            c.reset(true, true, false, false, false, false, 0);
++            MenuChords::Out o = c.step(true, true, true, false, false, false, js, 20);
++            CHECK(!o.fire[DSM_R2] && o.hide_r2);   // (still hidden, no second fire)
++            o = c.step(true, false, false, false, false, false, js, 30);
++            CHECK(!o.open);   // (the MENU press that went through the menu opens nothing)
++            c.step(true, false, false, false, false, false, js, 40);
++            c.step(true, true, false, false, false, false, js, 1000);
++            o = c.step(true, false, false, false, false, false, js, 1100);
++            CHECK(o.open);   // (a fresh tap opens again)
++        }
++        // without the mode: no tap, no quit, nothing (the caller keeps the old paths)
++        {
++            MenuChords c;
++            MenuChords::Out o = c.step(false, true, false, false, false, false, js, 0, true, kMenuDpadUp);
++            CHECK(!o.open && !o.quit && !o.consumed && !o.hide_start && !o.hide_dpad);
++            o = c.step(false, false, false, false, false, false, js, 100, true, kMenuDpadUp);
++            CHECK(!o.open && !o.quit);
++        }
++    }
++    // MENU + a button with no chord (A, X, Y, L, R, L3, R3): nothing happens, whichever goes up first (PA-GAME-030)
++    for (const uint32_t bit : {kMenuA, kMenuX, kMenuY, kMenuL, kMenuR, kMenuL3, kMenuR3}) {
++        const uint32_t none[DSM_COUNT] = {0, 0, 0, 0};
++        MenuChords m;
++        const auto at = [&](long long t, bool menu, uint32_t mask) { return m.step(true, menu, false, false, false, false, none, t, false, mask); };
++        at(0, true, 0);
++        MenuChords::Out o = at(50, true, bit);
++        CHECK((o.hide_dpad & bit) && !o.open && !o.quit);
++        o = at(100, false, bit);   // MENU up first: still not the game's, and no menu
++        CHECK((o.hide_dpad & bit) && !o.open);
++        o = at(120, false, 0);
++        CHECK(!o.hide_dpad && !o.open);
++        o = at(140, false, bit);   // a new press is the game's
++        CHECK(!o.hide_dpad);
++        at(150, false, 0);
++        at(200, true, 0);
++        CHECK(at(300, false, 0).open);   // and a plain tap still opens
++    }
+     if (fails) { std::fprintf(stderr, "ds_buttons: %d failure(s)\n", fails); return 1; }
+     std::printf("ds_buttons: all passed\n");
+     return 0;
+-- 
+2.56.1
+

@@ -1,0 +1,1417 @@
+From 59e97f7ce14f5d0cc71a390472a7cc35c8c6d83e Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:27:15 +0000
+Subject: [PATCH] nds: the stylus mode, on and off with MENU + R2 (PA-EMU-024)
+
+With PIXELADO_DS_STYLUS_MODE present the mode exists. Off: the left stick is the D-pad and there is no cursor. On: the
+cursor is always shown and what moves it (PIXELADO_DS_STYLUS_MOVE: auto, left, right, abxy, dpad) does not reach the
+game; a press of ABXY or the D-pad steps 2 DS pixels, and held it speeds up. The touch button (touch=, R2 by default)
+only touches while on, and is consumed until released when the mode changes under it.
+MENU + L2, R2, B and SELECT take the same jobs as the buttons (menu_l2=, menu_r2=, menu_b=, menu_select=), with stylus as
+a new job. A chord never opens the menu nor reaches the game; MENU alone opens it on release.
+Without the variable, and on KMS, everything behaves as before.
+HELLO gains stylus-mode and menu-chords; OPT key=stylus_mode; CMD keys ds.stylus_mode and ds.stylus_move.
+
+Co-Authored-By: opencode-agent[bot] <opencode-agent[bot]@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/ds_buttons.cpp        | 139 ++++++++++++++-
+ bananads/src/ds_buttons.h          |  81 ++++++++-
+ bananads/src/frontend_fbdev.cpp    | 261 ++++++++++++++++++++++++++---
+ bananads/src/partyctl.cpp          |  38 ++++-
+ bananads/src/partyctl.h            |   9 +
+ bananads/src/stylus.cpp            |  91 +++++++++-
+ bananads/src/stylus.h              |  43 ++++-
+ bananads/tests/ds_buttons_test.cpp | 191 +++++++++++++++++++++
+ bananads/tests/stylus_test.cpp     | 117 +++++++++++++
+ 9 files changed, 926 insertions(+), 44 deletions(-)
+
+diff --git a/bananads/src/ds_buttons.cpp b/bananads/src/ds_buttons.cpp
+index a4334bf..80a9bcb 100644
+--- a/bananads/src/ds_buttons.cpp
++++ b/bananads/src/ds_buttons.cpp
+@@ -19,8 +19,9 @@ const char* ds_buttons_name(DsButtonId id) {
+ namespace {
+ 
+ struct JobName { const char* name; DsButtonAction job; };
+-constexpr JobName kJobs[] = {{"cycle", DSB_CYCLE}, {"menu", DSB_MENU}, {"l", DSB_L},         {"r", DSB_R},       {"swap", DSB_SWAP},
+-                             {"ff", DSB_FF},       {"blow", DSB_BLOW}, {"touch", DSB_TOUCH}, {"none", DSB_NONE}};
++constexpr JobName kJobs[] = {{"cycle", DSB_CYCLE}, {"menu", DSB_MENU},   {"l", DSB_L},         {"r", DSB_R},
++                             {"swap", DSB_SWAP},   {"ff", DSB_FF},       {"blow", DSB_BLOW},   {"touch", DSB_TOUCH},
++                             {"none", DSB_NONE},   {"stylus", DSB_STYLUS}};
+ 
+ uint32_t job_of(DsButtonId id, const std::string& v) {
+     for (const JobName& j : kJobs) {
+@@ -38,6 +39,35 @@ std::string trim(const std::string& s) {
+     return s.substr(a, b - a);
+ }
+ 
++// a MENU chord's jobs: one of the button jobs that can share (kDsMenuShared), "none", or several joined;
++// menu, l, r and touch are not a chord's (touch has its own row); false when nothing in it is valid
++bool parse_menu_jobs(const std::string& v, uint32_t* out) {
++    if (v.find('+') == std::string::npos) {
++        if (v == "none") {
++            *out = DSB_NONE;
++            return true;
++        }
++        for (const JobName& j : kJobs) {
++            if (v == j.name && (j.job & kDsMenuShared)) {
++                *out = j.job;
++                return true;
++            }
++        }
++        return false;
++    }
++    uint32_t all = 0;
++    for (size_t at = 0; at <= v.size();) {
++        const size_t plus = v.find('+', at);
++        const std::string w = trim(v.substr(at, plus == std::string::npos ? std::string::npos : plus - at));
++        for (const JobName& j : kJobs)
++            if (w == j.name) all |= j.job & kDsMenuShared;
++        if (plus == std::string::npos) break;
++        at = plus + 1;
++    }
++    if (all) *out = all;
++    return all != 0;
++}
++
+ // one job, or a list of the ones that can share the button; false when nothing in it is valid
+ bool parse_jobs(DsButtonId id, const std::string& v, uint32_t* out) {
+     if (v.find('+') == std::string::npos) {
+@@ -72,6 +102,9 @@ DsButtons ds_buttons_merge(const DsButtons& base, const DsButtons& over) {
+     for (int i = 0; i < DSF_COUNT; i++)
+         if (over.face[i] != DSB_DEFAULT) out.face[i] = over.face[i];
+     if (over.menu_select != DSB_DEFAULT) out.menu_select = over.menu_select;
++    for (int i = 0; i < 3; i++)
++        if (over.menu_act[i] != DSB_DEFAULT) out.menu_act[i] = over.menu_act[i];
++    if (over.touch != DST_DEFAULT) out.touch = over.touch;
+     return out;
+ }
+ 
+@@ -93,6 +126,88 @@ bool ds_face_touches(const DsButtons& db, DsFaceId id) {
+     return (said ? db.face[id] : ds_buttons_defaults().face[id]) == DSB_TOUCH;
+ }
+ 
++DsTouchTarget ds_touch_resolve(const DsButtons& db, bool abxy_moves) {
++    DsTouchTarget t = db.touch;
++    if (t == DST_DEFAULT) {
++        t = DST_R2;  // the default (PA-EMU-024): r2=ff, touch=r2
++        bool found = false;
++        for (int i = 0; i < DSB_COUNT; i++) {
++            if (!(db.act[i] & DSB_TOUCH)) continue;
++            t = (DsTouchTarget)(DST_L2 + i);
++            found = true;
++            break;
++        }
++        if (!found) {
++            bool said = false;   // nothing said at all: the mode's default, R2 (not the older Party's A)
++            for (const uint32_t a : db.act) said |= a != DSB_DEFAULT;
++            for (const DsButtonAction a : db.face) said |= a != DSB_DEFAULT;
++            if (said && ds_face_touches(db, DSF_A)) t = DST_A;
++            else if (said && ds_face_touches(db, DSF_X)) t = DST_X;
++        }
++    }
++    if (abxy_moves && (t == DST_A || t == DST_X)) t = DST_R2;  // moving wins over touch (PA-EMU-024)
++    return t;
++}
++
++DsMenuChords ds_menu_chords_resolve(const DsButtons& db, int sticks) {
++    DsMenuChords out;
++    sticks = sticks < 0 ? 0 : (sticks > 2 ? 2 : sticks);
++    for (int i = 0; i < 3; i++) out.from_map |= db.menu_act[i] != DSB_DEFAULT;
++    if (out.from_map) {
++        for (int i = 0; i < 3; i++) out.jobs[i] = db.menu_act[i] == DSB_DEFAULT ? 0 : db.menu_act[i];
++    } else {
++        out.jobs[DSM_L2] = sticks < 2 ? DSB_CYCLE : 0;  // (with 2 sticks, R3 cycles: no default chord on L2)
++        out.jobs[DSM_R2] = DSB_STYLUS;
++        out.jobs[DSM_B] = sticks == 0 ? DSB_BLOW : 0;  // (no L3 without sticks: MENU + B is the blow there)
++    }
++    // MENU + SELECT: as said; unsaid, swap only when no menu_* key was sent at all (the whole map otherwise)
++    out.jobs[DSM_SELECT] = db.menu_select != DSB_DEFAULT ? db.menu_select : (out.from_map ? 0u : (uint32_t)DSB_SWAP);
++    return out;
++}
++
++bool TouchGate::step(bool down, bool mode_changed) {
++    if (mode_changed && down) suppressed_ = true;
++    if (!down) suppressed_ = false;
++    touching_ = down && !suppressed_;
++    prev_ = down;
++    return touching_;
++}
++
++MenuChords::Out MenuChords::step(bool enabled, bool menu, bool r2, bool l2, bool b, bool select,
++                                 const uint32_t jobs[DSM_COUNT]) {
++    Out o;
++    const bool sec[DSM_COUNT] = {l2, r2, b, select};
++    for (int i = 0; i < DSM_COUNT; i++) {
++        const uint32_t j = jobs ? jobs[i] : 0;
++        const bool active = j != 0 && j != DSB_DEFAULT && j != DSB_NONE;
++        if (enabled && active && menu && sec[i]) {
++            consumed_ = hide_[i] = true;
++            if (!sec_[i] || !menu_) o.fire[i] = j;  // (the second button newly completes the chord)
++        }
++        if (enabled && active && hide_[i] && sec[i] && (j & DSB_BLOW)) o.blow = true;  // held while its button is held
++        if (!sec[i]) hide_[i] = false;
++    }
++    o.consumed = consumed_;
++    o.hide_l2 = hide_[DSM_L2] && l2;
++    o.hide_r2 = hide_[DSM_R2] && r2;
++    o.hide_b = hide_[DSM_B] && b;
++    o.hide_select = hide_[DSM_SELECT] && select;
++    if (!menu) consumed_ = false;  // (o.consumed this call still says this press was a chord)
++    menu_ = menu;
++    for (int i = 0; i < DSM_COUNT; i++) sec_[i] = sec[i];
++    return o;
++}
++
++void MenuChords::reset(bool menu, bool r2, bool l2, bool b, bool select) {
++    const bool sec[DSM_COUNT] = {l2, r2, b, select};
++    menu_ = menu;
++    for (int i = 0; i < DSM_COUNT; i++) {
++        sec_[i] = sec[i];
++        hide_[i] = hide_[i] && sec[i];
++    }
++    consumed_ = false;
++}
++
+ uint32_t FaceTouch::step(uint32_t held, uint32_t mask, bool active) {
+     const uint32_t pressed = held & ~prev_;
+     prev_ = held;
+@@ -145,9 +260,25 @@ DsButtons ds_buttons_parse(const char* env) {
+                     parse_jobs((DsButtonId)i, v, &out.act[i]);
+                     break;
+                 }
++                if (k == "touch") {
++                    if (v == "none") out.touch = DST_NONE;
++                    else if (v == "a") out.touch = DST_A;
++                    else if (v == "x") out.touch = DST_X;
++                    else {
++                        for (int i = 0; i < DSB_COUNT; i++)
++                            if (v == ds_buttons_name((DsButtonId)i)) out.touch = (DsTouchTarget)(DST_L2 + i);
++                    }
++                }
++                {
++                    static const char* const kMenuKeys[3] = {"menu_l2", "menu_r2", "menu_b"};
++                    for (int i = 0; i < 3; i++)
++                        if (k == kMenuKeys[i]) parse_menu_jobs(v, &out.menu_act[i]);
++                }
+                 if (k == "menu_select") {
+-                    if (v == "swap") out.menu_select = DSB_SWAP;
+-                    else if (v == "none") out.menu_select = DSB_NONE;
++                    // the same job list as the other chords (with the mode); swap/none/unknown keep the old
++                    // meaning, so without the mode (and on kms) this is bit for bit what it was
++                    uint32_t jobs = DSB_DEFAULT;
++                    if (parse_menu_jobs(v, &jobs)) out.menu_select = jobs;
+                 }
+                 for (int i = 0; i < DSF_COUNT; i++) {
+                     if (k != (i == DSF_A ? "a" : "x")) continue;
+diff --git a/bananads/src/ds_buttons.h b/bananads/src/ds_buttons.h
+index fd81ed0..b0d219d 100644
+--- a/bananads/src/ds_buttons.h
++++ b/bananads/src/ds_buttons.h
+@@ -9,7 +9,17 @@
+ // blow, touch and cycle can share; in a list, menu, l, r, none and unknown words are left out. A missing or invalid entry leaves that button's behaviour as it is without the variable (the
+ // frontends' own defaults or settings), and so does a missing or empty variable.
+ // MENU + SELECT is one more entry, "menu_select=swap" or "menu_select=none" (MenuSelect below); left out, it is as
+-// before: F + SELECT swaps on KMS, and nothing on fbdev.
++// before: F + SELECT swaps on KMS, and nothing on fbdev. With the stylus mode present it takes the same job list
++// as the other MENU chords (below) and runs as a fourth chord of theirs; without the mode it stays as it was.
++// The stylus mode (PA-EMU-024): with PIXELADO_DS_STYLUS_MODE present, "touch=l2|r2|l3|r3|a|x|none" says which
++// button touches while the mode is on, apart from what that button does while it is off (default R2). While the
++// mode is on that button only touches: none of its other jobs, nor the game, see it (ds_touch_resolve).
++// Personalizable (2026-12-27): "menu_l2=", "menu_r2=" and "menu_b=" give MENU + that button the same jobs as a
++// button (swap, cycle, ff, blow, stylus; several joined), as does "menu_select=" with the mode present, and
++// "stylus" (toggle the mode) is one more job for L2..R3 and every menu_*. Party sends the whole map; when any
++// menu_* key is present the core adds no chord of its own (ds_menu_chords_resolve: the defaults are MENU + R2
++// stylus, MENU + L2 cycle only with fewer than 2 sticks, MENU + B blow only with no L3 (0 sticks), and MENU +
++// SELECT swap when no menu_* key was sent at all).
+ #pragma once
+ 
+ #include <cstdint>
+@@ -22,14 +32,25 @@ enum DsFaceId { DSF_A = 0, DSF_X, DSF_COUNT };                       // the game
+ // bits: a button's value is DSB_DEFAULT (not said), one of these, or several of the ones that can share
+ enum DsButtonAction : uint32_t {
+     DSB_DEFAULT = 0, DSB_CYCLE = 1, DSB_MENU = 2, DSB_L = 4, DSB_R = 8, DSB_SWAP = 16, DSB_FF = 32, DSB_BLOW = 64,
+-    DSB_TOUCH = 128, DSB_NONE = 256
++    DSB_TOUCH = 128, DSB_NONE = 256, DSB_STYLUS = 512
++};
++inline constexpr uint32_t kDsShared = DSB_CYCLE | DSB_SWAP | DSB_FF | DSB_BLOW | DSB_TOUCH | DSB_STYLUS;  // the jobs that can share a button
++inline constexpr uint32_t kDsMenuShared = DSB_CYCLE | DSB_SWAP | DSB_FF | DSB_BLOW | DSB_STYLUS;          // ...and a MENU chord's
++
++// a MENU chord's second button, in menu_act's order (menu_act holds the first three; SELECT is menu_select's)
++enum DsMenuChordId { DSM_L2 = 0, DSM_R2, DSM_B, DSM_SELECT, DSM_COUNT };
++
++// the touch button while the stylus mode is on (PA-EMU-024): not said, none, or one physical button
++enum DsTouchTarget : int {
++    DST_DEFAULT = -1, DST_NONE = 0, DST_L2, DST_R2, DST_L3, DST_R3, DST_A, DST_X
+ };
+-inline constexpr uint32_t kDsShared = DSB_CYCLE | DSB_SWAP | DSB_FF | DSB_BLOW | DSB_TOUCH;  // the jobs that can share a button
+ 
+ struct DsButtons {
+     uint32_t act[DSB_COUNT] = {DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT};
+     DsButtonAction face[DSF_COUNT] = {DSB_DEFAULT, DSB_DEFAULT};  // DSB_TOUCH, DSB_NONE or not said
+-    DsButtonAction menu_select = DSB_DEFAULT;                     // DSB_SWAP, DSB_NONE or not said
++    uint32_t menu_select = DSB_DEFAULT;   // "menu_select=": DSB_SWAP/DSB_NONE or a job list with the mode, else not said
++    uint32_t menu_act[3] = {DSB_DEFAULT, DSB_DEFAULT, DSB_DEFAULT};  // "menu_l2=" etc. (MENU + that button)
++    DsTouchTarget touch = DST_DEFAULT;                            // "touch=...", the stylus mode's touch button
+ };
+ 
+ // parses the variable's value; entries are separated by commas and may have spaces around them. Anything unknown,
+@@ -48,6 +69,58 @@ DsButtons ds_buttons_defaults();
+ // buttons and no face: they stay the game's.
+ bool ds_face_touches(const DsButtons& db, DsFaceId id);
+ 
++// the touch button while the stylus mode is on (PA-EMU-024): as said in "touch=", or derived when nothing was
++// said (a "touch" job on L2..R3, else A/X as touch, else R2, the default). Touch on a button that moves the
++// cursor loses: with ABXY as the mover (abxy_moves), either of A/X as the touch becomes R2.
++DsTouchTarget ds_touch_resolve(const DsButtons& db, bool abxy_moves);
++
++// the MENU chords' jobs (PA-EMU-024): as said in menu_l2/menu_r2/menu_b when any of them is present (Party sends
++// the whole map: the core adds none of its own), else the defaults for a console with the given stick count
++// (0, 1 or 2): MENU + R2 stylus, MENU + L2 cycle only with fewer than 2 sticks, MENU + B blow only with no L3
++// (0 sticks). MENU + SELECT is menu_select as said, or swap when no menu_* key was sent at all.
++struct DsMenuChords {
++    uint32_t jobs[DSM_COUNT] = {0, 0, 0, 0};  // by DsMenuChordId; 0 or DSB_NONE: no chord there
++    bool from_map = false;
++};
++DsMenuChords ds_menu_chords_resolve(const DsButtons& db, int sticks);
++
++// the touch button held through a stylus-mode change is consumed until it is let go (PA-EMU-024): it neither
++// touches nor does its (other) job for the rest of that press. The frontend applies every mode change of the
++// frame (a MENU chord's as much as a button job's) BEFORE stepping this gate, then computes the frame's keys
++// and touch: a change landed that way on a held touch button suppresses it from that same frame.
++class TouchGate {
++public:
++    // down: the touch button (old or new) is down now; mode_changed: the mode changed on this call
++    bool step(bool down, bool mode_changed);
++    bool touching() const { return touching_; }
++    bool suppressed() const { return suppressed_; }
++    void reset() { prev_ = touching_ = suppressed_ = false; }
++
++private:
++    bool prev_ = false, touching_ = false, suppressed_ = false;
++};
++
++// MENU held + a second button, while the stylus mode exists (PA-EMU-024): the chord's jobs are the ones resolved
++// for that button (ds_menu_chords_resolve). A chord never opens the menu (consumed stays set until MENU is let
++// go) and its second button never reaches the game nor its own jobs (hidden until that button is let go, even if
++// MENU goes first); a held job (blow) lasts while the second button is held, MENU or not.
++class MenuChords {
++public:
++    struct Out {
++        uint32_t fire[DSM_COUNT] = {0, 0, 0};  // the jobs that fired on this call, by DsMenuChordId (press jobs)
++        bool blow = false;                     // a chord with blow is being held (its second button is down)
++        bool hide_r2 = false, hide_l2 = false, hide_b = false, hide_select = false, consumed = false;
++    };
++    Out step(bool enabled, bool menu, bool r2, bool l2, bool b, bool select, const uint32_t jobs[DSM_COUNT]);
++    bool consumed() const { return consumed_; }
++    // after the menu had the input: what is held now triggers and opens nothing
++    void reset(bool menu, bool r2, bool l2, bool b, bool select);
++
++private:
++    bool menu_ = false, sec_[DSM_COUNT] = {false, false, false, false};
++    bool consumed_ = false, hide_[DSM_COUNT] = {false, false, false, false};
++};
++
+ // A or X as the touch (PA-EMU-016; product decision 2026-12-26). The game always gets the button. A press made while the
+ // stylus's cursor is active touches as well, until the button is let go, however long (a drag); one made without the
+ // cursor never starts touching halfway, even if the cursor comes back meanwhile.
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index aa2b541..0b4ca66 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -238,6 +238,7 @@ struct Input {
+     bool btn[KEY_MAX] = {};
+     int hatx = 0, haty = 0;
+     bool has_rstick = false;
++    bool has_lstick = false;
+     float rstick_x = 0, rstick_y = 0;  // -1..1 after the deadzone
+     float lstick_x = 0, lstick_y = 0;
+     float lstick_raw_x = 0, lstick_raw_y = 0;  // -1..1, no deadzone (the stylus applies its own)
+@@ -405,6 +406,7 @@ struct Input {
+         memset(btn, 0, sizeof btn);
+         hatx = haty = 0;
+         has_rstick = false;
++        has_lstick = false;
+         lstick_x = lstick_y = rstick_x = rstick_y = 0;
+         lstick_raw_x = lstick_raw_y = rstick_raw_x = rstick_raw_y = 0;
+         touch_down = false;
+@@ -426,6 +428,7 @@ struct Input {
+             if (hx) hatx = hx;
+             if (hy) haty = hy;
+             if (dv.has_lstick) {
++                has_lstick = true;
+                 // a stick direction ignored until released reads as centred, on the stylus too
+                 const auto axis = [&](float norm, float raw, int neg, int pos) {
+                     return ((norm < 0 && held.blocked(di, neg)) || (norm > 0 && held.blocked(di, pos))) ? 0.0f : raw;
+@@ -449,9 +452,9 @@ struct Input {
+ 
+     bool down(int code) const { return code >= 0 && code < KEY_MAX && btn[code]; }
+ 
+-    // the DS buttons (muOS-Keys order) plus the D-pad (hat or left stick; the left stick only when it is not the
+-    // virtual stylus's stick)
+-    uint32_t ds_keys(bool lstick_dpad = true) const {
++    // the DS buttons (muOS-Keys order) plus the D-pad (hat or left stick; each only when it is not moving the
++    // virtual stylus: hat_dpad is false while the D-pad is the stylus mover, PA-EMU-024)
++    uint32_t ds_keys(bool lstick_dpad = true, bool hat_dpad = true) const {
+         uint32_t k = 0;
+         if (down(BTN_SOUTH) || down(KEY_ENTER)) k |= KeyA;
+         if (down(BTN_EAST) || down(KEY_ESC) || down(KEY_BACKSPACE)) k |= KeyB;
+@@ -461,10 +464,10 @@ struct Input {
+         if (down(BTN_TL)) k |= KeyL;
+         if (down(BTN_NORTH)) k |= KeyX;
+         if (down(BTN_WEST)) k |= KeyY;
+-        if (hatx < 0 || (lstick_dpad && lstick_x < -0.01f)) k |= KeyLeft;
+-        if (hatx > 0 || (lstick_dpad && lstick_x > 0.01f)) k |= KeyRight;
+-        if (haty < 0 || (lstick_dpad && lstick_y < -0.01f)) k |= KeyUp;
+-        if (haty > 0 || (lstick_dpad && lstick_y > 0.01f)) k |= KeyDown;
++        if ((hat_dpad && hatx < 0) || (lstick_dpad && lstick_x < -0.01f)) k |= KeyLeft;
++        if ((hat_dpad && hatx > 0) || (lstick_dpad && lstick_x > 0.01f)) k |= KeyRight;
++        if ((hat_dpad && haty < 0) || (lstick_dpad && lstick_y < -0.01f)) k |= KeyUp;
++        if ((hat_dpad && haty > 0) || (lstick_dpad && lstick_y > 0.01f)) k |= KeyDown;
+         return k;
+     }
+ 
+@@ -725,6 +728,64 @@ struct FbFrontend {
+     StylusStick stylus_stick = StylusStick::Left;  // PIXELADO_DS_STYLUS (default left on fbdev/muOS)
+     bool stylus_on = true;
+     StylusState stylus{};
++    // the stylus mode (PA-EMU-024): present only when PIXELADO_DS_STYLUS_MODE is on|off (PIXELADO_DS_STYLUS is
++    // then ignored); absent, everything above stays as it was (an old Party)
++    bool stylus_mode_present = false;
++    bool stylus_mode_on = false;
++    bool stylus_mode_changed = false;  // a change not yet taken by the touch gate (consumed-until-released)
++    bool stylus_sticks_from_env = false;
++    int stylus_sticks = 2;             // PIXELADO_DS_STICKS, else counted from the pad's axes at discover
++    StylusMove stylus_move = StylusMove::Auto;  // PIXELADO_DS_STYLUS_MOVE (PA-EMU-024, personalizable)
++    StylusMovers movers{};                      // stylus_movers_for(stylus_move, stylus_sticks)
++    void refresh_stylus_movers() {
++        movers = stylus_movers_for(stylus_move, stylus_sticks);
++        touch_target = ds_touch_resolve(ds_env, movers.abxy);
++    }
++    DsTouchTarget touch_target = DST_R2;   // resolved in apply_ds_buttons (ds_touch_resolve)
++    DsTouchTarget touch_target_prev = DST_R2;
++    MenuChords menu_chords;
++    TouchGate touch_gate;
++    FaceCursor face_cursor;
++    void set_stylus_mode(bool on, bool announce) {
++        if (!stylus_mode_present || on == stylus_mode_on) return;
++        stylus_mode_on = on;
++        stylus_on = on;
++        stylus.mode_on = on;
++        stylus_mode_changed = true;
++        face_cursor.reset();
++        Log(LogLevel::Info, "[fbdev] stylus mode %s\n", on ? "on" : "off");
++        if (announce) party_send_stylus_mode(on);
++    }
++    // a MENU chord's press jobs (PA-EMU-024): stylus toggles (and is told to Party), swap and cycle at once,
++    // ff toggles; blow is a held job, taken by the caller while the chord's button is held
++    void exec_press_jobs(uint32_t jobs) {
++        if (jobs & DSB_STYLUS) set_stylus_mode(!stylus_mode_on, true);
++        if (jobs & DSB_SWAP) {
++            swapped = !swapped;
++            Log(LogLevel::Info, "[fbdev] screens swapped (%s first), MENU chord\n", swapped ? "bottom" : "top");
++        }
++        if (jobs & DSB_CYCLE) {
++            const int before = layout;
++            set_layout(layout_next(layout, pip_hold.corner()));
++            Log(LogLevel::Info, "[fbdev] layout %s (MENU chord)\n", kLayoutNames[layout]);
++            if (layout != before) party_send_layout(layout);
++        }
++        if (jobs & DSB_FF) {
++            if (ff_blocked()) ff_speed = 0;
++            else ff_speed = ff_speed.load(std::memory_order_relaxed) ? 0 : ff_default;
++        }
++    }
++    bool touch_target_down(DsTouchTarget t) const {
++        switch (t) {
++            case DST_L2: return input.down(BTN_TL2);
++            case DST_R2: return input.down(BTN_TR2);
++            case DST_L3: return input.down(BTN_THUMBL);
++            case DST_R3: return input.down(BTN_THUMBR);
++            case DST_A: return input.down(BTN_SOUTH) || input.down(KEY_ENTER);
++            case DST_X: return input.down(BTN_NORTH);
++            default: return false;
++        }
++    }
+     pxtoast_queue* toasts = bananads::party_toasts();   // Party's floating notices (PA-NOTICE-007), drawn bottom-left of the frame
+     static int btn_code(int id) {
+         switch (id) {
+@@ -738,6 +799,7 @@ struct FbFrontend {
+     uint32_t face_mask = 0;  // A and X when they touch (PA-EMU-016)
+     FaceTouch face_touch;
+     void apply_ds_buttons(const DsButtons& db) {
++        touch_target = ds_touch_resolve(db, movers.abxy);
+         face_mask = (ds_face_touches(db, DSF_A) ? KeyA : 0) | (ds_face_touches(db, DSF_X) ? KeyX : 0);
+         const auto from_name = [](const std::string& b) -> int {
+             if (b == "l2") return DSB_L2;
+@@ -778,9 +840,14 @@ struct FbFrontend {
+         return false;
+     }
+     uint32_t ds_keys_eff(bool game = false) const {
+-        uint32_t k = input.ds_keys(!(game && stylus_stick == StylusStick::Left));
++        // a mover never reaches the game while the mode is on (PA-EMU-024): the left stick is the D-pad unless
++        // it moves the cursor, and the hat is the D-pad unless the D-pad moves it; without the mode, as before
++        const bool lstick_dpad = !game || (stylus_mode_present ? !(stylus_mode_on && movers.left) : stylus_stick != StylusStick::Left);
++        const bool hat_dpad = !(game && stylus_mode_present && stylus_mode_on && movers.dpad);
++        uint32_t k = input.ds_keys(lstick_dpad, hat_dpad);
+         for (int i = 0; i < DSB_COUNT; i++) {
+             if (!btn_down(i)) continue;
++            if (stylus_mode_present && stylus_mode_on && touch_target == (DsTouchTarget)(DST_L2 + i)) continue;
+             if (btn_job[i] & DSB_L) k |= KeyL;
+             else if (btn_job[i] & DSB_R) k |= KeyR;
+         }
+@@ -791,7 +858,8 @@ struct FbFrontend {
+         const Emu::LanStatus l = emu.lan_status();
+         return l.link_state == DS_LINK_UP;
+     }
+-    bool touch_button_down() const {
++    // without the mode (an old Party): any button whose job is touch (PA-EMU-016); with it, handled above
++    bool legacy_touch_button_down() const {
+         for (int i = 0; i < DSB_COUNT; i++)
+             if ((btn_job[i] & DSB_TOUCH) && btn_down(i)) return true;
+         return false;
+@@ -1507,6 +1575,7 @@ struct FbFrontend {
+         int split() override { return f->split_hold.split(); }
+         int split_stacked() override { return f->stacked_hold.split(); }
+         int hud_get() override { return f->hud_on ? 1 : 0; }
++        int stylus_mode_get() override { return f->stylus_mode_present ? (f->stylus_mode_on ? 1 : 0) : -1; }
+         void opts_open(int* vol, int* bri, int* fps) override {
+             bmenu_ext_open(vol, bri, fps);  // (the fps counter's state; the scripts behind vol/bri are BananaOS's)
+             const int v = f->mixer_read_pct();
+@@ -1525,7 +1594,14 @@ struct FbFrontend {
+                 f->ds_env = ds_buttons_merge(f->ds_env, ds_buttons_parse(value.c_str()));
+                 f->apply_ds_buttons(f->ds_env);
+                 Log(LogLevel::Info, "[fbdev] DS buttons from Party's menu: %s\n", value.c_str());
+-            } else if (key == "ds.stylus") {
++            } else if (key == "ds.stylus_mode") {
++                bool on = false;
++                if (stylus_mode_parse(value.c_str(), &on)) f->set_stylus_mode(on, false);
++            } else if (key == "ds.stylus_move") {
++                f->stylus_move = stylus_move_parse(value.c_str(), f->stylus_move);
++                f->refresh_stylus_movers();
++                Log(LogLevel::Info, "[fbdev] stylus mover from Party's menu: %s\n", value.c_str());
++            } else if (key == "ds.stylus" && !f->stylus_mode_present) {
+                 f->stylus_stick = stylus_stick_parse(value.c_str(), f->stylus_stick);
+                 f->stylus_on = f->stylus_stick != StylusStick::Off;
+                 Log(LogLevel::Info, "[fbdev] stylus from Party's menu: %s\n", stylus_stick_name(f->stylus_stick));
+@@ -1760,9 +1836,24 @@ struct FbFrontend {
+         stacked_hold.set_split((int)cfg.num("fbdev.split_stacked", 0));   // (PA-GAME-025: clamped to -5..5)
+         ff_default = ff_speed_of(cfg.str("fbdev.ff_speed", "2"));
+         room_session = !cfg.str("room.gid", "").empty();
+-        stylus_stick = stylus_stick_parse(getenv("PIXELADO_DS_STYLUS"), StylusStick::Left);
+-        stylus_on = stylus_stick != StylusStick::Off;
+-        Log(LogLevel::Info, "[fbdev] stylus: %s\n", stylus_stick_name(stylus_stick));
++        stylus_mode_present = stylus_mode_parse(getenv("PIXELADO_DS_STYLUS_MODE"), &stylus_mode_on);
++        {
++            const char* se = getenv("PIXELADO_DS_STICKS");
++            stylus_sticks_from_env = se && se[0] >= '0' && se[0] <= '2' && !se[1];
++            stylus_sticks = stylus_sticks_parse(se, 2);
++        }
++        stylus_move = stylus_move_parse(getenv("PIXELADO_DS_STYLUS_MOVE"), StylusMove::Auto);
++        movers = stylus_movers_for(stylus_move, stylus_sticks);
++        if (stylus_mode_present) {
++            stylus_on = stylus_mode_on;  // PIXELADO_DS_STYLUS is ignored (PA-EMU-024)
++            stylus.mode_on = stylus_mode_on;
++            Log(LogLevel::Info, "[fbdev] stylus mode: %s (sticks %s)\n", stylus_mode_on ? "on" : "off",
++                stylus_sticks_from_env ? std::to_string(stylus_sticks).c_str() : "counted from the pad");
++        } else {
++            stylus_stick = stylus_stick_parse(getenv("PIXELADO_DS_STYLUS"), StylusStick::Left);
++            stylus_on = stylus_stick != StylusStick::Off;
++            Log(LogLevel::Info, "[fbdev] stylus: %s\n", stylus_stick_name(stylus_stick));
++        }
+         ds_env = ds_buttons_parse(getenv("PIXELADO_DS_BUTTONS"));
+         apply_ds_buttons(ds_env);
+         menu_on = cfg.flag("fbdev.menu_on", true);
+@@ -1778,6 +1869,13 @@ struct FbFrontend {
+         menu_buf[0].assign((size_t)fb.w * fb.h, 0xFF000000u);
+         menu_buf[1].assign((size_t)fb.w * fb.h, 0xFF000000u);
+         if (!input.discover()) Log(LogLevel::Warn, "[fbdev] no input devices found\n");
++        if (stylus_mode_present && !stylus_sticks_from_env) {
++            input.read_all();
++            stylus_sticks = (input.has_lstick ? 1 : 0) + (input.has_rstick ? 1 : 0);
++            refresh_stylus_movers();
++            apply_ds_buttons(ds_env);  // (the touch button's resolution depends on the count)
++            Log(LogLevel::Info, "[fbdev] stylus sticks counted from the pad: %d\n", stylus_sticks);
++        }
+ 
+         struct sigaction sa {};
+         sa.sa_handler = on_signal;
+@@ -1837,6 +1935,8 @@ struct FbFrontend {
+             if (pfd.empty() && getenv("PIXELADO_PARTY_FD")) pfd = getenv("PIXELADO_PARTY_FD");
+             if (!pfd.empty()) {
+                 bananads::party_set_toast_image(true);   // (drawn into the framebuffer in every present)
++                if (stylus_mode_present) bananads::party_set_stylus_mode(true);
++                if (stylus_mode_present) bananads::party_set_menu_chords(true);  // (MENU opens on release here)
+                 const bool ok = party_open(atoi(pfd.c_str()), bmenu_game(), h.resume_on, cfg.str("room.gid", ""));
+                 party_channel = ok;
+                 Log(LogLevel::Info, "[fbdev] %s (fd %s)\n",
+@@ -1856,6 +1956,7 @@ struct FbFrontend {
+         const int wake_slot = queue.wake_fd >= 0 ? (int)pfd.size() : -1;
+         if (wake_slot >= 0) pfd.push_back({queue.wake_fd, POLLIN, 0});
+         bool prev_combo = false;
++        bool menu_was_down = false, menu_armed = false;  // with the mode, MENU alone opens on its release (PA-EMU-024)
+         unsigned prev_btns = 0;
+         bool blow_latched = false;
+         long shown = 0, shown_mark = 0;
+@@ -1921,40 +2022,113 @@ struct FbFrontend {
+                 for (int i = 0; i < DSB_COUNT; i++) if (btn_down(i)) m |= 1u << i;
+                 return m;
+             };
+-            const bool ms_on = ds_env.menu_select == DSB_SWAP;
+-            const MenuSelect::Out ms = menu_select.step(ms_on, input.down(BTN_MODE), input.down(BTN_SELECT));
++            // with the mode, MENU + SELECT is a MenuChords entry like the others (below): the old path is skipped
++            // so it cannot fire twice; without the mode, exactly as it was
++            const bool ms_on = !stylus_mode_present && ds_env.menu_select == DSB_SWAP;
++            const MenuSelect::Out ms =
++                stylus_mode_present ? MenuSelect::Out{} : menu_select.step(ms_on, input.down(BTN_MODE), input.down(BTN_SELECT));
+             if (ms.swap) {
+                 swapped = !swapped;
+                 Log(LogLevel::Info, "[fbdev] screens swapped (%s first), MENU + SELECT\n", swapped ? "bottom" : "top");
+             }
+-            const bool combo = menu_on && (ms.open || menu_trigger_down(!ms_on));
++            // the stylus mode's MENU chords (PA-EMU-024): the jobs Party chose (or the defaults), never opening
++            // the menu nor reaching the game
++            const bool menu_down_now = input.down(BTN_MODE);
++            const DsMenuChords chord_jobs = ds_menu_chords_resolve(ds_env, stylus_sticks);
++            const MenuChords::Out chords = menu_chords.step(stylus_mode_present, menu_down_now, btn_down(DSB_R2), btn_down(DSB_L2),
++                                                            input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE),
++                                                            input.down(BTN_SELECT), chord_jobs.jobs);
++            for (int i = 0; i < DSM_COUNT; i++)
++                if (chords.fire[i]) exec_press_jobs(chords.fire[i]);
++            // with the mode, MENU alone opens on its release (unless a chord consumed that press); the other
++            // triggers (Start + Select, a menu-job button) still open on the press, and MENU + SELECT stays
++            bool menu_release_open = false;
++            if (stylus_mode_present && !ms_on) {
++                if (menu_down_now && !menu_was_down) menu_armed = true;
++                if (!menu_down_now && menu_was_down && menu_armed && !chords.consumed) menu_release_open = true;
++                if (!menu_down_now) menu_armed = false;
++            }
++            menu_was_down = menu_down_now;
++            const bool combo = menu_on && !chords.consumed &&
++                               (ms.open || menu_release_open || menu_trigger_down(stylus_mode_present ? false : !ms_on));
+             if (combo && !prev_combo) {
+                 open_menu(0);
+                 menu_select.reset(input.down(BTN_MODE), input.down(BTN_SELECT));
++                menu_chords.reset(input.down(BTN_MODE), btn_down(DSB_R2), btn_down(DSB_L2),
++                                  input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE), input.down(BTN_SELECT));
++                menu_armed = false;
++                touch_gate.reset();
+                 prev_combo = menu_trigger_down(ds_env.menu_select != DSB_SWAP);  // (Party's menu may have changed it)
+                 prev_btns = btn_mask();
+                 blow_latched = false;
+                 continue;
+             }
+             prev_combo = combo;
++            const auto job_hidden = [&](int i) {
++                if ((i == DSB_R2 && chords.hide_r2) || (i == DSB_L2 && chords.hide_l2)) return true;
++                if (stylus_mode_present && stylus_mode_on && touch_target == (DsTouchTarget)(DST_L2 + i)) return true;
++                if (stylus_mode_present && touch_gate.suppressed() &&
++                    (touch_target == (DsTouchTarget)(DST_L2 + i) || touch_target_prev == (DsTouchTarget)(DST_L2 + i)))
++                    return true;
++                return false;
++            };
+             if (!combo) {
+                 // side by side, the swap button is a hold (PA-GAME-023): the directions move the divider while it is down, and
+                 // the swap comes on its release; the other layouts swap on the press, as they always did
+                 const unsigned bm = btn_mask();
++                // a button job's mode change lands BEFORE the touch gate and this frame's keys/touch, as a MENU
++                // chord's already did (PA-EMU-024): held through the change, the touch button is consumed from
++                // this frame. (The rest of the press's jobs run below, with the new state already in the gate.)
++                if (stylus_mode_present) {
++                    for (int i = 0; i < DSB_COUNT; i++) {
++                        if (!(bm & (1u << i)) || (prev_btns & (1u << i)) || job_hidden(i)) continue;
++                        if (btn_job[i] & DSB_STYLUS) set_stylus_mode(!stylus_mode_on, true);
++                    }
++                }
++                // the touch button with the mode (PA-EMU-024): only touches while on; held through a mode change,
++                // it is consumed until released (TouchGate)
++                if (stylus_mode_present) {
++                    const bool any_touch_down = touch_target_down(touch_target) || touch_target_down(touch_target_prev);
++                    touch_gate.step(any_touch_down, stylus_mode_changed);
++                    stylus_mode_changed = false;
++                    touch_target_prev = touch_target;
++                    face_touch.reset();
++                }
+                 bool swap_down = false;
+                 for (int i = 0; i < DSB_COUNT; i++)
+-                    if ((btn_job[i] & DSB_SWAP) && (bm & (1u << i))) swap_down = true;
++                    if ((btn_job[i] & DSB_SWAP) && (bm & (1u << i)) && !job_hidden(i)) swap_down = true;
+                 holds_tick(now, swap_down);
+-                // (the cursor as the player last saw it: a press on it also touches; the game gets every press)
+-                const bool cursor = stylus_on && stylus_visible(stylus, now);
+-                in_keys = face_touch.step(ds_keys_eff(true), face_mask, cursor) & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
++                if (stylus_mode_present) {
++                    uint32_t k = ds_keys_eff(true);
++                    if (stylus_mode_on) {
++                        if (touch_target == DST_A) k &= ~KeyA;  // the touch button only touches (PA-EMU-024)
++                        if (touch_target == DST_X) k &= ~KeyX;
++                        if (movers.abxy) k &= ~(KeyA | KeyB | KeyX | KeyY);  // they move the cursor, never the game
++                        if (touch_target == DST_R2 && (btn_job[DSB_R2] & DSB_R)) k &= ~KeyR;
++                    }
++                    if (touch_gate.suppressed()) {  // held through the change: consumed until released
++                        if (touch_target_prev == DST_A || touch_target == DST_A) k &= ~KeyA;
++                        if (touch_target_prev == DST_X || touch_target == DST_X) k &= ~KeyX;
++                    }
++                    if (chords.hide_b) k &= ~KeyB;
++                    if (chords.hide_select) k &= ~KeySelect;  // MENU + SELECT taken by its chord (mode present)
++                    if (chords.hide_r2 && (btn_job[DSB_R2] & DSB_R)) k &= ~KeyR;
++                    if (chords.hide_l2 && (btn_job[DSB_L2] & DSB_L)) k &= ~KeyL;
++                    in_keys = k & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
++                } else {
++                    // (the cursor as the player last saw it: a press on it also touches; the game gets every press)
++                    const bool cursor = stylus_on && stylus_visible(stylus, now);
++                    in_keys = face_touch.step(ds_keys_eff(true), face_mask, cursor) & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
++                }
+                 if (ms.hide_select) in_keys &= ~KeySelect;
+-                bool blow_now = false;
++                bool blow_now = chords.blow;
+                 for (int i = 0; i < DSB_COUNT; i++) {
++                    if (job_hidden(i)) continue;
+                     if ((btn_job[i] & DSB_BLOW) && (bm & (1u << i))) blow_now = true;
+                     if (!(bm & (1u << i)) || (prev_btns & (1u << i))) continue;
+                     // every job of the button (PA-EMU-017). With Cycle on the same button the swap is the press's in every
+                     // layout: the change of layout ends the hold that would have swapped on its release
++                    // (DSB_STYLUS already ran above, before the touch gate; without the mode it does nothing)
+                     if (btn_job[i] & DSB_SWAP) {
+                         if (layout == LAY_SINGLE || (btn_job[i] & DSB_CYCLE)) {   // (the holds swap on their release, in holds_tick)
+                             swapped = !swapped;
+@@ -1982,6 +2156,9 @@ struct FbFrontend {
+                 holds_cancel();   // (the menu's chord: a divider hold ends without a swap, PA-GAME-023)
+                 in_keys = 0;
+                 face_touch.reset();
++                touch_gate.reset();
++                stylus_mode_changed = false;
++                face_cursor.reset();
+                 if (blow_latched) {
+                     blow_latched = false;
+                     emu.mic().blow(0);
+@@ -1990,8 +2167,37 @@ struct FbFrontend {
+             prev_btns = btn_mask();
+ 
+             // the virtual stylus: the chosen stick moves it over the DS touch screen (or right stick / off), and the
+-            // touch button presses the touch while held (drag works while held)
+-            if (stylus_on) {
++            // touch button presses the touch while held (drag works while held). With the mode on (PA-EMU-024):
++            // both sticks move it, and with fewer than 2 sticks ABXY do too (never sent to the game then).
++            if (stylus_mode_present) {
++                stylus.mode_on = stylus_mode_on;
++                if (stylus_mode_on && !combo) {
++                    const bool split_stick = holds_active() && !split_dirs.game();
++                    const float sx = split_stick ? 0.0f
++                                                  : std::clamp((movers.left ? input.lstick_raw_x : 0.0f) + (movers.right ? input.rstick_raw_x : 0.0f), -1.0f, 1.0f);
++                    const float sy = split_stick ? 0.0f
++                                                  : std::clamp((movers.left ? input.lstick_raw_y : 0.0f) + (movers.right ? input.rstick_raw_y : 0.0f), -1.0f, 1.0f);
++                    stylus_step(stylus, sx, sy, dt, now);
++                    if (movers.abxy || movers.dpad) {
++                        uint32_t face = 0;  // (the stepper's directions: A right, Y left, X up, B down)
++                        if (movers.abxy) {
++                            if (input.down(BTN_SOUTH) || input.down(KEY_ENTER)) face |= kStylusFaceA;
++                            if ((input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE)) && !chords.hide_b) face |= kStylusFaceB;
++                            if (input.down(BTN_NORTH)) face |= kStylusFaceX;
++                            if (input.down(BTN_WEST)) face |= kStylusFaceY;
++                        }
++                        if (movers.dpad) {   // the D-pad: the same steps and acceleration as ABXY
++                            if (input.hatx > 0) face |= kStylusFaceA;
++                            if (input.hatx < 0) face |= kStylusFaceY;
++                            if (input.haty < 0) face |= kStylusFaceX;
++                            if (input.haty > 0) face |= kStylusFaceB;
++                        }
++                        face_cursor.step(stylus, face, dt, now);
++                    } else
++                        face_cursor.reset();
++                } else
++                    face_cursor.reset();
++            } else if (stylus_on) {
+                 // (PA-GAME-023: the stick does not move the stylus while the divider is held, unless it was moving it before)
+                 const bool split_stick = holds_active() && !split_dirs.game();
+                 const float sx = split_stick ? 0.0f : stylus_stick == StylusStick::Left ? input.lstick_raw_x : input.rstick_raw_x;
+@@ -2005,16 +2211,21 @@ struct FbFrontend {
+                 const int dx = std::clamp((px - r.x) * 256 / std::max(1, r.w), 0, 255);
+                 const int dy = std::clamp((py - r.y) * 192 / std::max(1, r.h), 0, 191);
+                 in_touch = (dy << 16) | dx;
+-            } else if (stylus_on && (touch_button_down() || face_touch.touching())) {
++            } else if (stylus_mode_present ? (stylus_mode_on && touch_gate.touching()) : (stylus_on && (legacy_touch_button_down() || face_touch.touching()))) {
+                 in_touch = (stylus_touch_y(stylus) << 16) | stylus_touch_x(stylus);
+             } else
+                 in_touch = -1;
+-            stylus.touching = stylus_on && (touch_button_down() || face_touch.touching());
++            stylus.touching = stylus_mode_present ? (stylus_mode_on && touch_gate.touching())
++                                                 : (stylus_on && (legacy_touch_button_down() || face_touch.touching()));
+             const bool stylus_draw_now = stylus_on && stylus_visible(stylus, now);
+ 
+             if (menu_on && emu.room_hold_others() > 0) {
+                 open_menu(-1);
+                 menu_select.reset(input.down(BTN_MODE), input.down(BTN_SELECT));
++                menu_chords.reset(input.down(BTN_MODE), btn_down(DSB_R2), btn_down(DSB_L2),
++                                  input.down(BTN_EAST) || input.down(KEY_ESC) || input.down(KEY_BACKSPACE), input.down(BTN_SELECT));
++                menu_armed = false;
++                touch_gate.reset();
+                 continue;
+             }
+ 
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index d100a0d..8c710b1 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -44,6 +44,8 @@ pxfdq g_fdq{};             // the fds riding on the channel's lines (pixelado/fd
+ pxtoast_queue g_toasts{};  // Party's floating notices (PA-NOTICE-007): filled by the channel, drawn by the frontend
+ bool g_toasts_up = false;
+ bool g_toast_image = false;  // HELLO says toast-image: set by the frontend that can draw them (party_set_toast_image)
++bool g_stylus_mode = false;   // HELLO says stylus-mode: set by the frontend that has the mode (party_set_stylus_mode)
++bool g_menu_chords = false;   // HELLO says menu-chords: set where the MENU chords work (party_set_menu_chords)
+ PartyHost* g_h = nullptr;    // the host of the call in progress (the log and the panel size of what the reader takes)
+ int g_mfd = -1;            // the frame's memfd, sent with the first release and again when its size changes
+ size_t g_msize = 0;
+@@ -105,10 +107,11 @@ struct Line {
+         return *e ? def : v;
+     }
+ };
+-// a CMD op=set: the word settings (ds.buttons, ds.stylus) go as text, the rest as numbers
++// a CMD op=set: the word settings (ds.buttons, ds.stylus, ds.stylus_mode) go as text, the rest as numbers
+ void set_opt(PartyHost& h, const Line& l) {
+     const std::string key = l.str("key");
+-    if (key == "ds.buttons" || key == "ds.stylus") h.opt_set_text(key, l.str("value"));
++    if (key == "ds.buttons" || key == "ds.stylus" || key == "ds.stylus_mode" || key == "ds.stylus_move")
++        h.opt_set_text(key, l.str("value"));
+     else h.opt_set(key, (int)l.num("value", 0));
+ }
+ 
+@@ -367,7 +370,7 @@ std::string lan_lines(PartyHost& h) {
+     return s;
+ }
+ 
+-void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int split_stacked) {
++void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int split_stacked, int stylus_mode = -1) {
+     char b[128];
+     snprintf(b, sizeof b, "OPT key=volume type=int value=%d min=0 max=100", vol);
+     send_raw(b);
+@@ -381,6 +384,10 @@ void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int sp
+         snprintf(b, sizeof b, "OPT key=hud type=bool value=%d", hud ? 1 : 0);
+         send_raw(b);
+     }
++    if (stylus_mode >= 0) {   /* the stylus mode (PA-EMU-024) */
++        snprintf(b, sizeof b, "OPT key=stylus_mode type=bool value=%d", stylus_mode ? 1 : 0);
++        send_raw(b);
++    }
+     if (layout >= 0) {
+         snprintf(b, sizeof b, "OPT key=screen.layout type=int value=%d min=0 max=7", layout);
+         send_raw(b);
+@@ -436,8 +443,8 @@ bool party_open(int fd, const std::string& title, int resume, const std::string&
+     g_fdq = pxfdq{};
+     party_toasts_impl();
+     char b[160];
+-    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu%s resume=%d", (int)getpid(),
+-             g_toast_image ? ",toast-image" : "", resume);
++    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu%s%s%s resume=%d", (int)getpid(),
++             g_toast_image ? ",toast-image" : "", g_stylus_mode ? ",stylus-mode" : "", g_menu_chords ? ",menu-chords" : "", resume);
+     return send_raw(std::string(b) + (gid.empty() ? "" : " gid=" + esc(gid)) + " title=" + esc(title));
+ }
+ 
+@@ -483,7 +490,7 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+     std::string lan = lan_lines(h);
+     if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+     // what Party needs to draw first, then the screen
+-    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked());
++    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get());
+     send_raw(lan);
+     send_raw("HOLD n=" + std::to_string(hold_n) + " names=" + esc(names));
+     char b[96];
+@@ -602,7 +609,7 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+             if (h.opts_tick(&v, &br) && (v != vol || br != bri)) {
+                 vol = v;
+                 bri = br;
+-                send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked());
++                send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get());
+             }
+         }
+     }
+@@ -631,6 +638,19 @@ bool party_live_active() { return g_live; }
+ 
+ pxtoast_queue* party_toasts() { return party_toasts_impl(); }
+ void party_set_toast_image(bool on) { g_toast_image = on; }
++void party_set_stylus_mode(bool on) { g_stylus_mode = on; }
++void party_set_menu_chords(bool on) { g_menu_chords = on; }
++
++static std::string g_stylus_pending;   // what the socket didn't take yet (party_line.h), as the layout's
++void party_send_stylus_mode(bool on) {   // (never waits: the presenter sends it on the toggle, see party_line.h)
++    if (!party_up()) {
++        g_stylus_pending.clear();
++        return;
++    }
++    char b[96];
++    snprintf(b, sizeof b, "OPT key=stylus_mode type=bool value=%d", on ? 1 : 0);
++    party_line_nowait(g_fd, b, g_stylus_pending, &g_dead);
++}
+ 
+ bool party_live_begin(PartyHost& h) {
+     g_h = &h;
+@@ -649,7 +669,7 @@ bool party_live_begin(PartyHost& h) {
+     int hud = h.hud_get();
+     std::string lan = lan_lines(h);
+     if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+-    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked());
++    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get());
+     send_raw(lan);
+     // no HOLD line: a live menu never holds the room (PA-GAME-016)
+     char b[128];
+@@ -773,7 +793,7 @@ PartyLive party_live_poll(PartyHost& h) {
+         if (h.opts_tick(&v, &br) && (v != g_lv_vol || br != g_lv_bri)) {
+             g_lv_vol = v;
+             g_lv_bri = br;
+-            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, h.layout(), g_lv_hud, h.split(), h.split_stacked());
++            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, h.layout(), g_lv_hud, h.split(), h.split_stacked(), h.stylus_mode_get());
+         }
+     }
+     // read and throw away the engine's own input: Party reads the same devices while it has the screen, and a key
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 18ea6f1..03f3c25 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -43,6 +43,8 @@ struct PartyHost {
+     virtual void opts_open(int* vol, int* bri, int* fps) = 0;
+     // Pixelado's HUD (key=hud, Party's HUD row): as the menu opens, 1 on, 0 off, -1 when the frontend has none
+     virtual int hud_get() { return -1; }
++    // the stylus mode (PA-EMU-024, key=stylus_mode): as the menu opens, 1 on, 0 off, -1 when the frontend has none
++    virtual int stylus_mode_get() { return -1; }
+     virtual void opt_set(const std::string& key, int v) = 0;
+     // the settings that are words, not numbers (CMD op=set key=ds.buttons value=l2=..,r2=.. and key=ds.stylus
+     // value=left|right|off, from Party's in-game menu); a frontend that has none ignores them
+@@ -77,6 +79,8 @@ void party_send_split(int value);
+ // the stacked divider and the PiP layout after a hold moved them (OPT key=screen.split_stacked, OPT key=screen.layout)
+ void party_send_split_stacked(int value);
+ void party_send_layout(int value);
++// the stylus mode after the player changed it (OPT key=stylus_mode, by itself); nothing without a channel
++void party_send_stylus_mode(bool on);
+ void party_close();
+ 
+ enum class PartyMenu {
+@@ -113,5 +117,10 @@ bool party_live_active();
+ pxtoast_queue* party_toasts();
+ // the frontend says whether it can show the toasts (HELLO's caps=toast-image): call before party_open
+ void party_set_toast_image(bool on);
++// the frontend says whether it has the stylus mode (HELLO's caps=stylus-mode, PA-EMU-024): call before party_open
++void party_set_stylus_mode(bool on);
++// the frontend says whether the MENU chords work there (HELLO's caps=menu-chords, PA-EMU-024): fbdev only, where
++// MENU opens on release; on kms F + a button is BananaDS's own hotkeys, so the chords do not serve there
++void party_set_menu_chords(bool on);
+ 
+ }  // namespace bananads
+diff --git a/bananads/src/stylus.cpp b/bananads/src/stylus.cpp
+index 97ae46a..c3a299b 100644
+--- a/bananads/src/stylus.cpp
++++ b/bananads/src/stylus.cpp
+@@ -36,6 +36,51 @@ const char* stylus_stick_name(StylusStick s) {
+     }
+ }
+ 
++bool stylus_mode_parse(const char* env, bool* on) {
++    if (on) *on = false;
++    if (!env || !*env) return false;
++    if (!std::strcmp(env, "on")) {
++        if (on) *on = true;
++        return true;
++    }
++    if (!std::strcmp(env, "off")) return true;
++    return false;
++}
++
++int stylus_sticks_parse(const char* env, int fallback) {
++    fallback = std::clamp(fallback, 0, 2);
++    if (!env || env[1]) return fallback;
++    return (env[0] >= '0' && env[0] <= '2') ? env[0] - '0' : fallback;
++}
++
++StylusMove stylus_move_parse(const char* env, StylusMove fallback) {
++    if (!env || !*env) return fallback;
++    if (!std::strcmp(env, "auto")) return StylusMove::Auto;
++    if (!std::strcmp(env, "left")) return StylusMove::Left;
++    if (!std::strcmp(env, "right")) return StylusMove::Right;
++    if (!std::strcmp(env, "abxy")) return StylusMove::Abxy;
++    if (!std::strcmp(env, "dpad")) return StylusMove::Dpad;
++    return fallback;
++}
++
++StylusMovers stylus_movers_for(StylusMove move, int sticks) {
++    sticks = std::clamp(sticks, 0, 2);
++    if (move == StylusMove::Left && sticks == 0) move = StylusMove::Auto;   // a mover the console does not have
++    if (move == StylusMove::Right && sticks < 2) move = StylusMove::Auto;  // falls back to auto (PA-EMU-024)
++    StylusMovers m;
++    switch (move) {
++        case StylusMove::Auto:
++            m.left = m.right = true;
++            m.abxy = sticks < 2;  // (no right stick: ABXY joins the sticks that are there)
++            break;
++        case StylusMove::Left: m.left = true; break;
++        case StylusMove::Right: m.right = true; break;
++        case StylusMove::Abxy: m.abxy = true; break;
++        case StylusMove::Dpad: m.dpad = true; break;
++    }
++    return m;
++}
++
+ bool stylus_step(StylusState& st, float ax, float ay, double dt_s, long long now_ms) {
+     ax = std::clamp(ax, -1.0f, 1.0f);
+     ay = std::clamp(ay, -1.0f, 1.0f);
+@@ -57,8 +102,52 @@ bool stylus_step(StylusState& st, float ax, float ay, double dt_s, long long now
+     return true;
+ }
+ 
++bool FaceCursor::step(StylusState& st, uint32_t held, double dt_s, long long now_ms) {
++    if (!(dt_s > 0.0)) dt_s = 0.0;
++    if (dt_s > 0.25) dt_s = 0.25;
++    const int dx = (held & kStylusFaceA ? 1 : 0) - (held & kStylusFaceY ? 1 : 0);
++    const int dy = (held & kStylusFaceB ? 1 : 0) - (held & kStylusFaceX ? 1 : 0);
++    bool moved = false;
++    const auto axis = [&](int dir, int& pdir, long long& since, bool& tracked, float& pos, float hi) {
++        if (dir == 0) {
++            tracked = false;
++            pdir = 0;
++            return;
++        }
++        if (dir != pdir) {  // a fresh press (or the other way): a short step at once, and the ramp restarts
++            pos = std::clamp(pos + 2.0f * (float)dir, 0.0f, hi);
++            moved = true;
++            st.last_active_ms = now_ms;
++            pdir = dir;
++            tracked = true;
++            since = now_ms;
++            return;
++        }
++        const long long held_ms = now_ms - since;
++        if (held_ms <= kFaceCursorDelayMs || dt_s <= 0.0) return;
++        const float frac = std::clamp((float)(held_ms - kFaceCursorDelayMs) / kFaceCursorRampMs, 0.0f, 1.0f);
++        const float speed = kFaceCursorSpeed + (kFaceCursorMaxSpeed - kFaceCursorSpeed) * frac;
++        const float before = pos;
++        pos = std::clamp(pos + (float)dir * speed * (float)dt_s, 0.0f, hi);
++        if (pos != before) {
++            moved = true;
++            st.last_active_ms = now_ms;
++        }
++    };
++    axis(dx, dirx_, sincex_ms_, trackx_, st.x, 255.0f);
++    axis(dy, diry_, sincey_ms_, tracky_, st.y, 191.0f);
++    prev_ = held;
++    return moved;
++}
++
++void FaceCursor::reset() {
++    prev_ = 0;
++    dirx_ = diry_ = 0;
++    trackx_ = tracky_ = false;
++}
++
+ bool stylus_visible(const StylusState& st, long long now_ms) {
+-    return st.touching || (now_ms >= st.last_active_ms && now_ms - st.last_active_ms <= kStylusIdleMs);
++    return st.mode_on || st.touching || (now_ms >= st.last_active_ms && now_ms - st.last_active_ms <= kStylusIdleMs);
+ }
+ 
+ int stylus_touch_x(const StylusState& st) { return std::clamp((int)std::lround(st.x), 0, 255); }
+diff --git a/bananads/src/stylus.h b/bananads/src/stylus.h
+index 3820fed..0e32791 100644
+--- a/bananads/src/stylus.h
++++ b/bananads/src/stylus.h
+@@ -17,6 +17,24 @@ enum class StylusStick { Off, Left, Right };
+ StylusStick stylus_stick_parse(const char* env, StylusStick fallback);
+ const char* stylus_stick_name(StylusStick s);
+ 
++// PIXELADO_DS_STYLUS_MODE=on|off (PA-EMU-024): present means the mode exists (and PIXELADO_DS_STYLUS is ignored);
++// the value is the state the game starts in. Absent or unknown: present is false (an old Party, as before).
++bool stylus_mode_parse(const char* env, bool* on);
++
++// PIXELADO_DS_STICKS=0|1|2 (PA-EMU-024): the console's sticks; anything else leaves the fallback (the frontend
++// counts the pad's axes when the variable is absent).
++int stylus_sticks_parse(const char* env, int fallback);
++
++// what moves the cursor while the stylus mode is on (PA-EMU-024, personalizable): PIXELADO_DS_STYLUS_MOVE=
++// auto|left|right|abxy|dpad, and CMD key=ds.stylus_move. Auto: every stick there is, plus ABXY when there is no
++// right stick. What moves the cursor does not reach the game while the mode is on.
++enum class StylusMove { Auto, Left, Right, Abxy, Dpad };
++StylusMove stylus_move_parse(const char* env, StylusMove fallback);
++struct StylusMovers {
++    bool left = false, right = false, abxy = false, dpad = false;
++};
++StylusMovers stylus_movers_for(StylusMove move, int sticks);
++
+ struct StylusRect {
+     int x = 0, y = 0, w = 0, h = 0;
+ };
+@@ -32,6 +50,28 @@ struct StylusState {
+     float hold_s = 0.0f;           // how long the stick has been deflected continuously (for acceleration)
+     long long last_active_ms = -(1LL << 60);
+     bool touching = false;         // a button is touching at the cursor: it stays shown (set by the frontend)
++    bool mode_on = false;          // the stylus mode is on (PA-EMU-024): the cursor is always shown
++};
++
++// With fewer than 2 sticks the face buttons move the cursor while the stylus mode is on (PA-EMU-024): A right,
++// Y left, X up, B down (the frontend's bits below). A press steps 2 DS pixels at once on that axis; held, it
++// starts moving after kFaceCursorDelayMs at kFaceCursorSpeed px/s and reaches kFaceCursorMaxSpeed px/s after
++// kFaceCursorRampMs of moving. Diagonals move both axes.
++inline constexpr uint32_t kStylusFaceA = 1, kStylusFaceB = 2, kStylusFaceX = 4, kStylusFaceY = 8;
++inline constexpr long long kFaceCursorDelayMs = 180;
++inline constexpr float kFaceCursorSpeed = 60.0f, kFaceCursorMaxSpeed = 240.0f, kFaceCursorRampMs = 600.0f;
++
++class FaceCursor {
++public:
++    // held: the face bits down now. Moves st (clamped); true when it moved.
++    bool step(StylusState& st, uint32_t held, double dt_s, long long now_ms);
++    void reset();
++
++private:
++    uint32_t prev_ = 0;
++    int dirx_ = 0, diry_ = 0;
++    long long sincex_ms_ = 0, sincey_ms_ = 0;
++    bool trackx_ = false, tracky_ = false;
+ };
+ 
+ // Moves the crosshair by the normalized stick axes (-1..1) over dt_s; returns true while past the deadzone
+@@ -39,7 +79,8 @@ struct StylusState {
+ // while held, and the result is clamped to 0..255 x 0..191).
+ bool stylus_step(StylusState& st, float ax, float ay, double dt_s, long long now_ms);
+ 
+-// True while the cursor is active, which is when it is drawn: the stick moved within kStylusIdleMs, or it is touching.
++// True while the cursor is active, which is when it is drawn: the stick moved within kStylusIdleMs, or it is
++// touching, or the stylus mode is on (then it is always drawn, PA-EMU-024).
+ bool stylus_visible(const StylusState& st, long long now_ms);
+ 
+ // The DS touch coordinates sent to the emulator (rounded and clamped to 0..255 x 0..191).
+diff --git a/bananads/tests/ds_buttons_test.cpp b/bananads/tests/ds_buttons_test.cpp
+index b02dc68..50ce66c 100644
+--- a/bananads/tests/ds_buttons_test.cpp
++++ b/bananads/tests/ds_buttons_test.cpp
+@@ -129,6 +129,21 @@ int main() {
+         CHECK(ds_buttons_parse("menu_select=bad,l2=swap").menu_select == DSB_DEFAULT);
+         CHECK(ds_buttons_merge(ds_buttons_parse("menu_select=swap"), ds_buttons_parse("l2=ff")).menu_select == DSB_SWAP);
+         CHECK(ds_buttons_merge(ds_buttons_parse("menu_select=swap"), ds_buttons_parse("menu_select=none")).menu_select == DSB_NONE);
++        // with the mode, menu_select takes the chords' whole job list (every job, and joined); resolving it is
++        // ds_menu_chords_resolve's fourth entry
++        CHECK(ds_buttons_parse("menu_select=cycle").menu_select == DSB_CYCLE &&
++              ds_buttons_parse("menu_select=ff").menu_select == DSB_FF &&
++              ds_buttons_parse("menu_select=blow").menu_select == DSB_BLOW &&
++              ds_buttons_parse("menu_select=stylus").menu_select == DSB_STYLUS &&
++              ds_buttons_parse("menu_select=swap+cycle+ff+blow+stylus").menu_select ==
++                  (DSB_SWAP | DSB_CYCLE | DSB_FF | DSB_BLOW | DSB_STYLUS));
++        CHECK(ds_buttons_parse("menu_select=touch").menu_select == DSB_DEFAULT);
++        for (int sticks = 0; sticks <= 2; sticks++) {
++            CHECK(ds_menu_chords_resolve(ds_buttons_parse("menu_select=stylus+ff"), sticks).jobs[DSM_SELECT] ==
++                  (DSB_STYLUS | DSB_FF));
++            CHECK(ds_menu_chords_resolve(ds_buttons_parse("menu_select=none"), sticks).jobs[DSM_SELECT] == DSB_NONE);
++            CHECK(ds_menu_chords_resolve(ds_buttons_parse("menu_l2=cycle"), sticks).jobs[DSM_SELECT] == 0);
++        }
+         MenuSelect m;
+         MenuSelect::Out o = m.step(true, true, false);  // MENU down: nothing yet
+         CHECK(!o.open && !o.swap);
+@@ -155,6 +170,182 @@ int main() {
+         o = m.step(false, true, true);  // off: nothing of this
+         CHECK(!o.swap && !o.open && !o.hide_select);
+     }
++    // the stylus mode's touch button (PA-EMU-024): touch=..., apart from the button's own job; default R2
++    {
++        CHECK(ds_buttons_parse("touch=r2,r2=ff").touch == DST_R2);
++        CHECK(ds_buttons_parse("touch=l2").touch == DST_L2 && ds_buttons_parse("touch=l3").touch == DST_L3 &&
++              ds_buttons_parse("touch=r3").touch == DST_R3 && ds_buttons_parse("touch=a").touch == DST_A &&
++              ds_buttons_parse("touch=x").touch == DST_X && ds_buttons_parse("touch=none").touch == DST_NONE);
++        CHECK(ds_buttons_parse("touch=bogus").touch == DST_DEFAULT);
++        const DsButtons live = ds_buttons_merge(ds_buttons_parse("touch=r2,r2=ff"), ds_buttons_parse("touch=a"));
++        CHECK(live.touch == DST_A && live.act[DSB_R2] == DSB_FF);
++        CHECK(ds_buttons_merge(ds_buttons_parse("touch=a"), ds_buttons_parse("r2=swap")).touch == DST_A);
++        // resolution: explicit, derived from a touch job / A or X, else R2; touch on the mover loses (moving
++        // wins, R2 touches): with ABXY moving, A/X as the touch become R2, whatever the stick count
++        for (bool abxy : {false, true}) {
++            CHECK(ds_touch_resolve(ds_buttons_parse("r2=ff,touch=r2"), abxy) == DST_R2);
++            CHECK(ds_touch_resolve(ds_buttons_parse("touch=none"), abxy) == DST_NONE);
++            CHECK(ds_touch_resolve(ds_buttons_parse("touch=l3"), abxy) == DST_L3);
++            CHECK(ds_touch_resolve(ds_buttons_parse(nullptr), abxy) == DST_R2);
++            CHECK(ds_touch_resolve(ds_buttons_parse("l2=touch"), abxy) == DST_L2);
++            CHECK(ds_touch_resolve(ds_buttons_parse("a=touch"), abxy) == (abxy ? DST_R2 : DST_A));
++            CHECK(ds_touch_resolve(ds_buttons_parse("touch=a"), abxy) == (abxy ? DST_R2 : DST_A));
++            CHECK(ds_touch_resolve(ds_buttons_parse("touch=x"), abxy) == (abxy ? DST_R2 : DST_X));
++            CHECK(ds_touch_resolve(ds_buttons_parse("x=touch"), abxy) == (abxy ? DST_R2 : DST_X));
++        }
++        CHECK(ds_touch_resolve(ds_buttons_parse("a=touch,x=touch"), false) == DST_A);
++    }
++    // a touch button held through a mode change is consumed until released (PA-EMU-024)
++    {
++        TouchGate g;
++        CHECK(g.step(true, false) && g.touching() && !g.suppressed());
++        CHECK(g.step(true, true) == false && !g.touching() && g.suppressed());  // the change lands mid-press
++        CHECK(g.step(true, false) == false && g.suppressed());
++        CHECK(g.step(false, false) == false && !g.suppressed());
++        CHECK(g.step(true, false) && g.touching());   // a fresh press touches again
++        g.reset();
++        CHECK(!g.touching() && !g.suppressed());
++        TouchGate h;   // the mode changes on the very press (MENU + R2 when R2 touches): that press never touches
++        CHECK(h.step(true, true) == false && h.suppressed());
++        CHECK(h.step(true, false) == false);
++        CHECK(h.step(false, false) == false && h.step(true, false));
++    }
++    // a mode change by a button's job lands before the gate in the same frame (PA-EMU-024): the frontend toggles
++    // first (from the job, as from a chord), then steps the gate with mode_changed, then computes keys/touch
++    {
++        // touch held with the mode off, then a button turns it on: no touch until released and pressed again
++        TouchGate g;
++        bool mode_on = false;
++        CHECK(g.step(true, false) == true && !mode_on);           // held, gate alone would let it touch (mode off: unused)
++        mode_on = true;                                            // r3=stylus, applied first this frame
++        CHECK(g.step(true, true) == false && !g.touching() && mode_on && g.suppressed());
++        CHECK(g.step(true, false) == false);                       // still held: still consumed
++        CHECK(g.step(false, false) == false);
++        CHECK(g.step(true, false) && g.touching());                // pressed again: touches
++        // the mode on, touch=a held touching, then a button turns it off: A is consumed, not the game's
++        TouchGate k;
++        bool on = true;
++        CHECK(k.step(true, false) && on && k.touching());
++        on = false;                                                // the toggle lands before the gate
++        CHECK(k.step(true, true) == false && !k.touching() && !on && k.suppressed());  // frontend strips A while suppressed
++        CHECK(k.step(true, false) == false);
++        CHECK(k.step(false, false) == false && k.step(true, false));
++    }
++    // the stylus job (PA-EMU-024): on L2..R3, alone or joined; and the MENU chords' keys (menu_l2/r2/b with the
++    // buttons' jobs, touch/menu/l/r excluded), resolved with no chord of the core's own when any key is present
++    {
++        CHECK(ds_buttons_parse("l2=stylus").act[DSB_L2] == DSB_STYLUS);
++        CHECK(ds_buttons_parse("r3=stylus+ff").act[DSB_R3] == (DSB_STYLUS | DSB_FF));
++        CHECK(ds_buttons_parse("l3=stylus").act[DSB_L3] == DSB_STYLUS);
++        const DsButtons b = ds_buttons_parse("menu_l2=cycle,menu_r2=stylus,menu_b=blow");
++        CHECK(b.menu_act[DSM_L2] == DSB_CYCLE && b.menu_act[DSM_R2] == DSB_STYLUS && b.menu_act[DSM_B] == DSB_BLOW);
++        CHECK(ds_buttons_parse("menu_b=swap+ff").menu_act[DSM_B] == (DSB_SWAP | DSB_FF));
++        CHECK(ds_buttons_parse("menu_l2=none").menu_act[DSM_L2] == DSB_NONE);
++        CHECK(ds_buttons_parse("menu_l2=touch,menu_r2=l,menu_b=menu").menu_act[DSM_R2] == DSB_DEFAULT &&
++              ds_buttons_parse("menu_b=touch").menu_act[DSM_B] == DSB_DEFAULT);
++        CHECK(ds_buttons_parse("menu_r2=stylus+swap").menu_act[DSM_R2] == (DSB_STYLUS | DSB_SWAP));
++        const DsButtons live = ds_buttons_merge(b, ds_buttons_parse("menu_b=none"));
++        CHECK(live.menu_act[DSM_L2] == DSB_CYCLE && live.menu_act[DSM_B] == DSB_NONE);
++        for (int sticks = 0; sticks <= 2; sticks++) {
++            const DsMenuChords def = ds_menu_chords_resolve(ds_buttons_parse(nullptr), sticks);
++            CHECK(!def.from_map && def.jobs[DSM_L2] == (sticks < 2 ? (uint32_t)DSB_CYCLE : 0u) && def.jobs[DSM_R2] == DSB_STYLUS &&
++                  def.jobs[DSM_B] == (sticks == 0 ? (uint32_t)DSB_BLOW : 0u) && def.jobs[DSM_SELECT] == DSB_SWAP);
++            const DsMenuChords map = ds_menu_chords_resolve(ds_buttons_parse("menu_b=ff"), sticks);
++            CHECK(map.from_map && map.jobs[DSM_L2] == 0 && map.jobs[DSM_R2] == 0 && map.jobs[DSM_B] == DSB_FF &&
++                  map.jobs[DSM_SELECT] == 0);
++            const DsMenuChords full = ds_menu_chords_resolve(b, sticks);
++            CHECK(full.from_map && full.jobs[DSM_L2] == DSB_CYCLE && full.jobs[DSM_R2] == DSB_STYLUS &&
++                  full.jobs[DSM_B] == DSB_BLOW && full.jobs[DSM_SELECT] == 0);
++        }
++    }
++    // MENU chords (PA-EMU-024): a chord takes its second button from the game and its own jobs until released;
++    // a held job (blow) lasts while the second button is held, MENU or not; MENU alone opens nothing yet
++    {
++        for (int sticks = 0; sticks <= 2; sticks++) {
++            const uint32_t js[DSM_COUNT] = {DSB_CYCLE, DSB_STYLUS, sticks == 0 ? (uint32_t)DSB_BLOW : 0u};
++            MenuChords c;
++            MenuChords::Out o = c.step(true, true, false, false, false, false, js);
++            CHECK(!o.fire[DSM_R2] && !o.consumed);                            // MENU alone: nothing yet
++            o = c.step(true, true, true, false, false, false, js);
++            CHECK(o.fire[DSM_R2] == DSB_STYLUS && o.hide_r2 && o.consumed);   // MENU + R2 stylus
++            o = c.step(true, true, true, false, false, false, js);
++            CHECK(!o.fire[DSM_R2] && o.hide_r2 && o.consumed);                // held: once, still hidden
++            o = c.step(true, false, true, false, false, false, js);
++            CHECK(o.consumed && o.hide_r2 && !o.fire[DSM_R2]);                // MENU first: no menu, R2 hidden
++            o = c.step(true, false, false, false, false, false, js);
++            CHECK(!o.consumed && !o.hide_r2);
++            MenuChords d;
++            d.step(true, true, false, false, false, false, js);
++            o = d.step(true, true, false, true, false, false, js);                   // MENU + L2 cycle
++            CHECK(o.fire[DSM_L2] == DSB_CYCLE && o.hide_l2 && o.consumed && !o.fire[DSM_R2]);
++            o = d.step(true, true, false, true, false, false, js);
++            CHECK(!o.fire[DSM_L2] && o.hide_l2);
++            MenuChords e;
++            e.step(true, true, false, false, false, false, js);
++            o = e.step(true, true, false, false, true, false, js);                   // MENU + B blow (0 sticks)
++            CHECK(o.blow == (sticks == 0) && o.consumed == (sticks == 0) && o.hide_b == (sticks == 0));
++            o = e.step(true, false, false, false, true, false, js);
++            CHECK(o.blow == (sticks == 0) && o.hide_b == (sticks == 0));      // MENU first: the blow lasts while B is held
++            o = e.step(true, false, false, false, false, false, js);
++            CHECK(!o.blow && !o.hide_b);
++            MenuChords f;   // R2 first, then MENU: the chord still lands on the MENU edge
++            f.step(true, false, true, false, false, false, js);
++            o = f.step(true, true, true, false, false, false, js);
++            CHECK(o.fire[DSM_R2] == DSB_STYLUS && o.hide_r2 && o.consumed);
++            MenuChords g;   // no mode present: nothing
++            g.step(true, true, false, false, false, false, js);
++            o = g.step(false, true, true, true, true, false, js);
++            CHECK(!o.fire[DSM_R2] && !o.fire[DSM_L2] && !o.fire[DSM_B] && !o.blow && !o.consumed && !o.hide_r2 && !o.hide_l2 &&
++                  !o.hide_b);
++            o = g.step(false, false, false, false, false, false, js);
++            CHECK(!o.consumed);
++        }
++        // a chord with none there is no chord: the button keeps its own life
++        {
++            const uint32_t js[DSM_COUNT] = {0, DSB_NONE, DSB_SWAP};
++            MenuChords c;
++            c.step(true, true, false, false, false, false, js);
++            MenuChords::Out o = c.step(true, true, true, false, true, false, js);
++            CHECK(!o.fire[DSM_R2] && !o.hide_r2 && o.fire[DSM_B] == DSB_SWAP && o.hide_b && o.consumed);
++        }
++        // MENU + SELECT as the fourth chord (with the mode): fires once, blow while SELECT is held, SELECT hidden
++        // until released, MENU's release opens nothing (consumed)
++        {
++            const uint32_t js[DSM_COUNT] = {0, 0, 0, DSB_SWAP};
++            MenuChords c;
++            c.step(true, true, false, false, false, false, js);
++            MenuChords::Out o = c.step(true, true, false, false, false, true, js);
++            CHECK(o.fire[DSM_SELECT] == DSB_SWAP && o.hide_select && o.consumed);
++            o = c.step(true, true, false, false, false, true, js);
++            CHECK(!o.fire[DSM_SELECT] && o.hide_select);   // held: fires once only (no double fire)
++            o = c.step(true, false, false, false, false, true, js);
++            CHECK(o.consumed && o.hide_select && !o.fire[DSM_SELECT]);   // MENU first: no menu, SELECT still hidden
++            o = c.step(true, false, false, false, false, false, js);
++            CHECK(!o.hide_select && !o.consumed);
++            const uint32_t blow_js[DSM_COUNT] = {0, 0, 0, DSB_BLOW};
++            MenuChords d;
++            d.step(true, true, false, false, false, false, blow_js);
++            o = d.step(true, true, false, false, false, true, blow_js);
++            CHECK(o.blow && o.hide_select);
++            o = d.step(true, false, false, false, false, true, blow_js);
++            CHECK(o.blow && o.hide_select);   // blow lasts while SELECT is held, MENU or not
++            o = d.step(true, false, false, false, false, false, blow_js);
++            CHECK(!o.blow && !o.hide_select);
++            const uint32_t on_js[DSM_COUNT] = {0, 0, 0, DSB_STYLUS | DSB_FF};
++            MenuChords e;
++            e.step(true, true, false, false, false, false, on_js);
++            o = e.step(true, true, false, false, false, true, on_js);
++            CHECK(o.fire[DSM_SELECT] == (DSB_STYLUS | DSB_FF) && o.hide_select && o.consumed);
++        }
++        // MENU alone still opens on release (with no chord consumed); MENU + SELECT stays (MenuSelect above)
++        {
++            const uint32_t js[DSM_COUNT] = {DSB_CYCLE, DSB_STYLUS, DSB_BLOW};
++            MenuChords c;
++            c.step(true, true, false, false, false, false, js);
++            MenuChords::Out o = c.step(true, false, false, false, false, false, js);
++            CHECK(!o.consumed && !o.fire[DSM_R2]);
++        }
++    }
+     if (fails) { std::fprintf(stderr, "ds_buttons: %d failure(s)\n", fails); return 1; }
+     std::printf("ds_buttons: all passed\n");
+     return 0;
+diff --git a/bananads/tests/stylus_test.cpp b/bananads/tests/stylus_test.cpp
+index 0e194d0..22455fa 100644
+--- a/bananads/tests/stylus_test.cpp
++++ b/bananads/tests/stylus_test.cpp
+@@ -114,6 +114,123 @@ int main() {
+         stylus_draw_at(px.data(), w, w, h, 0, 0, 6, 0xFFFFFFFFu);    // clipped at the corner
+         CHECK(px[0] == 0xFFFFFFFFu);
+     }
++    // the stylus mode's environment (PA-EMU-024): PIXELADO_DS_STYLUS_MODE present means the mode exists;
++    // PIXELADO_DS_STICKS is 0, 1 or 2, anything else leaves the fallback
++    {
++        bool on = true;
++        CHECK(stylus_mode_parse("on", &on) && on);
++        CHECK(stylus_mode_parse("off", &on) && !on);
++        on = true;
++        CHECK(!stylus_mode_parse(nullptr, &on) && !on);
++        CHECK(!stylus_mode_parse("", &on));
++        CHECK(!stylus_mode_parse("bogus", &on));
++        CHECK(stylus_mode_parse("on", nullptr));
++        CHECK(stylus_sticks_parse("0", 2) == 0 && stylus_sticks_parse("1", 2) == 1 && stylus_sticks_parse("2", 0) == 2);
++        CHECK(stylus_sticks_parse(nullptr, 1) == 1 && stylus_sticks_parse("3", 1) == 1 && stylus_sticks_parse("12", 0) == 0 &&
++              stylus_sticks_parse("", 2) == 2 && stylus_sticks_parse("x", 2) == 2);
++        CHECK(stylus_sticks_parse(nullptr, 9) == 2);   // (the fallback is clamped)
++    }
++    // the mover (PA-EMU-024, personalizable): auto|left|right|abxy|dpad; auto is every stick there is plus ABXY
++    // with no right stick, for 0, 1 and 2 sticks
++    {
++        CHECK(stylus_move_parse("auto", StylusMove::Left) == StylusMove::Auto);
++        CHECK(stylus_move_parse("left", StylusMove::Auto) == StylusMove::Left);
++        CHECK(stylus_move_parse("right", StylusMove::Auto) == StylusMove::Right);
++        CHECK(stylus_move_parse("abxy", StylusMove::Auto) == StylusMove::Abxy);
++        CHECK(stylus_move_parse("dpad", StylusMove::Auto) == StylusMove::Dpad);
++        CHECK(stylus_move_parse(nullptr, StylusMove::Right) == StylusMove::Right);
++        CHECK(stylus_move_parse("bogus", StylusMove::Dpad) == StylusMove::Dpad);
++        CHECK(stylus_move_parse("", StylusMove::Left) == StylusMove::Left);
++        for (int sticks = 0; sticks <= 2; sticks++) {
++            const StylusMovers a = stylus_movers_for(StylusMove::Auto, sticks);
++            CHECK(a.left && a.right && !a.dpad && a.abxy == (sticks < 2));
++            const StylusMovers l = stylus_movers_for(StylusMove::Left, sticks);
++            CHECK(l.left && l.right == (sticks == 0) && l.abxy == (sticks == 0) && !l.dpad);  // (0 sticks: auto)
++            const StylusMovers r = stylus_movers_for(StylusMove::Right, sticks);
++            CHECK(r.left == (sticks < 2) && r.right && r.abxy == (sticks < 2) && !r.dpad);   // (<2 sticks: auto)
++            const StylusMovers x = stylus_movers_for(StylusMove::Abxy, sticks);
++            CHECK(!x.left && !x.right && x.abxy && !x.dpad);
++            const StylusMovers d = stylus_movers_for(StylusMove::Dpad, sticks);
++            CHECK(!d.left && !d.right && !d.abxy && d.dpad);
++        }
++        CHECK(stylus_movers_for(StylusMove::Auto, 9).abxy == false);  // (clamped to 2 sticks)
++        // a mover the console does not have falls back to auto: left with 0 sticks, right with fewer than 2
++        for (int sticks = 0; sticks <= 2; sticks++) {
++            const StylusMovers auto_m = stylus_movers_for(StylusMove::Auto, sticks);
++            const StylusMovers left = stylus_movers_for(StylusMove::Left, sticks);
++            const bool left_is_auto = left.left == auto_m.left && left.right == auto_m.right && left.abxy == auto_m.abxy &&
++                                      left.dpad == auto_m.dpad;
++            CHECK(left_is_auto == (sticks == 0));
++            if (sticks >= 1) CHECK(left.left && !left.right && !left.abxy && !left.dpad);
++            const StylusMovers right = stylus_movers_for(StylusMove::Right, sticks);
++            const bool right_is_auto = right.left == auto_m.left && right.right == auto_m.right && right.abxy == auto_m.abxy &&
++                                       right.dpad == auto_m.dpad;
++            CHECK(right_is_auto == (sticks < 2));
++            if (sticks == 2) CHECK(!right.left && right.right && !right.abxy && !right.dpad);
++        }
++    }
++    // with the mode on the cursor is always shown (PA-EMU-024), however long the stick has been still
++    {
++        StylusState st{};
++        CHECK(!stylus_visible(st, 0));
++        st.mode_on = true;
++        CHECK(stylus_visible(st, 0) && stylus_visible(st, 1000000));
++        st.mode_on = false;
++        CHECK(!stylus_visible(st, 1000000));
++    }
++    // face buttons as the cursor (<2 sticks, PA-EMU-024): a press steps 2 DS px; held, it starts after 180 ms at
++    // 60 px/s and reaches 240 px/s after 0.6 s of moving; diagonals move both axes
++    {
++        const auto run = [](FaceCursor& fc, StylusState& st, uint32_t held, long long from, long long to, double step_s) {
++            for (long long t = from; t <= to; t += (long long)(step_s * 1000)) fc.step(st, held, step_s, t);
++        };
++        FaceCursor fc;
++        StylusState st{};
++        st.x = 100.0f; st.y = 100.0f;
++        CHECK(fc.step(st, kStylusFaceA, 0.016, 1000) && st.x == 102.0f && st.y == 100.0f);   // A right: the step
++        run(fc, st, kStylusFaceA, 1000, 1180, 0.01);
++        CHECK(st.x == 102.0f);                       // still inside the 180 ms: no continuous move yet
++        run(fc, st, kStylusFaceA, 1190, 1800, 0.01); // 620 ms of moving: at ~180+600 ms the speed is 240 px/s
++        const float travelled = st.x - 102.0f;
++        // the ramp's integral over 0.62 s: 60*0.6 + ~120*0.6/... between the 60-only and 240-only bounds, near full 240 at the end
++        CHECK(travelled > 80.0f && travelled < 130.0f);
++        fc.reset();
++        st.x = 0.0f;
++        run(fc, st, kStylusFaceA, 2000, 2780, 0.01);   // press + 180 ms + the 0.6 s ramp: now at full speed
++        const float at_full = st.x;
++        run(fc, st, kStylusFaceA, 2790, 3290, 0.01);   // half a second more at 240 px/s
++        CHECK(std::abs((st.x - at_full) - 120.0f) < 6.0f);
++        CHECK(fc.step(st, 0, 0.01, 3300) == false);
++        const float x1 = st.x;
++        CHECK(x1 < 255.0f);
++        CHECK(fc.step(st, kStylusFaceA, 0.01, 3310) && st.x == x1 + 2.0f);   // a fresh press steps again at once
++        // directions: Y left, X up, B down; opposites cancel; diagonals move both axes
++        FaceCursor fc2;
++        StylusState d{};
++        d.x = 100.0f; d.y = 100.0f;
++        fc2.step(d, kStylusFaceY, 0.01, 0);
++        CHECK(d.x == 98.0f && d.y == 100.0f);
++        fc2.step(d, 0, 0.01, 10);
++        fc2.step(d, kStylusFaceX, 0.01, 20);
++        CHECK(d.x == 98.0f && d.y == 98.0f);
++        fc2.step(d, 0, 0.01, 30);
++        fc2.step(d, kStylusFaceB, 0.01, 40);
++        CHECK(d.y == 100.0f);
++        fc2.step(d, 0, 0.01, 50);
++        fc2.step(d, kStylusFaceA | kStylusFaceX, 0.01, 60);   // diagonal: right and up at once
++        CHECK(d.x == 100.0f && d.y == 98.0f);
++        fc2.step(d, kStylusFaceA | kStylusFaceY, 0.01, 70);   // opposites cancel on the axis
++        CHECK(d.x == 100.0f);
++        fc2.reset();
++        const float cx = d.x;
++        CHECK(fc2.step(d, kStylusFaceA | kStylusFaceY, 0.01, 80) == false && d.x == cx);
++        // clamped to the touch screen, on the step and while moving
++        FaceCursor fc3;
++        StylusState e{};
++        e.x = 254.0f; e.y = 1.0f;
++        fc3.step(e, kStylusFaceA | kStylusFaceX, 0.01, 0);
++        CHECK(e.x == 255.0f && e.y == 0.0f);
++    }
+     if (fails) { std::fprintf(stderr, "stylus: %d failure(s)\n", fails); return 1; }
+     std::printf("stylus: all passed\n");
+     return 0;
+-- 
+2.56.1
+

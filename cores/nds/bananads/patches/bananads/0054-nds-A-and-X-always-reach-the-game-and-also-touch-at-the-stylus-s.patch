@@ -1,0 +1,78 @@
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Subject: [PATCH] nds: A and X always reach the game, and also touch at the stylus's cursor
+
+PA-EMU-016 as players asked for it: with Touch on A or X, a press made while the cursor is there touches the screen and is the game's button as well, at once. A press made without the cursor still never starts touching halfway.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+diff --git a/bananads/src/ds_buttons.cpp b/bananads/src/ds_buttons.cpp
+index d680a7d..a4334bf 100644
+--- a/bananads/src/ds_buttons.cpp
++++ b/bananads/src/ds_buttons.cpp
+@@ -98,7 +98,7 @@ uint32_t FaceTouch::step(uint32_t held, uint32_t mask, bool active) {
+     prev_ = held;
+     touch_ &= held;
+     if (active) touch_ |= pressed & mask;
+-    return held & ~touch_;
++    return held;  // (the game gets A and X always: a press on the cursor touches as well)
+ }
+ 
+ MenuSelect::Out MenuSelect::step(bool on, bool menu, bool select) {
+diff --git a/bananads/src/ds_buttons.h b/bananads/src/ds_buttons.h
+index fbb13c4..fd81ed0 100644
+--- a/bananads/src/ds_buttons.h
++++ b/bananads/src/ds_buttons.h
+@@ -48,13 +48,13 @@ DsButtons ds_buttons_defaults();
+ // buttons and no face: they stay the game's.
+ bool ds_face_touches(const DsButtons& db, DsFaceId id);
+ 
+-// A or X as the touch (PA-EMU-016, product decision 2026-12-23). A press made while the stylus's cursor is active is
+-// the touch until the button is let go, however long (a drag), and the game never sees it; any other press is the
+-// game's until it is let go, even if the cursor comes back meanwhile. So a press never changes hands halfway.
++// A or X as the touch (PA-EMU-016; product decision 2026-12-26). The game always gets the button. A press made while the
++// stylus's cursor is active touches as well, until the button is let go, however long (a drag); one made without the
++// cursor never starts touching halfway, even if the cursor comes back meanwhile.
+ class FaceTouch {
+ public:
+     // held: the DS keys down now; mask: the keys that can touch; active: the cursor is active
+-    // (stylus_visible). Returns the keys the game gets.
++    // (stylus_visible). Returns the keys the game gets: all of them.
+     uint32_t step(uint32_t held, uint32_t mask, bool active);
+     bool touching() const { return touch_ != 0; }
+     void reset() { prev_ = touch_ = 0; }
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index d6d6bc6..aa2b541 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -1945,7 +1945,7 @@ struct FbFrontend {
+                 for (int i = 0; i < DSB_COUNT; i++)
+                     if ((btn_job[i] & DSB_SWAP) && (bm & (1u << i))) swap_down = true;
+                 holds_tick(now, swap_down);
+-                // (the cursor as the player last saw it: a press on it is a touch, any other is the game's)
++                // (the cursor as the player last saw it: a press on it also touches; the game gets every press)
+                 const bool cursor = stylus_on && stylus_visible(stylus, now);
+                 in_keys = face_touch.step(ds_keys_eff(true), face_mask, cursor) & (holds_active() ? ~(kDirKeys & ~split_dirs.game()) : ~0u);
+                 if (ms.hide_select) in_keys &= ~KeySelect;
+diff --git a/bananads/tests/ds_buttons_test.cpp b/bananads/tests/ds_buttons_test.cpp
+index 8a6313c..b02dc68 100644
+--- a/bananads/tests/ds_buttons_test.cpp
++++ b/bananads/tests/ds_buttons_test.cpp
+@@ -103,15 +103,15 @@ int main() {
+         const DsButtons live = ds_buttons_merge(ds_buttons_parse("l2=swap,a=touch,x=none"), ds_buttons_parse("a=none,x=touch"));
+         CHECK(!ds_face_touches(live, DSF_A) && ds_face_touches(live, DSF_X) && live.act[DSB_L2] == DSB_SWAP);
+     }
+-    // a press never changes hands halfway: the game's A stays the game's, the touch stays the touch
++    // the game gets A and X always; a press begun on the cursor also touches, one begun without it never does
+     {
+         const uint32_t A = 1, B = 2, X = 1u << 10;
+         FaceTouch t;
+         CHECK(t.step(A | B, A, false) == (A | B) && !t.touching());   // no cursor: the game's A
+         CHECK(t.step(A | B, A, true) == (A | B) && !t.touching());    // the cursor comes while it is held: still the game's
+         CHECK(t.step(B, A, true) == B && !t.touching());
+-        CHECK(t.step(A | B, A, true) == B && t.touching());           // pressed on the cursor: a touch, B goes on
+-        CHECK(t.step(A, A, false) == 0 && t.touching());              // a long drag: a touch until it is let go
++        CHECK(t.step(A | B, A, true) == (A | B) && t.touching());         // pressed on the cursor: A to the game, and a touch
++        CHECK(t.step(A, A, false) == A && t.touching());              // a long drag: both until it is let go
+         CHECK(t.step(0, A, false) == 0 && !t.touching());
+         CHECK(t.step(A, A, false) == A && !t.touching());             // the cursor went: the game's A again
+         t.reset();

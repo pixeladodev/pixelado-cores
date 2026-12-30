@@ -1,0 +1,1297 @@
+From 56ebcf0c51c05347a3b354c0104dfc163cd54fd2 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:38:01 +0000
+Subject: [PATCH 56/58] nds: save states for Party (PA-GAME-029)
+
+With PIXELADO_STATES_DIR Party's menu saves and loads eight slots (CMD op=state_save, op=state_load; HELLO caps=states):
+the state and a picture of both screens, written whole and renamed. Before a load the game and its own save are kept as
+undo.*, and the .sav is then written whole, never mixed with a write that was pending. Refused on Nintendo WFC or with
+anybody in the session. BananaDS's own state hotkeys and pages are off then. Without the variable nothing changes.
+
+Co-Authored-By: opencode-agent[bot] <opencode-agent[bot]@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/CMakeLists.txt              |   7 +
+ bananads/src/emu.cpp                 | 168 +++++++++++++++++--
+ bananads/src/emu.h                   |  18 ++
+ bananads/src/frontend_fbdev.cpp      |  16 ++
+ bananads/src/frontend_kms.cpp        |  35 +++-
+ bananads/src/menu.c                  |  10 +-
+ bananads/src/menu.h                  |   3 +
+ bananads/src/partyctl.cpp            |  77 +++++++--
+ bananads/src/partyctl.h              |   9 +
+ bananads/src/states_store.cpp        | 221 ++++++++++++++++++++++++
+ bananads/src/states_store.h          |  71 ++++++++
+ bananads/tests/states_store_test.cpp | 240 +++++++++++++++++++++++++++
+ 12 files changed, 838 insertions(+), 37 deletions(-)
+ create mode 100644 bananads/src/states_store.cpp
+ create mode 100644 bananads/src/states_store.h
+ create mode 100644 bananads/tests/states_store_test.cpp
+
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 8064726..27ebbe7 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -247,6 +247,7 @@ add_executable(bananads
+     src/ds_buttons.cpp
+     src/ds_layout.cpp
+     src/stylus.cpp
++    src/states_store.cpp
+     src/pixelado/hud.c
+     src/pixelado/fdq.c
+     src/pixelado/toast.c
+@@ -350,6 +351,12 @@ add_executable(bananads-ds-buttons-test tests/ds_buttons_test.cpp src/ds_buttons
+ target_include_directories(bananads-ds-buttons-test PRIVATE src)
+ add_test(NAME ds-buttons COMMAND bananads-ds-buttons-test)
+ 
++# Party's save-state files (tests/states_store_test.cpp, PA-GAME-029): the .pic header, atomic slot writes, checks
++add_executable(bananads-states-test tests/states_store_test.cpp src/states_store.cpp)
++target_include_directories(bananads-states-test PRIVATE src)
++target_link_libraries(bananads-states-test PRIVATE pthread)
++add_test(NAME states COMMAND bananads-states-test)
++
+ # The DS core's Party-side tools (tests/party_tools_test.cpp): the LAN line's transport token and the toasts.
+ add_executable(bananads-party-tools-test tests/party_tools_test.cpp src/pixelado/toast.c src/pixelado/fdq.c)
+ target_include_directories(bananads-party-tools-test PRIVATE src)
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index c44f614..0f88750 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -129,6 +129,10 @@ static uint64_t now_us() {
+ }
+ 
+ Emu::Emu(const Config& cfg) : cfg_(cfg) {
++    if (const char* d = getenv("PIXELADO_STATES_DIR"); d && *d) {
++        states_dir_ = d;
++        mkdirs(states_dir_);
++    }
+     MicTuning mt;
+     mt.gain = cfg.real("mic.gain", mt.gain);
+     mt.threshold = cfg.real("mic.threshold", mt.threshold);
+@@ -3328,18 +3332,24 @@ void Emu::write_save(const uint8_t* data, uint32_t len, uint32_t off, uint32_t n
+ void Emu::save_writer() {
+     for (;;) {
+         std::vector<uint8_t> buf;
++        uint64_t gen = 0;
+         {
+             std::unique_lock<std::mutex> l(save_mu_);
+             save_cv_.wait(l, [this] { return save_have_ || save_stop_; });
+             if (!save_have_) return;  // stopping, and nothing left to write
+             buf.swap(save_pending_);
+             save_have_ = false;
++            gen = save_gate_.generation();
+         }
+         const uint64_t t0 = now_us();
+-        if (write_file_atomic(save_path_, buf.data(), buf.size()))
+-            Log(LogLevel::Info, "[emu] saved %s (%.0f ms, beside the game)\n", save_path_.c_str(), (now_us() - t0) / 1000.0);
+-        else
+-            Log(LogLevel::Error, "[emu] couldn't write %s: %s\n", save_path_.c_str(), strerror(errno));
++        {
++            auto file_lk = save_gate_.lock();  // (every write of save_path_ under the gate; re-checked inside it)
++            if (save_gate_.stale(gen)) continue;  // a load replaced this write while it waited: drop it whole
++            if (write_file_atomic(save_path_, buf.data(), buf.size()))
++                Log(LogLevel::Info, "[emu] saved %s (%.0f ms, beside the game)\n", save_path_.c_str(), (now_us() - t0) / 1000.0);
++            else
++                Log(LogLevel::Error, "[emu] couldn't write %s: %s\n", save_path_.c_str(), strerror(errno));
++        }
+     }
+ }
+ 
+@@ -3356,10 +3366,13 @@ void Emu::flush_save(bool now) {
+             save_thr_.join();
+         }
+         if (!save_dirty_us_) return;
+-        if (write_file_atomic(save_path_, save_copy_.get(), save_len_))
+-            Log(LogLevel::Info, "[emu] saved %s\n", save_path_.c_str());
+-        else
+-            Log(LogLevel::Error, "[emu] couldn't write %s: %s\n", save_path_.c_str(), strerror(errno));
++        {
++            auto file_lk = save_gate_.lock();  // (the same gate as the writer's and a load's write of save_path_)
++            if (write_file_atomic(save_path_, save_copy_.get(), save_len_))
++                Log(LogLevel::Info, "[emu] saved %s\n", save_path_.c_str());
++            else
++                Log(LogLevel::Error, "[emu] couldn't write %s: %s\n", save_path_.c_str(), strerror(errno));
++        }
+         save_dirty_us_ = 0;
+         return;
+     }
+@@ -3399,16 +3412,8 @@ bool Emu::save_state(int slot) {
+     mkdirs(p.substr(0, p.find_last_of('/')));
+     if (!write_file_atomic(p, st.Buffer(), st.Length())) return false;
+     // Both screens beside it, for the in-game menu's slot pictures (256x384 XRGB8888, top over bottom).
+-    std::vector<uint32_t> pic(256 * 384);
+-    const int s = scale_;  // (at 2x every other pixel of every other row; 3x every third)
+-    const bool p16 = frame_565();   // (kms.rgb565: the 4x pictures are RGB565)
+-    const uint16_t *t16 = (const uint16_t*)top(), *b16 = (const uint16_t*)bottom();
+-    for (int y = 0; y < 192; y++)
+-        for (int x = 0; x < 256; x++) {
+-            const size_t i = (size_t)(y * 256 * s + x) * s;
+-            pic[y * 256 + x] = p16 ? px565(t16[i]) : top()[i];
+-            pic[(192 + y) * 256 + x] = p16 ? px565(b16[i]) : bottom()[i];
+-        }
++    std::vector<uint32_t> pic;
++    capture_pic(pic);
+     write_file_atomic(p + ".pic", pic.data(), pic.size() * 4);
+     Log(LogLevel::Info, "[emu] state saved: %s\n", p.c_str());
+     return true;
+@@ -3434,4 +3439,131 @@ bool Emu::load_state(int slot) {
+     return true;
+ }
+ 
++void Emu::capture_pic(std::vector<uint32_t>& pic) const {
++    pic.assign(256 * 384, 0);
++    const int s = scale_;  // (at 2x every other pixel of every other row; 3x every third)
++    const bool p16 = frame_565();   // (kms.rgb565: the 4x pictures are RGB565)
++    const uint16_t *t16 = (const uint16_t*)top(), *b16 = (const uint16_t*)bottom();
++    for (int y = 0; y < 192; y++)
++        for (int x = 0; x < 256; x++) {
++            const size_t i = (size_t)(y * 256 * s + x) * s;
++            pic[y * 256 + x] = p16 ? px565(t16[i]) : top()[i];
++            pic[(192 + y) * 256 + x] = p16 ? px565(b16[i]) : bottom()[i];
++        }
++}
++
++uint32_t Emu::state_version() const { return SAVESTATE_MAJOR; }
++
++StatesWhy Emu::save_state_party(int slot) {
++    if (!states_on() || !states_slot_valid(slot)) return StatesWhy::Unsupported;
++    if (states_online()) return StatesWhy::Online;  // (refused even if Party asks, PA-GAME-029)
++    std::lock_guard<std::mutex> g(net_mu_);
++    const uint64_t t0 = now_us();
++    Savestate st;
++    if (st.Error) return StatesWhy::Io;
++    nds_->DoSavestate(&st);
++    if (st.Error) return StatesWhy::Io;
++    std::vector<uint8_t> buf((const uint8_t*)st.Buffer(), (const uint8_t*)st.Buffer() + st.Length());
++    std::vector<uint32_t> pic;
++    capture_pic(pic);
++    StatesPic hdr;
++    hdr.width = 256; hdr.height = 384; hdr.statever = state_version(); hdr.unix_time = (uint64_t)std::time(nullptr);
++    StatesWhy why;
++    const bool ok = states_write_set(states_dir_, states_name(slot), buf.data(), buf.size(), pic.data(), hdr,
++                                     nullptr, 0, &why);
++    Log(LogLevel::Info, "[emu] party state %s slot %d: %.1f ms, %zu bytes%s\n", ok ? "saved" : "NOT saved", slot,
++        (double)(now_us() - t0) / 1000.0, buf.size(), ok ? "" : " (refused)");
++    return ok ? StatesWhy::Ok : why;
++}
++
++StatesWhy Emu::load_state_party(int slot) {
++    if (!states_on() || !states_slot_valid(slot)) return StatesWhy::Unsupported;
++    if (states_online()) return StatesWhy::Online;
++    const std::string name = states_name(slot);
++    if (const StatesWhy c = states_check(states_dir_, name, state_version()); c != StatesWhy::Ok) return c;
++    std::vector<uint8_t> buf;
++    StatesWhy why;
++    if (!states_read(states_path(states_dir_, name, "state"), buf, &why)) return why;
++    {
++        Savestate probe(buf.data(), (u32)buf.size(), false);
++        if (probe.Error || probe.MajorVersion() != SAVESTATE_MAJOR) return StatesWhy::Version;  // (nothing changed)
++    }
++    std::lock_guard<std::mutex> g(net_mu_);
++    // every write of save_path_ from here (the undo copy's .sav snapshot is in states_dir_, the loaded .sav and
++    // any rollback write are save_path_) under the gate: the background writer waits, then re-checks the
++    // generation drop_pending bumps and drops its old buffer instead of renaming it over the loaded save.
++    // (Lock order: this gate's mutex before save_mu_; see save_gate_ in emu.h.)
++    auto file_lk = save_gate_.lock();
++    const uint64_t t0 = now_us();
++    const auto apply = [&](const std::vector<uint8_t>& b) {
++        Savestate st(const_cast<uint8_t*>(b.data()), (u32)b.size(), false);
++        if (st.Error || !nds_->DoSavestate(&st)) return false;
++        nds_->SetLidClosed(lid_closed_);  // (as load_state: the lid is outside the state)
++        nds_->SPU.TapPos = 0;
++        return true;
++    };
++    const auto sav_bytes = [&]() {
++        std::vector<uint8_t> out;
++        if (const uint8_t* p = nds_->GetNDSSave(); p && nds_->GetNDSSaveLength() > 0)
++            out.assign(p, p + nds_->GetNDSSaveLength());
++        return out;
++    };
++    const auto drop_pending = [&]() {
++        std::lock_guard<std::mutex> l(save_mu_);
++        // inside save_mu_, with the clear: the writer takes its buffer and its generation together under it, so it can
++        // never pair the old bytes with the new generation
++        save_gate_.invalidate();   // (the writer drops a buffer taken before this, once it gets the gate)
++        save_pending_.clear();
++        save_have_ = false;
++        save_dirty_us_ = 0;
++    };
++    // the undo copy first: the current state, picture and cartridge save, on the card before anything changes
++    Savestate cur;
++    if (cur.Error) return StatesWhy::Io;
++    nds_->DoSavestate(&cur);
++    if (cur.Error) return StatesWhy::Io;
++    std::vector<uint8_t> undo_buf((const uint8_t*)cur.Buffer(), (const uint8_t*)cur.Buffer() + cur.Length());
++    std::vector<uint32_t> undo_pic;
++    capture_pic(undo_pic);
++    const std::vector<uint8_t> undo_sav = sav_bytes();
++    StatesPic hdr;
++    hdr.width = 256; hdr.height = 384; hdr.statever = state_version(); hdr.unix_time = (uint64_t)std::time(nullptr);
++    if (!states_write_set(states_dir_, "undo", undo_buf.data(), undo_buf.size(), undo_pic.data(), hdr,
++                          undo_sav.empty() ? nullptr : undo_sav.data(), undo_sav.size(), &why))
++        return why;  // (io/space: refused, the game untouched)
++    // back to the game as it was: its save in memory may be newer than the file (a write that was still pending), so it
++    // is marked to be written again, whole, by the usual way
++    const auto roll_back = [&]() {
++        if (!apply(undo_buf)) Log(LogLevel::Error, "[emu] party state: the game could not be put back; undo.state has it\n");
++        if (undo_sav.empty()) return;
++        save_copy_ = std::make_unique<uint8_t[]>(undo_sav.size());
++        save_len_ = (uint32_t)undo_sav.size();
++        memcpy(save_copy_.get(), undo_sav.data(), undo_sav.size());
++        save_dirty_us_ = now_us();
++    };
++    if (!apply(buf)) {
++        roll_back();
++        Log(LogLevel::Error, "[emu] party state slot %d couldn't be loaded (rolled back)\n", slot);
++        return StatesWhy::Version;
++    }
++    // the loaded save, whole and atomic; any older pending write of the previous save is dropped first, so the
++    // file is never a mix, and the writer cannot land the old bytes after these
++    const std::vector<uint8_t> new_sav = sav_bytes();
++    drop_pending();
++    if (!new_sav.empty() && !states_write_atomic(save_path_, new_sav.data(), new_sav.size(), &why)) {
++        roll_back();
++        Log(LogLevel::Error, "[emu] party state slot %d: its save could not be written (rolled back)\n", slot);
++        return why;
++    }
++    if (!new_sav.empty()) {  // (the mirror follows the loaded memory; nothing of it is dirty any more)
++        save_copy_ = std::make_unique<uint8_t[]>(new_sav.size());
++        save_len_ = (uint32_t)new_sav.size();
++        memcpy(save_copy_.get(), new_sav.data(), new_sav.size());
++        save_dirty_us_ = 0;
++    }
++    Log(LogLevel::Info, "[emu] party state loaded slot %d: %.1f ms, %zu bytes\n", slot,
++        (double)(now_us() - t0) / 1000.0, buf.size());
++    return StatesWhy::Ok;
++}
++
+ }  // namespace bananads
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 286d75a..c560902 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -18,6 +18,7 @@
+ #include "config.h"
+ #include "mic.h"
+ #include "prof.h"
++#include "states_store.h"
+ 
+ namespace melonDS { class NDS; class Net; class BananaRenderer; class Firmware; }
+ 
+@@ -145,6 +146,15 @@ public:
+ 
+     bool save_state(int slot);  // slot 0 = the quit/resume state
+     bool load_state(int slot);
++    // Party's save states (PA-GAME-029): slots 1..8 in PIXELADO_STATES_DIR, run from the presenter's paused
++    // moment as the menu's own save/load do. Save writes .pic then .state; load refuses online (Nintendo WFC or
++    // with anybody), a missing/other-version slot and anything it cannot undo first, and after applying writes
++    // the cartridge save whole and atomically, dropping any older pending write of it. The version reported to
++    // Party (statever) is the melonDS savestate major: it changes exactly when an older state stops loading
++    StatesWhy save_state_party(int slot);
++    StatesWhy load_state_party(int slot);
++    bool states_on() const { return !states_dir_.empty(); }
++    uint32_t state_version() const;  // (SAVESTATE_MAJOR)
+     void restart();  // the game from its start (the in-game menu's Restart game): a reset, booted straight into it
+     // wifi.local (LAN): the network link serviced while the game is paused (the in-game menu), as melonDS's own
+     // frontend does every 75 ms while paused; otherwise ENet times the peers out after 5-30 s and the LAN session
+@@ -160,6 +170,8 @@ public:
+     // Set on the emulator's thread each frame; any thread may ask
+     bool online() const { return online_.load(std::memory_order_relaxed); }
+     bool session_has_others() const { return others_in_session_.load(std::memory_order_relaxed); }
++    // no save states now (PA-GAME-029): on Nintendo WFC, in local wireless, or in a session with anybody else
++    bool states_online() const { return online() || mp_active() || session_has_others(); }
+ 
+     // ---- the room's pause (wifi.local, Pixelado): a player whose menu is open pauses the game for everyone ----
+     // room_hold_set: our menu opened or closed (any thread; told to the room by the emulator's thread, at a frame's
+@@ -427,7 +439,13 @@ private:
+     std::condition_variable save_cv_;
+     std::vector<uint8_t> save_pending_;
+     bool save_have_ = false, save_stop_ = false;
++    // every write of save_path_ under this gate (SaveFileGate, states_store.h). Lock order: the gate's mutex
++    // BEFORE save_mu_ (load_state_party's drop_pending takes save_mu_ inside it); the writer takes save_mu_ to
++    // swap its buffer, lets go, then takes the gate (re-checking the generation), so the order never inverts.
++    SaveFileGate save_gate_;
+     void save_writer();
++    std::string states_dir_;             // PIXELADO_STATES_DIR ("" off: Party's states do not exist)
++    void capture_pic(std::vector<uint32_t>& pic) const;  // both screens, 256x384 XRGB8888, top over bottom
+     long slice_stats_ = 0;        // core.slice_stats: log the slice's statistics every this many frames
+     long slice_frames_ = 0;
+     std::unique_ptr<Profiler> prof_;  // prof.hz: the emulator's thread sampled (prof.cpp), off by default
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 0b4ca66..9adb925 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -1487,6 +1487,7 @@ struct FbFrontend {
+     }
+     static int mh_save(void* c, int slot) { cpugov_boost(3000); return ((FbFrontend*)c)->emu.save_state(slot) ? 0 : -1; }
+     static int mh_load(void* c, int slot) { cpugov_boost(3000); return ((FbFrontend*)c)->emu.load_state(slot) ? 0 : -1; }
++    static int mh_states_off(void* c) { return ((FbFrontend*)c)->emu.states_on() ? 1 : 0; }
+     static void mh_state_file(void* c, int slot, char* out, int n) {
+         snprintf(out, n, "%s", ((FbFrontend*)c)->emu.state_path(slot).c_str());
+     }
+@@ -1576,6 +1577,19 @@ struct FbFrontend {
+         int split_stacked() override { return f->stacked_hold.split(); }
+         int hud_get() override { return f->hud_on ? 1 : 0; }
+         int stylus_mode_get() override { return f->stylus_mode_present ? (f->stylus_mode_on ? 1 : 0) : -1; }
++        int online_get() override { return !f->emu.states_on() ? -1 : f->emu.states_online() ? 1 : 0; }  // (-1: Party is not told)
++        bool state_save(int slot, std::string& why) override {
++            cpugov_boost(3000);
++            const StatesWhy w = f->emu.save_state_party(slot);
++            why = states_why_name(w);
++            return w == StatesWhy::Ok;
++        }
++        bool state_load(int slot, std::string& why) override {
++            cpugov_boost(3000);
++            const StatesWhy w = f->emu.load_state_party(slot);
++            why = states_why_name(w);
++            return w == StatesWhy::Ok;
++        }
+         void opts_open(int* vol, int* bri, int* fps) override {
+             bmenu_ext_open(vol, bri, fps);  // (the fps counter's state; the scripts behind vol/bri are BananaOS's)
+             const int v = f->mixer_read_pct();
+@@ -1915,6 +1929,7 @@ struct FbFrontend {
+             h.hotkey = mh_hotkey;
+             h.restart = [](void* c) { ((FbFrontend*)c)->emu.restart(); };
+             h.mp_lock = mh_mp_lock;
++            h.states_off = mh_states_off;
+             h.room_hold = mh_room_hold;
+             h.blow = mh_blow;
+             h.mic_meter = mh_mic_meter;
+@@ -1936,6 +1951,7 @@ struct FbFrontend {
+             if (!pfd.empty()) {
+                 bananads::party_set_toast_image(true);   // (drawn into the framebuffer in every present)
+                 if (stylus_mode_present) bananads::party_set_stylus_mode(true);
++                if (emu.states_on()) bananads::party_set_states(true, (int)emu.state_version());
+                 if (stylus_mode_present) bananads::party_set_menu_chords(true);  // (MENU opens on release here)
+                 const bool ok = party_open(atoi(pfd.c_str()), bmenu_game(), h.resume_on, cfg.str("room.gid", ""));
+                 party_channel = ok;
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 8e463a9..8e36d8e 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -2069,16 +2069,20 @@ static std::vector<KmsPress> kms_parse_input(std::string spec) {
+ }
+ 
+ static bool g_quit_saves = true;  // resume.on_quit: F + START saves the spot
+-static int mh_hotkey(void*, int i, const char** keys, const char** what) {
++static int mh_hotkey(void* c, int i, const char** keys, const char** what) {
+     static const char* const k[][2] = {
+         {"F / HOME", "This menu"}, {"F + R", "Save state (slot 1)"}, {"F + L", "Load state (slot 1)"},
+         {"F + X", "Fast-forward on / off"}, {"F + L2", "Screenshot"},
+         {"F + SELECT", "Swap the screens"}, {"F + START", nullptr}, {"VOL + / -", "Volume"}, {"F + VOL + / -", "Brightness"}};
+     const int n = (int)(sizeof k / sizeof k[0]);
++    const bool states_off = c && ((MenuHost*)c)->emu->states_on();  // (Party's states: no F + R / F + L here)
+     if (i < 0) return 0;
+-    if (i < n) {
+-        *keys = k[i][0];
+-        *what = k[i][1] ? k[i][1] : g_quit_saves ? "Save your spot and quit" : "Quit";
++    int shown = 0;  // (the rows this page shows, counting only the visible ones)
++    for (int r = 0; r < n; r++) {
++        if (states_off && (r == 1 || r == 2)) continue;
++        if (shown++ != i) continue;
++        *keys = k[r][0];
++        *what = k[r][1] ? k[r][1] : g_quit_saves ? "Save your spot and quit" : "Quit";
+         return 1;
+     }
+     // then the buttons with a job of BananaDS's (input.<button>), as many as the page has room for
+@@ -2087,9 +2091,9 @@ static int mh_hotkey(void*, int i, const char** keys, const char** what) {
+     static const char* const job[] = {"This menu", "Swap the screens", "Save state (slot 1)", "Load state (slot 1)",
+                                       "Fast-forward on / off", "Fast-forward (held)", "Screenshot", "Blow on the mic (held)",
+                                       "Touch at the stylus (held)"};
+-    for (int b = 0, at = n; b < P_COUNT; b++)
++    for (int b = 0, at = shown; b < P_COUNT; b++)
+         for (int j = PAD_MENU; j < PAD_NONE; j++)  // (a shared button: a line for each of its jobs)
+-            if (pad_has(b, j) && at++ == i) {
++            if (pad_has(b, j) && !(states_off && (j == PAD_SAVE || j == PAD_LOAD)) && at++ == i) {
+                 *keys = label[b];
+                 *what = job[j - PAD_MENU];
+                 return 1;
+@@ -2224,6 +2228,7 @@ static void mh_quit_nosave(void* c) {
+ }
+ // a local wireless game on (Emu::mp_active): the menu's Save, Load and Restart game are off
+ static int mh_mp_lock(void* c) { return ((MenuHost*)c)->emu->mp_active() ? 1 : 0; }
++static int mh_states_off(void* c) { return ((MenuHost*)c)->emu->states_on() ? 1 : 0; }
+ // the room's pause: the other players with their menu open (their names, one per line)
+ static int mh_room_hold(void* c, char* names, int n) {
+     const Emu* e = ((MenuHost*)c)->emu;
+@@ -2534,6 +2539,19 @@ struct KmsParty : PartyHost {
+     bool lan(bmenu_lan& st) override { return mh_lan_get(mh, &st) != 0; }
+     void lan_set(int mode, int max_players, const std::string& addr) override { mh_lan_set(mh, mode, max_players, addr.c_str()); }
+     int mp_lock() override { return mh_mp_lock(mh); }
++    int online_get() override { return !mh->emu->states_on() ? -1 : mh->emu->states_online() ? 1 : 0; }  // (-1: Party is not told)
++    bool state_save(int slot, std::string& why) override {
++        cpugov_boost(3000);
++        const StatesWhy w = mh->emu->save_state_party(slot);
++        why = states_why_name(w);
++        return w == StatesWhy::Ok;
++    }
++    bool state_load(int slot, std::string& why) override {
++        cpugov_boost(3000);
++        const StatesWhy w = mh->emu->load_state_party(slot);
++        why = states_why_name(w);
++        return w == StatesWhy::Ok;
++    }
+     void opts_open(int* vol, int* bri, int* fps) override { bmenu_ext_open(vol, bri, fps); }
+     void opt_set(const std::string& key, int v) override {
+         if (key == "hud") { set_hud(v != 0); return; }
+@@ -2785,6 +2803,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+         g_quit_saves = h.resume_on && !h.no_spot;
+         h.restart = mh_restart;
+         h.mp_lock = mh_mp_lock;
++        h.states_off = mh_states_off;
+         h.room_hold = mh_room_hold;
+         h.blow = mh_blow;
+         h.mic_meter = mh_mic_meter;
+@@ -2815,6 +2834,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             if (pfd.empty() && getenv("PIXELADO_PARTY_FD")) pfd = getenv("PIXELADO_PARTY_FD");
+             if (!pfd.empty()) {
+                 bananads::party_set_toast_image(g_hud_drawable);   // (the toasts need the HUD's plane here: see hud_drawable)
++                if (emu.states_on()) bananads::party_set_states(true, (int)emu.state_version());
+                 const bool ok = party_open(atoi(pfd.c_str()), bmenu_game(), h.resume_on, cfg.str("room.gid", ""));
+                 Log(LogLevel::Info, "[party] %s (fd %s)\n", ok ? "Pixelado Party's channel: the menu is Party's"
+                                                               : "no channel to Pixelado Party: our own menu", pfd.c_str());
+@@ -3009,6 +3029,9 @@ int run_kms(Emu& emu, const Config& cfg) {
+                     // F + R / F + L in a local wireless game: off, as the menu's Save and Load (a load breaks it)
+                     Log(LogLevel::Info, "[kms] F + %s: off in a local wireless game\n", sv ? "R" : "L");
+                     bmenu_popup("Not during a local wireless game", "Savestates are off until it ends", 2500);
++                } else if ((sv || ld) && emu.states_on()) {
++                    // Party's states are in (PA-GAME-029): the core's own hotkeys are off
++                    Log(LogLevel::Info, "[kms] F + %s: off (Party's save states)\n", sv ? "R" : "L");
+                 } else {
+                     // F + R / F + L: a pop-up once the state is written or read, as the menu's own say it
+                     if (sv) {
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index d02e067..4e53c3b 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -973,7 +973,8 @@ static const char *const IC_RESTART[12] = { "............", "....####.#..", "...
+  * Resume, Quick settings and Quit game stay. off_note_until: the reason in the header for a moment, after A on one */
+ static int mp_locked;
+ static long long off_note_until;
+-static int tile_off(int i) { return mp_locked && (i == 1 || i == 2 || i == 4); }
++static int states_locked;  /* Party's states are in: this menu's Save/Load pages are off (PA-GAME-029) */
++static int tile_off(int i) { return (mp_locked && (i == 1 || i == 2 || i == 4)) || (states_locked && (i == 1 || i == 2)); }
+ static int cheats_off(void) { return mp_locked; }   /* a code changes the game the other handhelds play with */
+ 
+ /* Local multiplayer (Quick settings > Local multiplayer): wifi.local from the menu. The frontend reports the state (H.lan_get,
+@@ -1149,7 +1150,8 @@ static void draw_bottom(void) {
+     if (s == SC_MAIN) {
+         char sub[120]; snprintf(sub, sizeof sub, "%s", gtitle);
+         if (live_) snprintf(sub, sizeof sub, "%s", "The game keeps running");
+-        if (off_note_until) snprintf(sub, sizeof sub, "%s", "Not during a local wireless game");
++        if (off_note_until)
++            snprintf(sub, sizeof sub, "%s", mp_locked ? "Not during a local wireless game" : "Save and load in Pixelado Party");
+         draw_header(c, live_ ? "Local wireless" : "Paused", sub, 0);
+         int rh = S(54), gap = S(12), ty1 = gy1 - rh - S(10), tw = (gx1 - gx0 - 2 * gap) / 3, th = (ty1 - gy0 - gap) / 2;
+         int nb = newest_slot();
+@@ -1172,7 +1174,8 @@ static void draw_bottom(void) {
+             case 4: snprintf(h, sizeof h, "from the title screen"); break;
+             case 5: snprintf(h, sizeof h, H.resume_on ? "keeps your spot" : "back to the menu"); break;
+             }
+-            if (tile_off(i)) snprintf(h, sizeof h, "not in local wireless");
++            if (tile_off(i))
++                snprintf(h, sizeof h, "%s", states_locked && (i == 1 || i == 2) && !mp_locked ? "saved in Party" : "not in local wireless");
+             text(c, &F_REG, h, x + tw / 2.0f, cy + S(92), S(14), sub2, tw - S(16), 1);
+         }
+         R_MBRI = (rect){ gx0, gy1 - rh, gx1, gy1 };
+@@ -1975,6 +1978,7 @@ int bmenu_run(int start) {
+     bri_changed = 0; make_rows(); main_col = 0;
+     bri = brightness_get();         /* the main page's Brightness row */
+     mp_locked = H.mp_lock && H.mp_lock(H.ctx); off_note_until = 0;
++    states_locked = H.states_off && H.states_off(H.ctx);
+     live_ = H.live && H.live(H.ctx);
+     if (live_) mp_locked = 1;
+     if (live_) mlog("[menu] a local wireless game: the game keeps running; Save, Load, Restart game and Cheats are off\n");
+diff --git a/bananads/src/menu.h b/bananads/src/menu.h
+index 9bb9e46..b85c4e9 100644
+--- a/bananads/src/menu.h
++++ b/bananads/src/menu.h
+@@ -108,6 +108,9 @@ typedef struct {
+     // 1: a local wireless game is on (wifi.local, another handheld in it): Save, Load and Restart game are off, as a
+     // load or a restart would break it. Asked as the menu opens; unset: never
+     int (*mp_lock)(void* ctx);
++    // 1: Party's save states are in (PIXELADO_STATES_DIR, PA-GAME-029): the core's own Save and Load pages are off
++    // (Party saves and loads instead). Asked as the menu opens; unset: never
++    int (*states_off)(void* ctx);
+     // 1: the game keeps running behind the menu (a local wireless game), with no input from the player; Save, Load,
+     // Restart game and Cheats are off meanwhile, whatever mp_lock says. Asked as the menu opens and every 250 ms while
+     // it is open: 0 once the frontend has paused the game (the local game over), and the menu goes on as the paused
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index 8c710b1..31737ae 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -46,6 +46,8 @@ bool g_toasts_up = false;
+ bool g_toast_image = false;  // HELLO says toast-image: set by the frontend that can draw them (party_set_toast_image)
+ bool g_stylus_mode = false;   // HELLO says stylus-mode: set by the frontend that has the mode (party_set_stylus_mode)
+ bool g_menu_chords = false;   // HELLO says menu-chords: set where the MENU chords work (party_set_menu_chords)
++bool g_states = false;        // HELLO says states + statever: set with PIXELADO_STATES_DIR (party_set_states)
++int g_statever = 0;
+ PartyHost* g_h = nullptr;    // the host of the call in progress (the log and the panel size of what the reader takes)
+ int g_mfd = -1;            // the frame's memfd, sent with the first release and again when its size changes
+ size_t g_msize = 0;
+@@ -55,7 +57,7 @@ uint64_t g_seq = 0;
+ bool g_live = false;
+ long long g_lv_t0 = 0, g_lv_heard = 0, g_lv_ticked = 0, g_lv_lan_at = 0;
+ bool g_lv_taken = false;
+-int g_lv_vol = 50, g_lv_bri = 80, g_lv_fps = -1, g_lv_hud = -1;
++int g_lv_vol = 50, g_lv_bri = 80, g_lv_fps = -1, g_lv_hud = -1, g_lv_online = -1;
+ std::string g_lv_lan;
+ 
+ long long now_ms() {
+@@ -180,6 +182,29 @@ bool send_raw(const std::string& line, int fd = -1) {
+     return true;
+ }
+ 
++// CMD op=state_save/state_load slot=1..8 (PA-GAME-029): only while Party's menu is open and the game paused
++// (execute); the answer is one STATE line, and a refusal changed nothing. Outside that moment: unsupported.
++void state_cmd(PartyHost& h, const Line& l, bool execute) {
++    const std::string op = l.str("op");
++    const std::string short_op = op == "state_save" ? "save" : "load";
++    const int slot = (int)l.num("slot", 0);
++    std::string why = "unsupported";
++    bool ok = false;
++    if (execute && slot >= 1 && slot <= 8) ok = op == "state_save" ? h.state_save(slot, why) : h.state_load(slot, why);
++    char b[96];
++    if (ok)
++        snprintf(b, sizeof b, "STATE op=%s slot=%d ok=1", short_op.c_str(), slot);
++    else
++        snprintf(b, sizeof b, "STATE op=%s slot=%d ok=0 why=%s", short_op.c_str(), slot, esc(why).c_str());
++    send_raw(b);
++}
++
++void send_online(int online) {  // (OPT key=online by itself, when it changes with the menu open)
++    char b[64];
++    snprintf(b, sizeof b, "OPT key=online type=bool value=%d", online ? 1 : 0);
++    send_raw(b);
++}
++
+ // the core's queue of Party's notices (the channel fills it; the frontend draws it over its picture)
+ pxtoast_queue* party_toasts_impl() {
+     if (!g_toasts_up) {
+@@ -370,7 +395,8 @@ std::string lan_lines(PartyHost& h) {
+     return s;
+ }
+ 
+-void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int split_stacked, int stylus_mode = -1) {
++void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int split_stacked, int stylus_mode = -1,
++               int online = -1) {
+     char b[128];
+     snprintf(b, sizeof b, "OPT key=volume type=int value=%d min=0 max=100", vol);
+     send_raw(b);
+@@ -388,6 +414,10 @@ void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int sp
+         snprintf(b, sizeof b, "OPT key=stylus_mode type=bool value=%d", stylus_mode ? 1 : 0);
+         send_raw(b);
+     }
++    if (online >= 0) {   /* PA-GAME-029: on Nintendo WFC, or in local wireless with anybody */
++        snprintf(b, sizeof b, "OPT key=online type=bool value=%d", online ? 1 : 0);
++        send_raw(b);
++    }
+     if (layout >= 0) {
+         snprintf(b, sizeof b, "OPT key=screen.layout type=int value=%d min=0 max=7", layout);
+         send_raw(b);
+@@ -443,8 +473,14 @@ bool party_open(int fd, const std::string& title, int resume, const std::string&
+     g_fdq = pxfdq{};
+     party_toasts_impl();
+     char b[160];
+-    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu%s%s%s resume=%d", (int)getpid(),
+-             g_toast_image ? ",toast-image" : "", g_stylus_mode ? ",stylus-mode" : "", g_menu_chords ? ",menu-chords" : "", resume);
++    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu%s%s%s%s resume=%d", (int)getpid(),
++             g_toast_image ? ",toast-image" : "", g_stylus_mode ? ",stylus-mode" : "", g_menu_chords ? ",menu-chords" : "",
++             g_states ? ",states" : "", resume);
++    if (g_states) {   // (statever rides after resume=%d's field, as its own key=value)
++        char extra[32];
++        snprintf(extra, sizeof extra, " statever=%d", g_statever);
++        strncat(b, extra, sizeof b - strlen(b) - 1);
++    }
+     return send_raw(std::string(b) + (gid.empty() ? "" : " gid=" + esc(gid)) + " title=" + esc(title));
+ }
+ 
+@@ -485,12 +521,13 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+     int vol = 50, bri = 80, fps = -1;
+     h.opts_open(&vol, &bri, &fps);
+     int hud = h.hud_get();
++    int online = h.online_get();
+     std::string names;
+     int hold_n = h.hold_others(names);
+     std::string lan = lan_lines(h);
+     if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+     // what Party needs to draw first, then the screen
+-    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get());
++    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get(), h.online_get());
+     send_raw(lan);
+     send_raw("HOLD n=" + std::to_string(hold_n) + " names=" + esc(names));
+     char b[96];
+@@ -527,6 +564,8 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+                 if (op == "set") {
+                     set_opt(h, l);
+                     send_raw("OK op=set key=" + esc(l.str("key")));
++                } else if (op == "state_save" || op == "state_load") {
++                    state_cmd(h, l, true);   // (the game is paused with Party's menu: a frame boundary)
+                 } else if (op == "lan") {
+                     h.lan_set((int)l.num("mode", 0), (int)l.num("players", 0), l.str("addr"));
+                     send_raw("OK op=lan");
+@@ -605,12 +644,16 @@ PartyMenu party_menu(PartyHost& h, bool ours) {
+         }
+         if (t - ticked >= 500) {
+             ticked = t;
++            const int on = h.online_get();
++            const bool online_changed = on != online;
++            online = on;
+             int v = vol, br = bri;
+             if (h.opts_tick(&v, &br) && (v != vol || br != bri)) {
+                 vol = v;
+                 bri = br;
+-                send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get());
+-            }
++                send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get(), online);
++            } else if (online_changed && online >= 0)
++                send_online(online);   // (OPT key=online by itself when it changed, PA-GAME-029)
+         }
+     }
+     // the screen back
+@@ -640,6 +683,10 @@ pxtoast_queue* party_toasts() { return party_toasts_impl(); }
+ void party_set_toast_image(bool on) { g_toast_image = on; }
+ void party_set_stylus_mode(bool on) { g_stylus_mode = on; }
+ void party_set_menu_chords(bool on) { g_menu_chords = on; }
++void party_set_states(bool on, int statever) {
++    g_states = on;
++    g_statever = statever;
++}
+ 
+ static std::string g_stylus_pending;   // what the socket didn't take yet (party_line.h), as the layout's
+ void party_send_stylus_mode(bool on) {   // (never waits: the presenter sends it on the toggle, see party_line.h)
+@@ -669,7 +716,7 @@ bool party_live_begin(PartyHost& h) {
+     int hud = h.hud_get();
+     std::string lan = lan_lines(h);
+     if (!h.drop_master()) hlog(h, "[party] dropping DRM master failed (%s): Party may not get it\n", strerror(errno));
+-    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get());
++    send_opts(vol, bri, fps, h.layout(), hud, h.split(), h.split_stacked(), h.stylus_mode_get(), h.online_get());
+     send_raw(lan);
+     // no HOLD line: a live menu never holds the room (PA-GAME-016)
+     char b[128];
+@@ -687,6 +734,7 @@ bool party_live_begin(PartyHost& h) {
+     g_lv_bri = bri;
+     g_lv_fps = fps;
+     g_lv_hud = hud;
++    g_lv_online = h.online_get();
+     g_lv_lan = lan;
+     hlog(h, "[party] live menu: the screen to Party, the game goes on\n");
+     return true;
+@@ -713,6 +761,8 @@ PartyLive party_live_poll(PartyHost& h) {
+             if (op == "set") {
+                 set_opt(h, l);
+                 send_raw("OK op=set key=" + esc(l.str("key")));
++            } else if (op == "state_save" || op == "state_load") {
++                state_cmd(h, l, false);   // (the live menu never pauses: refused, nothing changes)
+             } else if (op == "lan") {
+                 h.lan_set((int)l.num("mode", 0), (int)l.num("players", 0), l.str("addr"));
+                 send_raw("OK op=lan");
+@@ -789,12 +839,17 @@ PartyLive party_live_poll(PartyHost& h) {
+     }
+     if (t - g_lv_ticked >= 500) {
+         g_lv_ticked = t;
++        const int on = h.online_get();
++        const bool online_changed = on != g_lv_online;
++        g_lv_online = on;
+         int v = g_lv_vol, br = g_lv_bri;
+         if (h.opts_tick(&v, &br) && (v != g_lv_vol || br != g_lv_bri)) {
+             g_lv_vol = v;
+             g_lv_bri = br;
+-            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, h.layout(), g_lv_hud, h.split(), h.split_stacked(), h.stylus_mode_get());
+-        }
++            send_opts(g_lv_vol, g_lv_bri, g_lv_fps, h.layout(), g_lv_hud, h.split(), h.split_stacked(), h.stylus_mode_get(),
++                      g_lv_online);
++        } else if (online_changed && g_lv_online >= 0)
++            send_online(g_lv_online);
+     }
+     // read and throw away the engine's own input: Party reads the same devices while it has the screen, and a key
+     // pressed in Party's menu must not reach the game (or fill the device's queue) when the screen comes back
+@@ -819,6 +874,8 @@ bool party_poll(PartyHost& h) {
+             if (op == "set") {
+                 set_opt(h, l);
+                 send_raw("OK op=set key=" + esc(l.str("key")));
++            } else if (op == "state_save" || op == "state_load") {
++                state_cmd(h, l, false);   // (no menu open, game running: refused, nothing changes)
+             } else if (op == "lan") {
+                 h.lan_set((int)l.num("mode", 0), (int)l.num("players", 0), l.str("addr"));
+                 send_raw("OK op=lan");
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 03f3c25..d8f9150 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -45,6 +45,12 @@ struct PartyHost {
+     virtual int hud_get() { return -1; }
+     // the stylus mode (PA-EMU-024, key=stylus_mode): as the menu opens, 1 on, 0 off, -1 when the frontend has none
+     virtual int stylus_mode_get() { return -1; }
++    // save states (PA-GAME-029, key=online): 1 on Nintendo WFC or in local wireless with anybody, 0 off, -1 none
++    virtual int online_get() { return -1; }
++    // Party's save/load (CMD op=state_save/state_load, answered STATE): why gets the refusal's word; a frontend
++    // with no states refuses unsupported and changes nothing
++    virtual bool state_save(int slot, std::string& why) { (void)slot; why = "unsupported"; return false; }
++    virtual bool state_load(int slot, std::string& why) { (void)slot; why = "unsupported"; return false; }
+     virtual void opt_set(const std::string& key, int v) = 0;
+     // the settings that are words, not numbers (CMD op=set key=ds.buttons value=l2=..,r2=.. and key=ds.stylus
+     // value=left|right|off, from Party's in-game menu); a frontend that has none ignores them
+@@ -119,6 +125,9 @@ pxtoast_queue* party_toasts();
+ void party_set_toast_image(bool on);
+ // the frontend says whether it has the stylus mode (HELLO's caps=stylus-mode, PA-EMU-024): call before party_open
+ void party_set_stylus_mode(bool on);
++// the frontend says whether Party's save states exist (HELLO's caps=states and statever=<n>, PA-GAME-029; only
++// with PIXELADO_STATES_DIR): call before party_open
++void party_set_states(bool on, int statever);
+ // the frontend says whether the MENU chords work there (HELLO's caps=menu-chords, PA-EMU-024): fbdev only, where
+ // MENU opens on release; on kms F + a button is BananaDS's own hotkeys, so the chords do not serve there
+ void party_set_menu_chords(bool on);
+diff --git a/bananads/src/states_store.cpp b/bananads/src/states_store.cpp
+new file mode 100644
+index 0000000..839dda4
+--- /dev/null
++++ b/bananads/src/states_store.cpp
+@@ -0,0 +1,221 @@
++// See states_store.h.
++#include "states_store.h"
++
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace bananads {
++
++const char* states_why_name(StatesWhy why) {
++    switch (why) {
++        case StatesWhy::Ok: return "ok";
++        case StatesWhy::Online: return "online";
++        case StatesWhy::Version: return "version";
++        case StatesWhy::Missing: return "missing";
++        case StatesWhy::Io: return "io";
++        case StatesWhy::Space: return "space";
++        case StatesWhy::Unsupported: return "unsupported";
++    }
++    return "io";
++}
++
++namespace {
++void put16(uint8_t* p, uint16_t v) {
++    p[0] = (uint8_t)v;
++    p[1] = (uint8_t)(v >> 8);
++}
++void put32(uint8_t* p, uint32_t v) {
++    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
++}
++void put64(uint8_t* p, uint64_t v) {
++    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
++}
++uint16_t get16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
++uint32_t get32(const uint8_t* p) {
++    uint32_t v = 0;
++    for (int i = 0; i < 4; i++) v |= (uint32_t)p[i] << (8 * i);
++    return v;
++}
++uint64_t get64(const uint8_t* p) {
++    uint64_t v = 0;
++    for (int i = 0; i < 8; i++) v |= (uint64_t)p[i] << (8 * i);
++    return v;
++}
++StatesWhy io_why() { return errno == ENOSPC ? StatesWhy::Space : StatesWhy::Io; }
++void fsync_dir(const std::string& path) {  // (best effort: the rename should survive a power cut too)
++    const size_t s = path.find_last_of('/');
++    if (s == std::string::npos) return;
++    const int fd = ::open(path.substr(0, s).c_str(), O_RDONLY);
++    if (fd >= 0) {
++        (void)::fsync(fd);
++        ::close(fd);
++    }
++}
++}  // namespace
++
++void states_pic_pack(const StatesPic& p, uint8_t out[32]) {
++    memset(out, 0, 32);
++    memcpy(out, "PXSP", 4);
++    put16(out + 4, p.version);
++    put16(out + 6, p.width);
++    put16(out + 8, p.height);
++    put16(out + 10, p.format);
++    put32(out + 12, p.statever);
++    put64(out + 16, p.unix_time);
++}
++
++bool states_pic_unpack(const uint8_t* data, size_t len, StatesPic* out) {
++    if (!data || len < 32 || memcmp(data, "PXSP", 4) != 0) return false;
++    StatesPic p;
++    p.version = get16(data + 4);
++    p.width = get16(data + 6);
++    p.height = get16(data + 8);
++    p.format = get16(data + 10);
++    p.statever = get32(data + 12);
++    p.unix_time = get64(data + 16);
++    if (p.version != kStatesPicVersion || p.format != kStatesPicFormat) return false;
++    if (out) *out = p;
++    return true;
++}
++
++bool states_slot_valid(int slot) { return slot >= 1 && slot <= 8; }
++
++std::string states_name(int slot) { return slot == 0 ? "undo" : std::to_string(slot); }
++
++std::string states_path(const std::string& dir, const std::string& name, const char* ext) {
++    return dir + "/" + name + "." + ext;
++}
++
++namespace {
++// path.tmp whole and fsynced, not yet renamed; on any failure the .tmp is removed (a full card gets its space
++// back) and errno is kept for the caller's why classification
++bool write_tmp(const std::string& path, const void* data, size_t len, const StatesFault* fault, StatesWhy* why) {
++    const std::string tmp = path + ".tmp";
++    const auto fail = [&](StatesWhy w) {
++        std::remove(tmp.c_str());
++        if (why) *why = w;
++        return false;
++    };
++    if (fault && fault->no_space) return fail(StatesWhy::Space);  // (injected full disk: nothing written)
++    FILE* f = fopen(tmp.c_str(), "wb");
++    if (!f) return fail(io_why());
++    size_t n = len;
++    if (fault && fault->cut_after >= 0 && (size_t)fault->cut_after < n) n = (size_t)fault->cut_after;  // (a cut write)
++    bool ok = n == 0 || fwrite(data, 1, n, f) == n;
++    int e = errno;
++    if (fault && fault->cut_after >= 0 && n < len) ok = false;  // (the rest never reached the card)
++    ok = ok && fflush(f) == 0 && fsync(fileno(f)) == 0;
++    if (!ok && errno != 0) e = errno;
++    if (fclose(f) != 0) {
++        ok = false;
++        if (errno != 0) e = errno;
++    }
++    if (!ok) {
++        errno = e;
++        return fail(fault && fault->cut_after >= 0 && n < len ? StatesWhy::Io : io_why());
++    }
++    if (why) *why = StatesWhy::Ok;
++    return true;
++}
++
++bool rename_tmp(const std::string& path, StatesWhy* why) {
++    const std::string tmp = path + ".tmp";
++    if (rename(tmp.c_str(), path.c_str()) != 0) {
++        const StatesWhy w = io_why();
++        std::remove(tmp.c_str());
++        if (why) *why = w;
++        return false;
++    }
++    fsync_dir(path);
++    return true;
++}
++
++void remove_tmps(const std::string& dir, const std::string& name, bool pic, bool sav) {
++    if (pic) std::remove(states_path(dir, name, "pic.tmp").c_str());
++    if (sav) std::remove(states_path(dir, name, "sav.tmp").c_str());
++    std::remove(states_path(dir, name, "state.tmp").c_str());
++}
++}  // namespace
++
++bool states_write_atomic(const std::string& path, const void* data, size_t len, StatesWhy* why,
++                         const StatesFault* fault) {
++    return write_tmp(path, data, len, fault, why) && rename_tmp(path, why);
++}
++
++bool states_read(const std::string& path, std::vector<uint8_t>& out, StatesWhy* why) {
++    FILE* f = fopen(path.c_str(), "rb");
++    if (!f) {
++        if (why) *why = errno == ENOENT ? StatesWhy::Missing : StatesWhy::Io;
++        return false;
++    }
++    bool ok = true;
++    out.clear();
++    uint8_t buf[65536];
++    size_t n;
++    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
++    if (ferror(f)) {
++        ok = false;
++        if (why) *why = StatesWhy::Io;
++    }
++    fclose(f);
++    if (ok && why) *why = StatesWhy::Ok;
++    return ok;
++}
++
++StatesWhy states_check(const std::string& dir, const std::string& name, uint32_t want_version) {
++    struct stat st {};
++    if (stat(states_path(dir, name, "state").c_str(), &st) != 0) return StatesWhy::Missing;
++    std::vector<uint8_t> pic;
++    StatesWhy why;
++    if (!states_read(states_path(dir, name, "pic"), pic, &why)) return StatesWhy::Version;  // (no usable picture)
++    StatesPic p;
++    if (!states_pic_unpack(pic.data(), pic.size(), &p) || p.statever != want_version) return StatesWhy::Version;
++    return StatesWhy::Ok;
++}
++
++bool states_write_set(const std::string& dir, const std::string& name, const uint8_t* state, size_t state_len,
++                      const uint32_t* pic_pixels, const StatesPic& pic, const uint8_t* sav, size_t sav_len,
++                      StatesWhy* why, const StatesFault* fault) {
++    // every file whole and fsynced as .tmp first, then the renames one after another (.state last): a power cut
++    // while writing leaves only .tmp files behind. (Between two renames there is an instant where a slot has the new picture on the old state:
++    // two files cannot be swapped at once)
++    const bool have_pic = pic.width > 0 && pic.height > 0;
++    const bool have_sav = sav && sav_len > 0;
++    std::vector<uint8_t> body;
++    if (have_pic) {
++        if (!pic_pixels) {
++            if (why) *why = StatesWhy::Io;
++            return false;
++        }
++        body.resize(32 + (size_t)pic.width * pic.height * 4);
++        states_pic_pack(pic, body.data());
++        memcpy(body.data() + 32, pic_pixels, (size_t)pic.width * pic.height * 4);
++        if (!write_tmp(states_path(dir, name, "pic"), body.data(), body.size(), fault, why)) {
++            remove_tmps(dir, name, false, false);
++            return false;
++        }
++    }
++    if (have_sav && !write_tmp(states_path(dir, name, "sav"), sav, sav_len, fault, why)) {
++        remove_tmps(dir, name, have_pic, false);
++        return false;
++    }
++    if (!write_tmp(states_path(dir, name, "state"), state, state_len, fault, why)) {
++        remove_tmps(dir, name, have_pic, have_sav);
++        return false;
++    }
++    if (have_pic && !rename_tmp(states_path(dir, name, "pic"), why)) {
++        remove_tmps(dir, name, false, have_sav);
++        return false;
++    }
++    if (have_sav && !rename_tmp(states_path(dir, name, "sav"), why)) {
++        std::remove(states_path(dir, name, "state.tmp").c_str());
++        return false;
++    }
++    return rename_tmp(states_path(dir, name, "state"), why);
++}
++
++}  // namespace bananads
+diff --git a/bananads/src/states_store.h b/bananads/src/states_store.h
+new file mode 100644
+index 0000000..e6a05a7
+--- /dev/null
++++ b/bananads/src/states_store.h
+@@ -0,0 +1,71 @@
++// Party's save-state files (PA-GAME-029, 2026-12-27-states-contract.md): in PIXELADO_STATES_DIR each slot is
++// "<slot>.state" (the core's state), "<slot>.pic" (32-byte header + XRGB8888 rows) and, on GBA, "<slot>.srm";
++// before a load the current game is kept as "undo.state/.pic/.sav". A set is written whole as .tmp files first
++// and renamed one after another, the .state last, so a slot without its .state is empty, a cut write never
++// replaces a good slot, and a power cut while writing leaves the old picture and the old state together.
++// This unit knows no emulator: paths, the .pic header, atomic writes and slot checks (the DS core's emu adds the
++// savestate itself, its version being the melonDS savestate major).
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace bananads {
++
++enum class StatesWhy { Ok = 0, Online, Version, Missing, Io, Space, Unsupported };
++const char* states_why_name(StatesWhy why);  // the contract's words ("io", "space", ...); Ok: "ok"
++
++// the .pic header: 32 bytes little endian, then the rows with no padding
++inline constexpr int kStatesPicVersion = 1, kStatesPicFormat = 1;  // format 1: XRGB8888
++struct StatesPic {
++    uint16_t version = kStatesPicVersion, width = 0, height = 0, format = kStatesPicFormat;
++    uint32_t statever = 0;
++    uint64_t unix_time = 0;
++};
++void states_pic_pack(const StatesPic& p, uint8_t out[32]);
++bool states_pic_unpack(const uint8_t* data, size_t len, StatesPic* out);  // magic, version and format checked
++
++bool states_slot_valid(int slot);               // 1..8 (Party's slots)
++std::string states_name(int slot);              // "1".."8"; 0: "undo"
++std::string states_path(const std::string& dir, const std::string& name, const char* ext);  // dir/name.ext
++
++// test-only fault injection for states_write_atomic: stop after this many bytes (a cut write), or no space at all
++struct StatesFault {
++    long long cut_after = -1;
++    bool no_space = false;
++};
++// writes path via path.tmp, fsync, rename (a failed write leaves any old file whole and removes the .tmp, so a
++// full card gets its space back); why classifies the failure
++bool states_write_atomic(const std::string& path, const void* data, size_t len, StatesWhy* why,
++                         const StatesFault* fault = nullptr);
++
++// one mutex + generation around every write of one save file (the DS core's .sav): the background writer holds
++// it across its (slow) write and re-checks the generation after taking it, dropping the write if a load
++// invalidated it meanwhile; the load holds it from invalidating until its own write is renamed. So the old
++// bytes can never land over the loaded ones, and two writers never share the .tmp.
++class SaveFileGate {
++public:
++    std::unique_lock<std::mutex> lock() { return std::unique_lock<std::mutex>(mu_); }
++    uint64_t generation() const { return gen_.load(std::memory_order_relaxed); }
++    void invalidate() { gen_.fetch_add(1, std::memory_order_relaxed); }  // (call with the lock held)
++    bool stale(uint64_t gen) const { return gen != generation(); }
++
++private:
++    std::mutex mu_;
++    std::atomic<uint64_t> gen_{0};
++};
++bool states_read(const std::string& path, std::vector<uint8_t>& out, StatesWhy* why);  // missing vs io told apart
++
++// a slot is loadable when its .state is there and its .pic carries want_version; anything else changes nothing
++StatesWhy states_check(const std::string& dir, const std::string& name, uint32_t want_version);
++
++// one file set (a slot, or "undo" before a load): every file written whole as .tmp first, then renamed .pic,
++// .sav (when given, len > 0; the DS core's save lives inside its state, so it passes none), and .state last
++bool states_write_set(const std::string& dir, const std::string& name, const uint8_t* state, size_t state_len,
++                      const uint32_t* pic_pixels, const StatesPic& pic, const uint8_t* sav, size_t sav_len,
++                      StatesWhy* why, const StatesFault* fault = nullptr);
++
++}  // namespace bananads
+diff --git a/bananads/tests/states_store_test.cpp b/bananads/tests/states_store_test.cpp
+new file mode 100644
+index 0000000..4bf6252
+--- /dev/null
++++ b/bananads/tests/states_store_test.cpp
+@@ -0,0 +1,240 @@
++// Party's save-state files (states_store.h, PA-GAME-029) without an emulator: the .pic header bytes, atomic
++// writes (a cut write and a full disk leave the old slot whole), slot checks and the undo set.
++#include "states_store.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <sys/stat.h>
++#include <unistd.h>
++
++using namespace bananads;
++static int fails;
++#define CHECK(c) do { if (!(c)) { fails++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++static std::string g_dir;
++static bool read_all(const std::string& path, std::vector<uint8_t>& out) {
++    StatesWhy why;
++    return states_read(path, out, &why);
++}
++static bool same_file(const std::string& path, const std::vector<uint8_t>& want) {
++    std::vector<uint8_t> got;
++    return read_all(path, got) && got == want;
++}
++
++int main() {
++    char tmpl[] = "/tmp/pxstates-test-XXXXXX";
++    if (!mkdtemp(tmpl)) return 1;
++    g_dir = tmpl;
++    const auto path = [](const char* name, const char* ext) { return states_path(g_dir, name, ext); };
++
++    // the .pic header: 32 bytes, little endian ("PXSP", version, w, h, format, statever, time, 8 zero)
++    {
++        StatesPic p;
++        p.width = 256; p.height = 384; p.statever = 7; p.unix_time = 0x0102030405060708ULL;
++        uint8_t out[32];
++        states_pic_pack(p, out);
++        CHECK(!memcmp(out, "PXSP", 4));
++        CHECK(out[4] == 1 && out[5] == 0);        // version 1
++        CHECK(out[6] == 0 && out[7] == 1);        // 256
++        CHECK(out[8] == 128 && out[9] == 1);      // 384
++        CHECK(out[10] == 1 && out[11] == 0);      // format 1 (XRGB8888)
++        CHECK(out[12] == 7 && out[13] == 0 && out[14] == 0 && out[15] == 0);
++        for (int i = 0; i < 8; i++) CHECK(out[16 + i] == (uint8_t)(0x08 - i));  // the time, little endian
++        for (int i = 24; i < 32; i++) CHECK(out[i] == 0);
++        StatesPic q;
++        CHECK(states_pic_unpack(out, 32, &q) && q.width == 256 && q.height == 384 && q.statever == 7 &&
++              q.unix_time == p.unix_time && q.version == 1 && q.format == 1);
++        CHECK(!states_pic_unpack(out, 31, &q));                       // short
++        uint8_t bad[32];
++        memcpy(bad, out, 32); bad[0] = 'X';
++        CHECK(!states_pic_unpack(bad, 32, &q));                       // bad magic
++        memcpy(bad, out, 32); bad[4] = 2;
++        CHECK(!states_pic_unpack(bad, 32, &q));                       // other header version
++        memcpy(bad, out, 32); bad[10] = 9;
++        CHECK(!states_pic_unpack(bad, 32, &q));                       // other format
++    }
++    // slot names and validity
++    CHECK(states_slot_valid(1) && states_slot_valid(8) && !states_slot_valid(0) && !states_slot_valid(9));
++    CHECK(states_name(3) == "3" && states_name(0) == "undo");
++    CHECK(states_path("/d", "3", "state") == "/d/3.state");
++
++    const std::vector<uint8_t> state = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
++    const std::vector<uint8_t> sav = {9, 8, 7};
++    const std::vector<uint32_t> pixels = {0xFF000000u, 0xFFFFFFFFu, 0xFF112233u, 0xFF445566u};  // 2x2
++    StatesPic pic;
++    pic.width = 2; pic.height = 2; pic.statever = 7; pic.unix_time = 123456789;
++    std::vector<uint8_t> want_pic(32 + pixels.size() * 4);
++    states_pic_pack(pic, want_pic.data());
++    memcpy(want_pic.data() + 32, pixels.data(), pixels.size() * 4);
++    StatesWhy why = StatesWhy::Io;
++
++    // a whole set: .pic (header + rows, no padding), .sav, .state; and it checks out
++    {
++        CHECK(states_write_set(g_dir, "1", state.data(), state.size(), pixels.data(), pic, sav.data(), sav.size(), &why));
++        CHECK(why == StatesWhy::Ok);
++        CHECK(same_file(path("1", "state"), state));
++        CHECK(same_file(path("1", "sav"), sav));
++        CHECK(same_file(path("1", "pic"), want_pic));
++        CHECK(states_check(g_dir, "1", 7) == StatesWhy::Ok);
++    }
++    // a slot without its .state is empty (missing); an unknown slot too
++    {
++        CHECK(states_write_atomic(path("2", "pic"), want_pic.data(), want_pic.size(), &why));
++        CHECK(states_check(g_dir, "2", 7) == StatesWhy::Missing);
++        CHECK(states_check(g_dir, "8", 7) == StatesWhy::Missing);
++        std::vector<uint8_t> out;
++        CHECK(!states_read(path("8", "state"), out, &why) && why == StatesWhy::Missing);
++    }
++    // another statever: the slot is there but cannot load (and is not deleted)
++    {
++        CHECK(states_check(g_dir, "1", 8) == StatesWhy::Version);
++        CHECK(same_file(path("1", "state"), state));
++        StatesPic other = pic; other.statever = 8;
++        CHECK(states_write_set(g_dir, "3", state.data(), state.size(), pixels.data(), other, nullptr, 0, &why));
++        CHECK(states_check(g_dir, "3", 7) == StatesWhy::Version);
++        CHECK(states_check(g_dir, "3", 8) == StatesWhy::Ok);
++    }
++    // a short .pic: version (nothing loads)
++    {
++        CHECK(states_write_set(g_dir, "4", state.data(), state.size(), pixels.data(), pic, nullptr, 0, &why));
++        CHECK(states_write_atomic(path("4", "pic"), want_pic.data(), 10, &why));
++        CHECK(states_check(g_dir, "4", 7) == StatesWhy::Version);
++    }
++    // a failed write removes its .tmp (a full card gets its space back), whichever way it failed
++    {
++        struct stat st {};
++        CHECK(stat(path("1", "pic.tmp").c_str(), &st) != 0);   // (nothing failed yet on slot 1's pic)
++    }
++    // a write cut half way: the old slot stays whole (state and picture byte for byte)
++    {
++        const std::vector<uint8_t> newer_state(64, 0xAB);
++        const std::vector<uint32_t> newer_pixels = {1, 2, 3, 4};
++        StatesFault cut;
++        cut.cut_after = 10;
++        CHECK(!states_write_set(g_dir, "1", newer_state.data(), newer_state.size(), newer_pixels.data(), pic,
++                                sav.data(), sav.size(), &why, &cut));
++        CHECK(why == StatesWhy::Io);
++        CHECK(same_file(path("1", "state"), state));
++        CHECK(same_file(path("1", "pic"), want_pic));
++        CHECK(same_file(path("1", "sav"), sav));
++        CHECK(states_check(g_dir, "1", 7) == StatesWhy::Ok);
++        struct stat st {};
++        CHECK(stat(path("1", "pic.tmp").c_str(), &st) != 0 && stat(path("1", "state.tmp").c_str(), &st) != 0);
++    }
++    // a cut between the .pic and the .state: both .tmp files are written whole first, so the old picture is
++    // NOT replaced by the new one when the .state write is cut (the picture is 48 bytes, the state 64)
++    {
++        const std::vector<uint8_t> newer_state(64, 0xEF);
++        const std::vector<uint32_t> newer_pixels = {7, 7, 7, 7};
++        StatesFault cut;
++        cut.cut_after = 50;
++        CHECK(!states_write_set(g_dir, "1", newer_state.data(), newer_state.size(), newer_pixels.data(), pic,
++                                sav.data(), sav.size(), &why, &cut));
++        CHECK(same_file(path("1", "state"), state));   // (still the old state)
++        CHECK(same_file(path("1", "pic"), want_pic));  // (and still the old picture: no new pic on an old state)
++        struct stat st {};
++        CHECK(stat(path("1", "pic.tmp").c_str(), &st) != 0 && stat(path("1", "state.tmp").c_str(), &st) != 0);
++    }
++    // a full disk (injected): refused as space, the old slot untouched
++    {
++        const std::vector<uint8_t> newer_state(64, 0xCD);
++        StatesFault full;
++        full.no_space = true;
++        CHECK(!states_write_set(g_dir, "1", newer_state.data(), newer_state.size(), pixels.data(), pic,
++                                nullptr, 0, &why, &full));
++        CHECK(why == StatesWhy::Space);
++        CHECK(same_file(path("1", "state"), state));
++        CHECK(states_check(g_dir, "1", 7) == StatesWhy::Ok);
++        struct stat st {};
++        CHECK(stat(path("1", "pic.tmp").c_str(), &st) != 0 && stat(path("1", "state.tmp").c_str(), &st) != 0);
++    }
++    // undo is made before a load: the undo set holds the game as it was, the slot it preserves is unchanged
++    {
++        const std::vector<uint8_t> cur_state = {42, 43, 44};
++        const std::vector<uint8_t> cur_sav = {5, 5, 5, 5};
++        const std::vector<uint32_t> cur_pixels = {9, 9, 9, 9};
++        std::vector<uint8_t> want_undo_pic(32 + cur_pixels.size() * 4);
++        states_pic_pack(pic, want_undo_pic.data());
++        memcpy(want_undo_pic.data() + 32, cur_pixels.data(), cur_pixels.size() * 4);
++        CHECK(states_write_set(g_dir, "undo", cur_state.data(), cur_state.size(), cur_pixels.data(), pic,
++                               cur_sav.data(), cur_sav.size(), &why));
++        CHECK(same_file(path("undo", "state"), cur_state));
++        CHECK(same_file(path("undo", "pic"), want_undo_pic));
++        CHECK(same_file(path("undo", "sav"), cur_sav));
++        CHECK(same_file(path("1", "state"), state));  // (the slot about to be loaded: still the old bytes)
++        // and a refused undo (full disk) makes the load refuse: this is the caller's check
++        StatesFault full;
++        full.no_space = true;
++        CHECK(!states_write_set(g_dir, "undo", cur_state.data(), cur_state.size(), cur_pixels.data(), pic,
++                                cur_sav.data(), cur_sav.size(), &why, &full) && why == StatesWhy::Space);
++        CHECK(same_file(path("undo", "state"), cur_state));
++    }
++    // the .sav write gate: a slow background writer in flight when a load comes. Both orders end with the file
++    // whole and holding the loaded bytes (the old buffer is dropped after the gate, never renamed over them).
++    {
++        const std::string sav_path = path("game", "sav");
++        const std::vector<uint8_t> old_bytes(4096, 0xAA), new_bytes(4096, 0xBB);
++        const auto slow_write = [](const std::string& p, const std::vector<uint8_t>& b) {
++            FILE* f = fopen((p + ".tmp").c_str(), "wb");   // (a slow writer: most of the time goes to the card)
++            if (f) {
++                fwrite(b.data(), 1, b.size() / 2, f);
++                fflush(f);
++                std::this_thread::sleep_for(std::chrono::milliseconds(150));
++                fwrite(b.data() + b.size() / 2, 1, b.size() - b.size() / 2, f);
++                fclose(f);
++                rename((p + ".tmp").c_str(), p.c_str());
++            }
++        };
++        // order 1: the writer is mid-write (holding the gate) when the load arrives: the load waits its turn,
++        // invalidates, and its bytes land last, whole
++        {
++            SaveFileGate gate;
++            std::atomic<bool> writing{false};
++            const uint64_t gen = gate.generation();   // (the writer's buffer was taken at this generation)
++            std::thread writer([&] {
++                auto lk = gate.lock();
++                writing = true;
++                slow_write(sav_path, old_bytes);
++                (void)gen;
++                CHECK(!gate.stale(gen));
++            });
++            while (!writing.load()) std::this_thread::yield();
++            std::thread loader([&] {
++                auto lk = gate.lock();   // (waits for the writer's write to finish)
++                gate.invalidate();
++                StatesWhy w;
++                CHECK(states_write_atomic(sav_path, new_bytes.data(), new_bytes.size(), &w));
++            });
++            writer.join();
++            loader.join();
++            CHECK(same_file(sav_path, new_bytes));
++        }
++        // order 2: the load lands first; the writer then gets the gate, sees its generation is stale and drops
++        // its buffer without touching the file
++        {
++            SaveFileGate gate;
++            const uint64_t gen = gate.generation();   // (taken before the load, like a swapped pending buffer)
++            {
++                auto lk = gate.lock();
++                gate.invalidate();
++                StatesWhy w;
++                CHECK(states_write_atomic(sav_path, new_bytes.data(), new_bytes.size(), &w));
++            }
++            std::thread writer([&] {
++                auto lk = gate.lock();
++                if (!gate.stale(gen)) slow_write(sav_path, old_bytes);
++            });
++            writer.join();
++            CHECK(same_file(sav_path, new_bytes));
++        }
++    }
++    if (fails) { std::fprintf(stderr, "states_store: %d failure(s)\n", fails); return 1; }
++    std::printf("states_store: all passed\n");
++    return 0;
++}
+-- 
+2.56.1
+

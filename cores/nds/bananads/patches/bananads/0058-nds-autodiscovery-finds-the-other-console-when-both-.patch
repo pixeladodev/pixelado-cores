@@ -1,0 +1,382 @@
+From 4c1ef3eb131bccf3d649b3879fa0c15cabd7d3fb Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:43:11 +0000
+Subject: [PATCH 58/58] nds: autodiscovery finds the other console when both
+ open the game at once (PA-EMU-009)
+
+A host alone in its session keeps listening while the game itself uses local wireless, and joins another: first one that has
+players, then the lower address. A console still looking joins any host.
+
+Co-Authored-By: opencode-agent[bot] <opencode-agent[bot]@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/CMakeLists.txt               |   6 ++
+ bananads/src/emu.cpp                  |  98 +++++++++++++++----------
+ bananads/src/lan_auto_pick.cpp        |  41 +++++++++++
+ bananads/src/lan_auto_pick.h          |  36 ++++++++++
+ bananads/tests/lan_auto_pick_test.cpp | 100 ++++++++++++++++++++++++++
+ 5 files changed, 244 insertions(+), 37 deletions(-)
+ create mode 100644 bananads/src/lan_auto_pick.cpp
+ create mode 100644 bananads/src/lan_auto_pick.h
+ create mode 100644 bananads/tests/lan_auto_pick_test.cpp
+
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 27ebbe7..f6275f8 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -248,6 +248,7 @@ add_executable(bananads
+     src/ds_layout.cpp
+     src/stylus.cpp
+     src/states_store.cpp
++    src/lan_auto_pick.cpp
+     src/pixelado/hud.c
+     src/pixelado/fdq.c
+     src/pixelado/toast.c
+@@ -357,6 +358,11 @@ target_include_directories(bananads-states-test PRIVATE src)
+ target_link_libraries(bananads-states-test PRIVATE pthread)
+ add_test(NAME states COMMAND bananads-states-test)
+ 
++# DS autodiscovery's pick (tests/lan_auto_pick_test.cpp): who to join when several hosts are heard at once
++add_executable(bananads-lan-auto-pick-test tests/lan_auto_pick_test.cpp src/lan_auto_pick.cpp)
++target_include_directories(bananads-lan-auto-pick-test PRIVATE src)
++add_test(NAME lan-auto-pick COMMAND bananads-lan-auto-pick-test)
++
+ # The DS core's Party-side tools (tests/party_tools_test.cpp): the LAN line's transport token and the toasts.
+ add_executable(bananads-party-tools-test tests/party_tools_test.cpp src/pixelado/toast.c src/pixelado/fdq.c)
+ target_include_directories(bananads-party-tools-test PRIVATE src)
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 0f88750..fde5950 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -46,6 +46,7 @@
+ #include "Platform.h"
+ #include "lobbyctl.h"
+ #include "Savestate.h"
++#include "lan_auto_pick.h"
+ #include "wifi.h"
+ 
+ #ifdef BANANADS_LAN
+@@ -1200,6 +1201,34 @@ void Emu::lan_tag_update() {
+     lan.SetDiscoveryTag(gamecode_, (auto_on_ ? LAN::DiscoveryFlag_Auto : 0) | (playing ? LAN::DiscoveryFlag_Playing : 0));
+ }
+ 
++// the heard hosts as lan_auto_pick wants them: the tagged ones (an untagged host stays the caller's own
++// fallback), our own beacon skipped (and our address learned from it when my_ip is given)
++static std::vector<LanAutoCandidate> lan_auto_candidates(LAN& lan, const char* gamecode, bool any_game,
++                                                         uint32_t* my_ip) {
++    std::vector<LanAutoCandidate> out;
++    for (const auto& [ip, d] : lan.GetDiscoveryList()) {
++        LAN::DiscoveryTag tag;
++        if (!LAN::ReadDiscoveryTag(d, tag)) continue;
++        if (tag.Nonce == lan.GetDiscoveryNonce()) {
++            if (my_ip && *my_ip != ip) {
++                *my_ip = ip;
++                Log(LogLevel::Info, "[wifi] local wireless auto: our address: %s\n", ipv4(ip).c_str());
++            }
++            continue;
++        }
++        LanAutoCandidate c;
++        c.addr = ip;
++        c.nonce = tag.Nonce;
++        c.players = d.NumPlayers;
++        c.max_players = d.MaxPlayers;
++        c.auto_host = (tag.Flags & LAN::DiscoveryFlag_Auto) != 0;
++        c.same_game = any_game || memcmp(tag.GameCode, gamecode, 4) == 0;
++        c.last_tick = d.Tick;
++        out.push_back(c);
++    }
++    return out;
++}
++
+ void Emu::lan_auto_tick() {
+     if ((!auto_on_ && !auto_promoted_) || !nds_) return;
+     const uint64_t t = now_us();
+@@ -1271,22 +1300,26 @@ void Emu::lan_auto_tick() {
+             }
+             if (t < auto_deadline_us_) break;
+             LAN& lan = static_cast<LAN&>(MPInterface::Get());
+-            uint32_t best = 0, by_hand = 0, untagged = 0;
++            // among several hosts heard: the pick's order (by hand, then players, then a lone auto below us);
++            // an untagged host (melonDS's own menu joining) stays the fallback below, as before
++            auto cands = lan_auto_candidates(lan, gamecode_, firmware_boot_, nullptr);
++            cands.erase(std::remove_if(cands.begin(), cands.end(),
++                                         [this](const LanAutoCandidate& c) {
++                                             return std::any_of(auto_bad_.begin(), auto_bad_.end(),
++                                                                [ip = c.addr](const auto& b) { return b.first == ip; });
++                                         }),
++                        cands.end());
++            uint32_t untagged = 0;
+             for (const auto& [ip, d] : lan.GetDiscoveryList()) {
+-                if (std::any_of(auto_bad_.begin(), auto_bad_.end(), [ip = ip](const auto& b) { return b.first == ip; }))
+-                    continue;
+-                if (d.NumPlayers >= d.MaxPlayers) continue;
+                 LAN::DiscoveryTag tag;
+-                if (LAN::ReadDiscoveryTag(d, tag)) {
+-                    // (the DS menu's Download Play joins a host of any game)
+-                    if (tag.Nonce == lan.GetDiscoveryNonce() || (!firmware_boot_ && memcmp(tag.GameCode, gamecode_, 4) != 0))
+-                        continue;
+-                    if (!best || ip < best) best = ip;
+-                    if (!(tag.Flags & LAN::DiscoveryFlag_Auto) && (!by_hand || ip < by_hand)) by_hand = ip;
+-                } else if (!untagged || ip < untagged)
++                if (!LAN::ReadDiscoveryTag(d, tag) && d.NumPlayers < d.MaxPlayers &&
++                    !std::any_of(auto_bad_.begin(), auto_bad_.end(), [ip = ip](const auto& b) { return b.first == ip; }) &&
++                    (!untagged || ip < untagged))
+                     untagged = ip;
+             }
+-            if (by_hand || best) lan_auto_join(by_hand ? by_hand : best, true);
++            const LanAutoPick pick =
++                lan_auto_pick(0, lan.GetDiscoveryNonce(), 0, cands.data(), cands.size());
++            if (pick.index >= 0) lan_auto_join(cands[(size_t)pick.index].addr, true);
+             else if (untagged) lan_auto_join(untagged, false);
+             else if (firmware_boot_ || auto_join_only_) lan_auto_listen("");  // (Auto Join and the DS menu only join: it looks again)
+             else lan_auto_host();
+@@ -1307,35 +1340,26 @@ void Emu::lan_auto_tick() {
+                 lan_auto_phase(AutoPhase::Online);
+                 break;
+             }
+-            if (lan.GetNumPlayers() > 1 || mp_active()) { auto_lower_count_ = 0; break; }  // never with players
+-            // the step-down rule: another host of this game, by hand or in Auto with a lower address, heard twice in a row
+-            const auto list = lan.GetDiscoveryList();
+-            uint32_t lower = 0, lower_tick = 0, by_hand = 0, by_hand_tick = 0;
+-            for (const auto& [ip, d] : list) {
+-                LAN::DiscoveryTag tag;
+-                if (!LAN::ReadDiscoveryTag(d, tag)) continue;
+-                if (tag.Nonce == lan.GetDiscoveryNonce()) {
+-                    if (auto_my_ip_ != ip) {
+-                        auto_my_ip_ = ip;
+-                        Log(LogLevel::Info, "[wifi] local wireless auto: our address: %s\n", ipv4(ip).c_str());
+-                    }
+-                    continue;
+-                }
+-                if (memcmp(tag.GameCode, gamecode_, 4) != 0 || d.NumPlayers >= d.MaxPlayers) continue;
+-                if (!(tag.Flags & LAN::DiscoveryFlag_Auto)) {
+-                    if (!by_hand || ip < by_hand) { by_hand = ip; by_hand_tick = d.Tick; }
+-                    continue;
+-                }
+-                const bool below = auto_my_ip_ ? ip < auto_my_ip_ : tag.Nonce < lan.GetDiscoveryNonce();
+-                if (below && (!lower || ip < lower)) { lower = ip; lower_tick = d.Tick; }
+-            }
+-            if (by_hand) { lower = by_hand; lower_tick = by_hand_tick; }
+-            if (!lower) { auto_lower_count_ = 0; break; }
++            // never with others in our session; the game in MP mode alone (mp_active with only us) may still
++            // step down: lan_auto_tick only runs on the emulator thread between frames (run_frame's end) or in
++            // service_net with the game paused, under net_mu_, so lan_auto_join's stop + StartClient happen at a
++            // frame boundary and no frame is cut -- the next frame simply runs over the new session
++            if (lan.GetNumPlayers() > 1) { auto_lower_count_ = 0; break; }
++            // the step-down rule (lan_auto_pick): the same answer heard twice in a row, as before
++            const auto cands = lan_auto_candidates(lan, gamecode_, false, &auto_my_ip_);
++            const LanAutoPick pick =
++                lan_auto_pick(auto_my_ip_, lan.GetDiscoveryNonce(), lan.GetNumPlayers(), cands.data(), cands.size());
++            if (pick.index < 0) { auto_lower_count_ = 0; break; }
++            const uint32_t lower = cands[(size_t)pick.index].addr;
++            const uint32_t lower_tick = cands[(size_t)pick.index].last_tick;
+             if (lower != auto_lower_ip_) { auto_lower_ip_ = lower; auto_lower_count_ = 1; auto_lower_tick_ = lower_tick; }
+             else if (lower_tick != auto_lower_tick_) { auto_lower_count_++; auto_lower_tick_ = lower_tick; }
+             if (auto_lower_count_ >= 2) {
++                const char* why = pick.why == LanAutoPickWhy::ByHand ? "by hand"
++                                  : pick.why == LanAutoPickWhy::Players ? "with players in it"
++                                                                        : "with a lower address";
+                 Log(LogLevel::Info, "[wifi] local wireless auto: %s hosts %.4s too, %s: it hosts, we join\n",
+-                    ipv4(lower).c_str(), gamecode_, lower == by_hand ? "by hand" : "with a lower address");
++                    ipv4(lower).c_str(), gamecode_, why);
+                 auto_lower_count_ = 0;
+                 lan_auto_join(lower, true);
+             }
+diff --git a/bananads/src/lan_auto_pick.cpp b/bananads/src/lan_auto_pick.cpp
+new file mode 100644
+index 0000000..281dcb7
+--- /dev/null
++++ b/bananads/src/lan_auto_pick.cpp
+@@ -0,0 +1,41 @@
++// See lan_auto_pick.h.
++#include "lan_auto_pick.h"
++
++namespace bananads {
++
++LanAutoPick lan_auto_pick(uint32_t my_addr, uint64_t my_nonce, int my_players,
++                          const LanAutoCandidate* hosts, size_t count) {
++    if (my_players > 1 || !hosts) return {};  // (others are in my session: I never leave them)
++    int by_hand_multi = -1, by_hand_lone = -1, auto_multi = -1, auto_lone_below = -1;
++    const auto lower_addr = [&](int a, int b) {  // (the lower address wins a tier; the nonce breaks a tie)
++        if (b < 0) return true;
++        const LanAutoCandidate& x = hosts[a];
++        const LanAutoCandidate& y = hosts[b];
++        return x.addr != y.addr ? x.addr < y.addr : x.nonce < y.nonce;
++    };
++    for (size_t i = 0; i < count; i++) {
++        const LanAutoCandidate& h = hosts[i];
++        if (!h.same_game) continue;                                   // (another game)
++        if (h.max_players > 0 && h.players >= h.max_players) continue;  // (full)
++        if (my_nonce != 0 && h.nonce == my_nonce) continue;           // (my own beacon)
++        if (my_addr != 0 && h.addr != 0 && h.addr == my_addr) continue;
++        const bool multi = h.players >= 2;
++        if (!h.auto_host) {
++            int& slot = multi ? by_hand_multi : by_hand_lone;
++            if (lower_addr((int)i, slot)) slot = (int)i;
++        } else if (multi) {
++            if (lower_addr((int)i, auto_multi)) auto_multi = (int)i;
++        } else {
++            const bool below = my_players == 0 ? true   // (still looking: any host will do, nobody has to step down)
++                               : my_addr != 0 ? (h.addr != 0 && h.addr < my_addr) : h.nonce < my_nonce;
++            if (below && lower_addr((int)i, auto_lone_below)) auto_lone_below = (int)i;
++        }
++    }
++    if (by_hand_multi >= 0) return {by_hand_multi, LanAutoPickWhy::ByHand};
++    if (by_hand_lone >= 0) return {by_hand_lone, LanAutoPickWhy::ByHand};
++    if (auto_multi >= 0) return {auto_multi, LanAutoPickWhy::Players};
++    if (auto_lone_below >= 0) return {auto_lone_below, LanAutoPickWhy::LowerAddress};
++    return {};
++}
++
++}  // namespace bananads
+diff --git a/bananads/src/lan_auto_pick.h b/bananads/src/lan_auto_pick.h
+new file mode 100644
+index 0000000..0da90be
+--- /dev/null
++++ b/bananads/src/lan_auto_pick.h
+@@ -0,0 +1,36 @@
++// Who to join in DS local-wireless autodiscovery (2026-12-27): a pure pick over the hosts heard, so two
++// consoles opened at the same time converge on one host without the old "10 seconds before" rule. In order:
++// with players in my session, never; a host by hand before an auto one; a host with 2+ players before a lone
++// one (lowest address among them); a lone auto host: any while I am still looking, and when I host too, only if its
++// address (or its nonce, when I have no address yet) is below mine. Full, another game, or my own beacon: never. No melonDS types here: the caller fills
++// the candidates from its discovery list (the chosen one's last_tick is for its heard-twice counting).
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace bananads {
++
++struct LanAutoCandidate {
++    uint32_t addr = 0;      // the host's address (0: unknown)
++    uint64_t nonce = 0;     // its discovery nonce (each console's is its own)
++    int players = 0;        // in its session, itself included
++    int max_players = 0;
++    bool auto_host = false; // in Auto (false: started by hand)
++    bool same_game = false;
++    uint32_t last_tick = 0; // its discovery tick when last heard
++};
++
++enum class LanAutoPickWhy { None, Players, ByHand, LowerAddress };
++
++struct LanAutoPick {
++    int index = -1;  // into the caller's hosts array, or -1: join none (host, or stay)
++    LanAutoPickWhy why = LanAutoPickWhy::None;
++};
++
++// my_players: in my session, myself included (0 while searching, 1 hosting alone). my_addr 0 = not heard yet:
++// a lone auto host is then measured by nonce against my_nonce.
++LanAutoPick lan_auto_pick(uint32_t my_addr, uint64_t my_nonce, int my_players,
++                          const LanAutoCandidate* hosts, size_t count);
++
++}  // namespace bananads
+diff --git a/bananads/tests/lan_auto_pick_test.cpp b/bananads/tests/lan_auto_pick_test.cpp
+new file mode 100644
+index 0000000..8faf5e2
+--- /dev/null
++++ b/bananads/tests/lan_auto_pick_test.cpp
+@@ -0,0 +1,100 @@
++// DS local-wireless autodiscovery's pick (lan_auto_pick.h): two consoles opened at the same time find each
++// other without the "10 seconds before" rule. Pure decisions, no melonDS.
++#include "lan_auto_pick.h"
++
++#include <cstdio>
++#include <vector>
++
++using namespace bananads;
++static int fails;
++#define CHECK(c) do { if (!(c)) { fails++; std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
++
++static LanAutoCandidate host(uint32_t addr, uint64_t nonce, int players, int maxp = 4, bool auto_host = true,
++                             bool same = true) {
++    LanAutoCandidate h;
++    h.addr = addr; h.nonce = nonce; h.players = players; h.max_players = maxp;
++    h.auto_host = auto_host; h.same_game = same;
++    return h;
++}
++
++int main() {
++    // two lone hosts: exactly one of them moves (the higher address joins the lower)
++    {
++        const std::vector<LanAutoCandidate> heard = {host(200, 20, 1)};
++        const LanAutoPick low = lan_auto_pick(100, 10, 1, heard.data(), heard.size());
++        CHECK(low.index < 0 && low.why == LanAutoPickWhy::None);
++        const std::vector<LanAutoCandidate> heard2 = {host(100, 10, 1)};
++        const LanAutoPick high = lan_auto_pick(200, 20, 1, heard2.data(), heard2.size());
++        CHECK(high.index == 0 && high.why == LanAutoPickWhy::LowerAddress);
++    }
++    // three lone hosts: only the lowest stays; the other two pick it (exactly one mover stays put)
++    {
++        const std::vector<LanAutoCandidate> all = {host(100, 10, 1), host(200, 20, 1), host(300, 30, 1)};
++        const LanAutoPick a = lan_auto_pick(100, 10, 1, all.data(), all.size());
++        CHECK(a.index < 0);   // (its own beacon is in the list and ignored; nobody is below it)
++        const LanAutoPick b = lan_auto_pick(200, 20, 1, all.data(), all.size());
++        CHECK(b.index == 0 && b.why == LanAutoPickWhy::LowerAddress);
++        const LanAutoPick c = lan_auto_pick(300, 30, 1, all.data(), all.size());
++        CHECK(c.index == 0 && c.why == LanAutoPickWhy::LowerAddress);
++    }
++    // a host with players and a higher address still wins over a lone lower one (players first)
++    {
++        const std::vector<LanAutoCandidate> heard = {host(300, 30, 3), host(50, 5, 1)};
++        const LanAutoPick p = lan_auto_pick(100, 10, 1, heard.data(), heard.size());
++        CHECK(p.index == 0 && p.why == LanAutoPickWhy::Players);
++        // among several with players: the lowest address
++        const std::vector<LanAutoCandidate> heard2 = {host(300, 30, 2), host(150, 15, 4, 6)};
++        const LanAutoPick p2 = lan_auto_pick(100, 10, 1, heard2.data(), heard2.size());
++        CHECK(p2.index == 1 && p2.why == LanAutoPickWhy::Players);
++    }
++    // full, another game, my own beacon: never
++    {
++        const std::vector<LanAutoCandidate> heard = {host(50, 5, 4), host(60, 6, 1, 4, true, false),
++                                                     host(100, 10, 1), host(70, 60, 2, 2)};
++        const LanAutoPick p = lan_auto_pick(100, 10, 1, heard.data(), heard.size());
++        CHECK(p.index < 0);
++        // with players in my session: never, whatever is heard
++        const std::vector<LanAutoCandidate> good = {host(50, 5, 1)};
++        CHECK(lan_auto_pick(100, 10, 2, good.data(), good.size()).index < 0);
++        CHECK(lan_auto_pick(100, 10, 4, good.data(), good.size()).index < 0);
++    }
++    // by hand before auto, whatever the players; among by-hand hosts, players first then lowest address
++    {
++        const std::vector<LanAutoCandidate> heard = {host(50, 5, 3), host(400, 40, 1, 4, false)};
++        const LanAutoPick p = lan_auto_pick(100, 10, 1, heard.data(), heard.size());
++        CHECK(p.index == 1 && p.why == LanAutoPickWhy::ByHand);
++        const std::vector<LanAutoCandidate> heard2 = {host(400, 40, 1, 4, false), host(300, 30, 2, 4, false),
++                                                      host(200, 20, 3, 4, false)};
++        const LanAutoPick p2 = lan_auto_pick(100, 10, 1, heard2.data(), heard2.size());
++        CHECK(p2.index == 2 && p2.why == LanAutoPickWhy::ByHand);   // (lowest address among the multi by-hand)
++    }
++    // no own address yet: a lone auto host is measured by nonce (hosting, before our beacon)
++    {
++        const std::vector<LanAutoCandidate> heard = {host(500, 5, 1)};
++        const LanAutoPick p = lan_auto_pick(0, 10, 1, heard.data(), heard.size());
++        CHECK(p.index == 0 && p.why == LanAutoPickWhy::LowerAddress);
++        const std::vector<LanAutoCandidate> heard2 = {host(500, 15, 1)};
++        CHECK(lan_auto_pick(0, 10, 1, heard2.data(), heard2.size()).index < 0);
++        // searching (no session): any lone auto host is joined, above or below: only two hosts have to choose who moves
++        CHECK(lan_auto_pick(0, 10, 0, heard.data(), heard.size()).index == 0);
++        CHECK(lan_auto_pick(0, 10, 0, heard2.data(), heard2.size()).index == 0);
++        // but a multi-player host is joined while searching whatever its nonce
++        const std::vector<LanAutoCandidate> heard3 = {host(500, 99, 2)};
++        const LanAutoPick p3 = lan_auto_pick(0, 10, 0, heard3.data(), heard3.size());
++        CHECK(p3.index == 0 && p3.why == LanAutoPickWhy::Players);
++    }
++    // the answer can change back and forth as the heard set changes (the caller counts twice-in-a-row)
++    {
++        const std::vector<LanAutoCandidate> both = {host(50, 5, 1), host(60, 6, 1)};
++        CHECK(lan_auto_pick(100, 10, 1, both.data(), both.size()).index == 0);
++        const std::vector<LanAutoCandidate> only_b = {host(60, 6, 1)};
++        CHECK(lan_auto_pick(100, 10, 1, only_b.data(), only_b.size()).index == 0);
++        CHECK(lan_auto_pick(100, 10, 1, both.data(), both.size()).index == 0);
++        const std::vector<LanAutoCandidate> empty;
++        CHECK(lan_auto_pick(100, 10, 1, empty.data(), empty.size()).index < 0);
++        CHECK(lan_auto_pick(100, 10, 1, nullptr, 0).index < 0);
++    }
++    if (fails) { std::fprintf(stderr, "lan_auto_pick: %d failure(s)\n", fails); return 1; }
++    std::printf("lan_auto_pick: all passed\n");
++    return 0;
++}
+-- 
+2.56.1
+
