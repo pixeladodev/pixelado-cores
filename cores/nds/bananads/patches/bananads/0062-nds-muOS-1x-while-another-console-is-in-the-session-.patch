@@ -1,0 +1,262 @@
+From f3aa0df5eb467efda74a79d1bccfd8cc002d6932 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:31:01 +0000
+Subject: [PATCH 62/62] nds: muOS: 1x while another console is in the session,
+ 2x alone (render.scale_linked, PA-EMU-018)
+
+Emu::set_scale puts another renderer in between two frames; headless.scale_at tests it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/emu.cpp            | 59 +++++++++++++++++++++++----------
+ bananads/src/emu.h              |  5 +++
+ bananads/src/frontend_fbdev.cpp | 30 +++++++++++++++--
+ bananads/src/video_headless.cpp | 13 +++++++-
+ 4 files changed, 85 insertions(+), 22 deletions(-)
+
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 186e21d..5626602 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -2712,6 +2712,30 @@ bool Emu::load_rom(const std::string& path) {
+     // (melonDS patch 0122; exact, default on)
+     nds_->DivSqrtBlock = cfg_.flag("jit.divblock", true);
+ 
++    const long scale_cfg = cfg_.num("render.scale", 1);
++    const int scale = scale_cfg >= 2 && scale_cfg <= 4 ? (int)scale_cfg : 1;
++    setup_renderer(scale);
++    start_mark("renderer");
++    set_clock();
++
++    if (scale != scale_)
++        Log(LogLevel::Warn, "[emu] render.scale=%d needs render.renderer=gengis and render.2d=banana: rendering at 1x\n", scale);
++
++    // A stop the previous game left (a DS Download Play child powers the DS off when the host ends the session:
++    // SignalStop, reason PowerOff) is that game's, not this one's. Banana Party boots its lobby ROM again in the same
++    // process, and with the flag still set the lobby's loop stopped at once and the process quit: the player's console
++    // lost the Party's room (2026-11-21).
++    stop_ = false;
++    nds_->Start();
++    prof_ = Profiler::create(cfg_);
++    Log(LogLevel::Info, "[emu] %s started (JIT %s, MAC %02x:%02x:%02x:%02x:%02x:%02x)\n", game_.c_str(),
++        cfg_.flag("jit", true) ? "on" : "off", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
++    return true;
++}
++
++// The renderer at this scale, from the render.* settings (melonDS takes a new one at any point between frames)
++void Emu::setup_renderer(int scale) {
++    banana_ = nullptr;   // (the old one goes with SetRenderer)
+     RendererSettings rs{};
+     rs.ScaleFactor = 1;
+     rs.Threaded = cfg_.flag("render.threaded", true);
+@@ -2736,8 +2760,6 @@ bool Emu::load_rom(const std::string& path) {
+     // render.scale: 2 renders the 3D layer at 2x and gives 512x384 screens (Gengis Engine with the Banana 2D engine;
+     // otherwise 1x)
+     // (3: 768x576, 4: 1024x768, experimental, the same way with nine or sixteen quarters)
+-    const long scale_cfg = cfg_.num("render.scale", 1);
+-    const int scale = scale_cfg >= 2 && scale_cfg <= 4 ? (int)scale_cfg : 1;
+     scale_ = 1;
+ #ifdef BANANADS_GENGIS
+     // render.renderer: gengis (the default: Gengis Engine, SuperDrastic's rasterizer, on render.gengis_threads
+@@ -2845,23 +2867,23 @@ bool Emu::load_rom(const std::string& path) {
+     // emulator's thread spent ~5% of Mario Kart DS's race start spinning (a prof.hz profile on the panels)
+     if (banana2d) banana_->SetFenceWaitBlocking(cfg_.str("render.2d_fence_wait", "block") != "spin");
+ #endif
++}
+ 
+-    start_mark("renderer");
+-    set_clock();
+-
+-    if (scale != scale_)
+-        Log(LogLevel::Warn, "[emu] render.scale=%d needs render.renderer=gengis and render.2d=banana: rendering at 1x\n", scale);
+-
+-    // A stop the previous game left (a DS Download Play child powers the DS off when the host ends the session:
+-    // SignalStop, reason PowerOff) is that game's, not this one's. Banana Party boots its lobby ROM again in the same
+-    // process, and with the flag still set the lobby's loop stopped at once and the process quit: the player's console
+-    // lost the Party's room (2026-11-21).
+-    stop_ = false;
+-    nds_->Start();
+-    prof_ = Profiler::create(cfg_);
+-    Log(LogLevel::Info, "[emu] %s started (JIT %s, MAC %02x:%02x:%02x:%02x:%02x:%02x)\n", game_.c_str(),
+-        cfg_.flag("jit", true) ? "on" : "off", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+-    return true;
++bool Emu::set_scale(int scale) {
++    if (!nds_ || scale < 1 || scale > 2 || scale_ > 2) return false;
++    if (scale == scale_) return true;
++    if (!banana_) return false;   // (2x needs the Banana 2D engine: there is nothing to change)
++    const auto t0 = std::chrono::steady_clock::now();
++    const int was = scale_;
++    std::lock_guard<std::mutex> g(net_mu_);
++    setup_renderer(scale);
++#ifdef BANANADS_2D
++    if (banana_ && lazy_2d_) banana_->SetLazyFrames(true);
++#endif
++    nds_->GPU.GetRenderer().Start3DRendering();   // the 3D frame the next picture shows, from the geometry already there
++    Log(LogLevel::Info, "[emu] 3D resolution %dx -> %dx in %.1f ms\n", was, scale_,
++        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
++    return scale_ == scale;
+ }
+ 
+ // core.slice: the scheduler slice, the most system cycles (33.5 MHz) the ARM9 and then the ARM7 run before they
+@@ -3276,6 +3298,7 @@ bool Emu::frame_565() const {
+ bool Emu::set_lazy_2d(bool on) {
+ #ifdef BANANADS_2D
+     if (!banana_) return false;
++    lazy_2d_ = on;
+     banana_->SetLazyFrames(on);
+     return true;
+ #else
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 3ded0d5..702dc98 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -95,6 +95,9 @@ public:
+     const uint32_t* top() const;
+     const uint32_t* bottom() const;
+     int scale() const { return scale_; }  // render.scale: 1, or 2 with Gengis Engine and the Banana 2D engine
++    // Another render.scale (1 or 2) from the next frame on: the game is not touched, only how it is drawn. Between frames,
++    // on the emulator's thread, with nobody reading top() or bottom(); draw_into has to be called again. False: it can't
++    bool set_scale(int scale);
+     // The next frames drawn straight into these instead (frontend=kms: the scanout buffers), a screen at scale() each
+     // with rows packed, only ever written; top() and bottom() then return them once the frame is finished. Set
+     // between frames. False when the renderer can't (only the Banana 2D engine's can); null, null: back to its own.
+@@ -428,7 +431,9 @@ private:
+     int auto_lower_count_ = 0;                // beacons in a row from a lower-address host of this game
+     std::vector<std::pair<uint32_t, uint64_t>> auto_bad_;  // hosts that didn't take us, until when
+     uint32_t auto_rng_ = 0;
++    void setup_renderer(int scale);
+     int scale_ = 1;
++    bool lazy_2d_ = false;   // set_lazy_2d, for the next renderer
+     melonDS::BananaRenderer* banana_ = nullptr;  // the renderer, when it's the Banana 2D engine's
+     std::unique_ptr<uint8_t[]> save_copy_;
+     uint32_t save_len_ = 0;
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index b023c35..460b230 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -565,7 +565,7 @@ void scale_into(uint32_t* dst, int W, const Rect& r, const uint32_t* src, int sw
+ 
+ // --- the one-frame-deep queue between the emulator thread and the presenter -----------------------
+ struct FrameQueue {
+-    struct Slot { std::vector<uint32_t> top, bot; };
++    struct Slot { std::vector<uint32_t> top, bot; int scale = 1; };   // (scale: its own, Emu::set_scale changes it mid game)
+     // wakes the presenter's poll the moment a frame is published (eventfd): the alternative,
+     // polling inputs every 1 ms, spins the presenter ~1000x/s between frames for nothing
+     int wake_fd = -1;
+@@ -913,6 +913,23 @@ struct FbFrontend {
+ #endif
+         return 0;
+     }
++    // render.scale_linked=1 (Party, with its 3D resolution on automatic): 2x alone, 1x while another console is in the
++    // session. A 2x frame leaves the RG34XXSP no time for the replies (Mario Kart DS: 14 to 17 ms of 16.7). Back to 2x
++    // once nobody has been there for 5 s. Emulator thread, between frames
++    std::mutex scale_mu;            // against the presenter's thread reading the renderer (grab_top, [diag])
++    int scale_alone = 0;            // the scale the game started at; 0: this is off
++    long long scale_alone_at = 0;   // since when nobody else is there, ms
++    void follow_link_scale() {
++        if (!scale_alone) return;
++        const bool others = emu.session_has_others();
++        if (others) scale_alone_at = 0;
++        else if (!scale_alone_at) scale_alone_at = now_ms();
++        const int want = others ? 1 : now_ms() - scale_alone_at >= 5000 ? scale_alone : emu.scale();
++        if (want == emu.scale()) return;
++        std::lock_guard<std::mutex> g(scale_mu);
++        if (!emu.set_scale(want)) scale_alone = 0;
++        feed.scale = emu.scale();
++    }
+     void emu_loop() {
+         // sched.emu_excl (on, as in kms): this thread on a core of its own, the others off it. On the
+         // 4-core H700 the emulator, Gengis' workers, the 2D thread, the presenter and sound all
+@@ -1008,12 +1025,14 @@ struct FbFrontend {
+                 touched = t;
+             }
+             emu.service_net();
++            follow_link_scale();
+             const size_t px = (size_t)256 * 192 * emu.scale() * emu.scale();
+             const int i = queue.reserve();
+             bool drew_direct = false;
+             if (i >= 0) {
+                 auto& s = queue.slots[i];
+                 if (s.top.size() != px) { s.top.resize(px); s.bot.resize(px); }
++                s.scale = emu.scale();
+                 if (direct) {
+                     drew_direct = emu.draw_into(s.top.data(), s.bot.data());
+                     if (!drew_direct) direct = false;
+@@ -1077,7 +1096,7 @@ struct FbFrontend {
+     // --- composition
+     int last_slot = -1;  // the slot the presenter last took (its pictures stay put while the menu pauses the emu)
+     void compose_into32(uint32_t* dst, int pitch, const FrameQueue::Slot& s, bool show_stylus) {
+-        const int sw = 256 * emu.scale(), sh = 192 * emu.scale();
++        const int sw = 256 * s.scale, sh = 192 * s.scale;
+         const LayoutPlan lp = layout_plan(layout, swapped, fb.w, fb.h, split_hold.split(), stacked_hold.split());
+         const Rect& top = lp.top;
+         const Rect& bot = lp.bot;
+@@ -1450,6 +1469,7 @@ struct FbFrontend {
+     }
+     static int mh_grab_top(void* c, uint32_t* dst, int pitch, int w, int h) {
+         auto* f = (FbFrontend*)c;
++        std::lock_guard<std::mutex> g(f->scale_mu);   // (the live menu: the game goes on)
+         const int sw = 256 * f->emu.scale(), sh = 192 * f->emu.scale();
+         const uint32_t* src = f->emu.top();
+         if (!src || w <= 0 || h <= 0) return 0;
+@@ -1929,6 +1949,10 @@ struct FbFrontend {
+         signal(SIGPIPE, SIG_IGN);
+ 
+         feed.scale = emu.scale();
++        scale_alone = emu.scale() == 2 && cfg.flag("render.scale_linked", false) ? 2 : 0;
++        // (room for the larger scale from the start: a slot that changes size while the menu draws it never moves)
++        if (scale_alone)
++            for (auto& slot : queue.slots) { slot.top.reserve((size_t)512 * 384); slot.bot.reserve((size_t)512 * 384); }
+         // cpugov off by default here: Party already pins the performance governor for the game and
+         // cpugov would then step scaling_max_freq down under it (measured: it fights network waits);
+         // fbdev.cpugov=on brings the BananaOS behaviour back for standalone runs.
+@@ -2020,7 +2044,7 @@ struct FbFrontend {
+ #ifdef BANANADS_ALSA
+             alsa_diag(snd, ad);
+ #endif
+-            const unsigned long glate = gengis_late(emu);
++            const unsigned long glate = [&] { std::lock_guard<std::mutex> g(scale_mu); return gengis_late(emu); }();
+             const long elate = feed.late.load();
+             const double gap_ms = feed.gap_max_us.exchange(0, std::memory_order_relaxed) / 1000.0;
+             const double gap_at_s = feed.gap_at_us.load(std::memory_order_relaxed) / 1e6;
+diff --git a/bananads/src/video_headless.cpp b/bananads/src/video_headless.cpp
+index 19a676a..acefad7 100644
+--- a/bananads/src/video_headless.cpp
++++ b/bananads/src/video_headless.cpp
+@@ -92,7 +92,8 @@ int run_headless(Emu& emu, const Config& cfg) {
+     // the scanout buffers (the pictures must be the same as without)
+     std::vector<std::vector<uint32_t>> ring;
+     if (cfg.flag("headless.direct", false)) {
+-        ring.assign(8, std::vector<uint32_t>((size_t)256 * 192 * emu.scale() * emu.scale(), 0xDEADBEEF));
++        const int rs = std::max(emu.scale(), cfg.str("headless.scale_at", "").empty() ? 1 : 2);
++        ring.assign(8, std::vector<uint32_t>((size_t)256 * 192 * rs * rs, 0xDEADBEEF));
+         if (!emu.draw_into(ring[0].data(), ring[1].data())) {
+             Log(LogLevel::Error, "[headless] headless.direct: this renderer can't (render.2d=banana can)\n");
+             return 1;
+@@ -108,6 +109,7 @@ int run_headless(Emu& emu, const Config& cfg) {
+     const int ahead = (int)std::clamp(cfg.num("runahead", 0), 0L, 2L);
+     std::vector<uint32_t> pic[2];
+     const std::string rhash = cfg.str("headless.ram_hash", "");
++    const std::string scale_at = cfg.str("headless.scale_at", "");
+     FILE* hf = rhash.empty() ? nullptr : fopen(rhash.c_str(), "w");
+     long ra_done = 0;
+     double ra_save = 0, ra_load = 0;
+@@ -127,6 +129,15 @@ int run_headless(Emu& emu, const Config& cfg) {
+                 if (done >= p.at && done < p.at + p.len) keys |= p.keys;
+             emu.set_keys(keys);
+         }
++        // headless.scale_at=<frame>:<scale>,... (tests): Emu::set_scale before that frame
++        for (size_t i = 0; i < scale_at.size();) {
++            const char* p = scale_at.c_str() + i;
++            const char* c = strchr(p, ':');
++            if (c && atol(p) == done && !emu.set_scale(atoi(c + 1)))
++                Log(LogLevel::Error, "[headless] headless.scale_at: this renderer can't\n");
++            const size_t j = scale_at.find(',', i);
++            i = j == std::string::npos ? scale_at.size() : j + 1;
++        }
+         if (!ring.empty()) emu.draw_into(ring[done % 4 * 2].data(), ring[done % 4 * 2 + 1].data());
+         emu.service_net();
+         if (lobby_room) {
+-- 
+2.56.1
+

@@ -1,0 +1,82 @@
+From d6036c2f9cea249dab6e23d80714c0e4afb1c82c Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:23:33 +0000
+Subject: [PATCH 67/67] nds: the drain does not wind up the audio servo, and a
+ new start clears it; the LINK line follows who is linked and never comes from
+ a room's session
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/alsa.cpp           | 4 +++-
+ bananads/src/frontend_fbdev.cpp | 2 +-
+ bananads/src/frontend_kms.cpp   | 2 +-
+ bananads/src/partyctl.cpp       | 5 +++--
+ 4 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/bananads/src/alsa.cpp b/bananads/src/alsa.cpp
+index b3a704c..c310ef8 100644
+--- a/bananads/src/alsa.cpp
++++ b/bananads/src/alsa.cpp
+@@ -237,6 +237,7 @@ static void out_thread(Alsa* a) {
+             if (pulled > 0 || got > 0) last_got_us = now;
+             hold = dry > 8 || a->mute.load(std::memory_order_relaxed);
+             if (dry > 8) primed = false;
++            if (!primed) glide = 0.0, draining = cutting = false;  // (a new start: nothing long is queued)
+             // (sampled every 5 ms, a chunk's time: partial writes below make pulls more frequent while it's short)
+             const bool tick = now - last_tick_us >= 5333;
+             if (tick) { last_tick_us = now; hist[hn++ % 6] = backlog; g_audio_backlog.store(backlog, std::memory_order_relaxed); g_audio_tempo.store((int)std::lround(tempo * 1000), std::memory_order_relaxed); }
+@@ -258,7 +259,8 @@ static void out_thread(Alsa* a) {
+                 for (int v : hist) avg += v;
+                 avg /= 6;
+                 const double err = std::clamp((avg - a->servo_target) / a->servo_target, -1.0, 1.0);
+-                integ = std::clamp(integ + 0.00002 * err, -0.005, 0.005);
++                // (not while a long queue is drained, below: it would wind up, and pull the queue under its target after)
++                if (!draining) integ = std::clamp(integ + 0.00002 * err, -0.005, 0.005);
+                 // A queue that got long (a stall caught up, the start's cushion, a game that makes a little more
+                 // than ALSA plays) is latency, and at its ceiling the SPU's ring drops samples: a crackle. The
+                 // rate's +0.5% takes a minute to clear it, or never does. So past 1.75 targets the resampler takes up to
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index cddc6e2..09799f6 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -2086,7 +2086,7 @@ struct FbFrontend {
+                     std::string peer;
+                     for (const auto& pl : link.players)
+                         if (!pl.me && peer.empty()) peer = pl.name;
+-                    party_track_link(link.from_auto && !peer.empty(), peer, link.on_direct_net);
++                    party_track_link(!room_session && link.from_auto && !peer.empty(), peer, link.on_direct_net);
+                 }
+             }
+             (void)ready;
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 7ce1e11..1d35cf9 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -3616,7 +3616,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             std::string peer;
+             for (const auto& pl : link.players)
+                 if (!pl.me && peer.empty()) peer = pl.name;
+-            party_track_link(link.from_auto && !peer.empty(), peer, link.on_direct_net);
++            party_track_link(!party_room && link.from_auto && !peer.empty(), peer, link.on_direct_net);
+         }
+         if (pfd[1].revents & POLLIN) {
+             uint64_t v;
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index dd8b7af..f106f9c 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -437,8 +437,9 @@ void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int sp
+ // the GBA core's. net says how: router (every packet goes through it) or direct (the consoles' own network).
+ void party_track_link(bool on, const std::string& name, bool direct) {
+     static bool was = false;
+-    if (on == was || !party_up()) return;
+-    was = on;
++    static std::string who;  // (three consoles: the first one leaves and another is still here)
++    if (!party_up() || (on == was && (!on || name == who))) return;
++    was = on, who = name;
+     send_raw((on ? "LINK state=on name=" + esc(name) + " net=" + (direct ? "direct" : "router") : std::string("LINK state=off name=")).c_str());
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,95 @@
+From bfaab8ba3968773c78bf23648652b7e1948cfa25 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:00:34 +0000
+Subject: [PATCH 65/67] nds: a long audio queue is shortened by the resampler,
+ not by cutting pieces out of the music (the RG DS's first menu)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/alsa.cpp | 27 +++++++++++++++++----------
+ bananads/src/emu.cpp  |  2 +-
+ 2 files changed, 18 insertions(+), 11 deletions(-)
+
+diff --git a/bananads/src/alsa.cpp b/bananads/src/alsa.cpp
+index bf1db86..b3a704c 100644
+--- a/bananads/src/alsa.cpp
++++ b/bananads/src/alsa.cpp
+@@ -160,11 +160,12 @@ static void out_thread(Alsa* a) {
+     FILE* dump_out = a->dump.empty() ? nullptr : fopen((a->dump + ".out.raw").c_str(), "wb");
+     long dumped = 0;
+     int hist[6] = {0}, hn = 0, dry = 0;
+-    bool draining = false;
++    bool draining = false, cutting = false;
++    double glide = 0.0;  // the drain's share of the resampler's rate, 0 to 1%
+     long since_primed = 0;  // frames written since the sound was last (re)primed
+     // the queue's log line, one every 10 s of sound: frames written, ticks, the queue's sum / min / max, frames at
+     // a tempo above 1, frames the SPU's ring dropped
+-    long q_frames = 0, q_ticks = 0, q_sum = 0, q_min = 1 << 30, q_max = 0, q_fast = 0, q_drop = 0;
++    long q_frames = 0, q_ticks = 0, q_sum = 0, q_min = 1 << 30, q_max = 0, q_fast = 0, q_drop = 0, q_glide = 0;
+     int64_t last_tick_us = 0, last_got_us = 0;
+     long st_frames = 0, st_pulls = 0;
+     long st_short = 0, st_held = 0, st_pre = 0;  // (st_pre: short chunks while not primed: the silence before the sound starts)
+@@ -258,18 +259,23 @@ static void out_thread(Alsa* a) {
+                 avg /= 6;
+                 const double err = std::clamp((avg - a->servo_target) / a->servo_target, -1.0, 1.0);
+                 integ = std::clamp(integ + 0.00002 * err, -0.005, 0.005);
+-                rate = std::clamp(1.0 + integ + 0.002 * err, 0.995, 1.005);
+                 // A queue that got long (a stall caught up, the start's cushion, a game that makes a little more
+                 // than ALSA plays) is latency, and at its ceiling the SPU's ring drops samples: a crackle. The
+-                // rate's +0.5% takes a minute to clear it, or never does. So past 1.75 targets the stretch plays
+-                // it slightly faster (pitch kept) until it is back near the target; not in the first 5 s, whose
+-                // cushion covers the start's uneven frames.
++                // rate's +0.5% takes a minute to clear it, or never does. So past 1.75 targets the resampler takes up to
++                // 1% more (17 cents, in and out over half a second: nothing is cut) until it is back near the target;
++                // not in the first 5 s, whose cushion covers the start's uneven frames. The stretch, which skips pieces
++                // of the waveform and roughens music (the first menu of every game on the RG DS, 2026-12-27), only
++                // plays it faster when the queue is about to reach that ceiling.
+                 if (!a->drain || since_primed < 5 * 48000 || avg < 1.15 * a->servo_target) draining = false;
+                 else if (avg > 1.75 * a->servo_target) draining = true;
++                if (!draining || avg < 2.5 * a->servo_target) cutting = false;
++                else if (avg > 3.2 * a->servo_target) cutting = true;
++                glide += std::clamp((draining ? 0.01 : 0.0) - glide, -0.0001, 0.0001);
++                rate = std::clamp(1.0 + integ + 0.002 * err, 0.995, 1.005) + glide;
+                 double want = 1.0;
+                 if ((tempo < 1.0 || avg < 0.25 * a->servo_target) && !(speed >= 0.985 && err > -0.5))
+                     want = std::clamp(speed * (1.0 + 0.25 * err), 0.6, 1.0);
+-                else if (draining)
++                else if (cutting)
+                     want = 1.03;
+                 tempo += std::clamp(want - tempo, -0.0015, 0.0015);
+                 if (want == 1.0 && std::fabs(tempo - 1.0) < 0.002) tempo = 1.0;
+@@ -319,14 +325,15 @@ static void out_thread(Alsa* a) {
+             q_ticks++, q_sum += backlog;
+             q_min = std::min(q_min, (long)backlog), q_max = std::max(q_max, (long)backlog);
+             if (tempo > 1.0) q_fast += n;
++            if (glide > 0.0) q_glide += n;
+         }
+         q_drop += a->emu->audio_dropped();
+         if (hold) q_drop = 0;  // (fast-forward and pauses drop on purpose)
+         if ((q_frames += n) >= 480000) {
+             if (q_ticks)
+-                Log(LogLevel::Info, "[diag] audio queue avg %ld ms min %ld max %ld, faster %.1f s, dropped %ld frames\n",
+-                    q_sum / q_ticks / 48, q_min / 48, q_max / 48, q_fast / 48000.0, q_drop);
+-            q_frames = q_ticks = q_sum = q_max = q_fast = q_drop = 0;
++                Log(LogLevel::Info, "[diag] audio queue avg %ld ms min %ld max %ld, faster %.1f s, glided %.1f s, dropped %ld frames\n",
++                    q_sum / q_ticks / 48, q_min / 48, q_max / 48, q_fast / 48000.0, q_glide / 48000.0, q_drop);
++            q_frames = q_ticks = q_sum = q_max = q_fast = q_glide = q_drop = 0;
+             q_min = 1 << 30;
+         }
+         a->d_backlog = backlog;
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index e46f29a..5eca5e1 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1522,7 +1522,7 @@ void Emu::lan_refresh(bool now) {
+         std::lock_guard<std::mutex> l(lan_mu_);
+         if (lan_pending_.load(std::memory_order_acquire)) return;  // (a newer request: what it shows stays)
+         lan_st_.players = std::move(players);
+-    lan_st_.from_auto = auto_on_ || auto_promoted_;
++        lan_st_.from_auto = auto_on_ || auto_promoted_;
+         lan_st_.hosts = std::move(hosts);
+     }
+     lobbyctl_sync(*this);  // lan_status() locks lan_mu_; must not be called while this thread holds it
+-- 
+2.56.1
+

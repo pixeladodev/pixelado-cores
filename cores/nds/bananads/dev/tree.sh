@@ -46,12 +46,13 @@ mv "$SRC/sd" "$TREE/bananads"
 lock() { sed -n "s/^$1=//p" "$ROOT/upstream.lock" | head -n 1 | tr -d '\r'; }
 
 # one commit for a patch: apply it as the build does (patch -p1, no fuzz), message verbatim
+# (-E: without it Apple's patch keeps a deleted file, empty, which the build's GNU patch removes)
 commit_patch() {   # repo, patch file, subject
     local repo=$1 file=$2 subject=$3 msg
-    patch -F0 -g0 -p1 --no-backup-if-mismatch -d "$repo" -t -N -s < "$file" \
+    patch -E -F0 -g0 -p1 --no-backup-if-mismatch -d "$repo" -t -N -s < "$file" \
         || { echo "dev/tree.sh: $(basename "$file") does not apply" >&2; exit 1; }
     msg=$(mktemp)
-    { printf '%s\n\n' "$subject"; awk '/^diff --git /{exit} {print}' "$file"; } > "$msg"
+    { printf '%s\n\n' "$subject"; awk '/^(diff --git |--- a\/)/{exit} {print}' "$file"; } > "$msg"
     g "$repo" add -A
     g "$repo" commit -q --allow-empty --cleanup=verbatim -F "$msg"
     rm -f "$msg"

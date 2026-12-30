@@ -1,0 +1,47 @@
+From 7b61ea44d34665b61ddc5e22af68183625fdc232 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 13:30:10 +0000
+Subject: [PATCH 61/62] nds: muOS: the scaler never reads the panel's memory
+ back (pip at 1x took 9 ms a frame)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/frontend_fbdev.cpp | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 34283a2..b023c35 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -522,12 +522,17 @@ void scale_into(uint32_t* dst, int W, const Rect& r, const uint32_t* src, int sw
+     if (r.w <= 0 || r.h <= 0) return;  // (a divider step can leave a slot too narrow for a 4:3 screen: nothing to draw)
+     lut_for(lut, sw, sh, r.w, r.h);
+     uint32_t* d = dst + (size_t)r.y * W + r.x;
++    // each row is built in ordinary memory and copied out: the panel's memory is uncached, so an upscaled row repeated by
++    // reading the one above it back cost more than all the rest (pip at 1x: 9 ms a frame on the RG34XXSP)
++    static thread_local std::vector<uint32_t> row;
++    if (row.size() < (size_t)r.w) row.resize((size_t)r.w);
++    uint32_t* const drow = row.data();
+     int prev_sy = -1;
+     for (int y = 0; y < r.h; y++) {
+-        uint32_t* drow = d + (size_t)y * W;
++        uint32_t* const out = d + (size_t)y * W;
+         const int sy = lut.ymap[y];
+-        if (sy == prev_sy) {  // (upscaled: this row is the previous one again: copy it)
+-            memcpy(drow, drow - W, (size_t)r.w * sizeof(uint32_t));
++        if (sy == prev_sy) {  // (upscaled: this row is the previous one again)
++            memcpy(out, drow, (size_t)r.w * sizeof(uint32_t));
+             continue;
+         }
+         const uint32_t* srow = src + (size_t)sy * sw;
+@@ -553,6 +558,7 @@ void scale_into(uint32_t* dst, int W, const Rect& r, const uint32_t* src, int sw
+ #else
+         for (int x = 0; x < r.w; x++) drow[x] = srow[lut.xmap[x]];
+ #endif
++        memcpy(out, drow, (size_t)r.w * sizeof(uint32_t));
+         prev_sy = sy;
+     }
+ }
+-- 
+2.56.1
+

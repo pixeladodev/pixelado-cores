@@ -1,0 +1,67 @@
+From d84d181d6a9301e04bf4f2e7628bcc57aa2caf8a Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:47:12 +0000
+Subject: [PATCH 60/62] nds: muOS: [diag] says what each shown frame costs the
+ presenter
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/frontend_fbdev.cpp | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 3aafba0..34283a2 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -1116,7 +1116,21 @@ struct FbFrontend {
+     }
+     // Present one slot: straight into the framebuffer's back buffer on a 32bpp panel (no shadow
+     // pass), through the shadow elsewhere (16bpp conversion lives in Fb::present).
++    // [diag]: what each shown frame costs the presenter: drawing it (wall time, and the part this thread was really on
++    // a CPU: the rest was taken by something else, e.g. the Wi-Fi of a console that hosts its own network) and the
++    // pan, which waits for the refresh. Only the presenter's thread touches it.
++    struct PresentTimes {
++        long n = 0, over = 0;   // over: frames that took longer than one refresh in all
++        long long draw = 0, draw_max = 0, cpu = 0, pan = 0, pan_max = 0;
++    } times;
++    static long long thread_us() {
++        timespec t {};
++        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
++        return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
++    }
++
+     void present_slot(const FrameQueue::Slot& s, bool show_stylus) {
++        const long long t0 = now_us(), c0 = thread_us();
+         pxtoast_tick(toasts, now_ms());
+         pxtoast_frame(toasts);   // (once per presented frame)
+         if (fb.bpp == 32) {
+@@ -1124,7 +1138,14 @@ struct FbFrontend {
+             compose_into32(back, fb.line / 4, s, show_stylus);
+             bmenu_fps_panel(back, fb.line / 4, fb.w, fb.h);  // (the FPS counter last: the panel's top-right corner)
+             if (pxtoast_count(toasts) > 0) pxtoast_draw(toasts, back, fb.line / 4, fb.w, fb.h);
++            const long long t1 = now_us(), c1 = thread_us();
+             fb.pan_to_back();
++            const long long t2 = now_us();
++            times.n++;
++            times.draw += t1 - t0; times.draw_max = std::max(times.draw_max, t1 - t0);
++            times.cpu += c1 - c0;
++            times.pan += t2 - t1; times.pan_max = std::max(times.pan_max, t2 - t1);
++            if (t2 - t0 > 17500) times.over++;
+         } else {
+             compose_into32(shadow.data(), fb.w, s, show_stylus);
+             bmenu_fps_panel(shadow.data(), fb.w, fb.w, fb.h);
+@@ -2004,6 +2025,11 @@ struct FbFrontend {
+                 ad.device.c_str(), ad.rate, ad.period_frames, ad.buffer_frames, ad.delay,
+                 ad.xruns, ad.short_chunks, ad.held_frames, ad.stretched, ad.backlog, ad.backlog_min, ad.skew, ad.tempo,
+                 probe_ms, gap_ms, gap_at_s);
++            if (times.n > 0)
++                Log(LogLevel::Info, "[diag] presenter: %ld frames, draw avg %.1f ms max %.1f (on the CPU avg %.1f), pan avg %.1f max %.1f, over a refresh %ld\n",
++                    times.n, times.draw / 1000.0 / times.n, times.draw_max / 1000.0, times.cpu / 1000.0 / times.n,
++                    times.pan / 1000.0 / times.n, times.pan_max / 1000.0, times.over);
++            times = {};
+             shown_diag = shown;
+             emu_diag = feed.frames.load();
+             drop_diag = queue.dropped;
+-- 
+2.56.1
+

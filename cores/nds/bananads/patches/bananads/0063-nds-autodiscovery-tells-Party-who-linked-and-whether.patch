@@ -1,0 +1,86 @@
+From 1de15a0485bc66a948b3a894a2fc5b1ba4588006 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:21:53 +0000
+Subject: [PATCH 63/67] nds: autodiscovery tells Party who linked, and whether
+ through the router (PA-EMU-009)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/frontend_fbdev.cpp | 7 +++++++
+ bananads/src/frontend_kms.cpp   | 7 +++++++
+ bananads/src/partyctl.cpp       | 9 +++++++++
+ bananads/src/partyctl.h         | 2 ++
+ 4 files changed, 25 insertions(+)
+
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 460b230..79bdee3 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -2081,6 +2081,13 @@ struct FbFrontend {
+                     g_quit = true;
+                     break;
+                 }
++                {   // autodiscovery: Party says who linked (PA-EMU-009)
++                    const Emu::LanStatus link = emu.lan_status();
++                    std::string peer;
++                    for (const auto& pl : link.players)
++                        if (!pl.me && peer.empty()) peer = pl.name;
++                    party_track_link(link.mode == Emu::LanMode::Auto && !peer.empty(), peer, link.on_direct_net);
++                }
+             }
+             (void)ready;
+             if (party_channel && party_up()) party_poll(party_poll_host);
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 8e36d8e..c65420f 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -3611,6 +3611,13 @@ int run_kms(Emu& emu, const Config& cfg) {
+             }
+         }
+         if (party_up()) party_poll(party_poll_host);
++        if (party_up()) {   // autodiscovery: Party says who linked (PA-EMU-009)
++            const Emu::LanStatus link = emu.lan_status();
++            std::string peer;
++            for (const auto& pl : link.players)
++                if (!pl.me && peer.empty()) peer = pl.name;
++            party_track_link(link.mode == Emu::LanMode::Auto && !peer.empty(), peer, link.on_direct_net);
++        }
+         if (pfd[1].revents & POLLIN) {
+             uint64_t v;
+             ssize_t r = read(g_wake, &v, sizeof v);
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index 31737ae..dd8b7af 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -433,6 +433,15 @@ void send_opts(int vol, int bri, int fps, int layout, int hud, int split, int sp
+ 
+ }  // namespace
+ 
++// Autodiscovery (wifi.local=auto) linked this console with another, or that ended (PA-EMU-009): one LINK line per change, as
++// the GBA core's. net says how: router (every packet goes through it) or direct (the consoles' own network).
++void party_track_link(bool on, const std::string& name, bool direct) {
++    static bool was = false;
++    if (on == was || !party_up()) return;
++    was = on;
++    send_raw((on ? "LINK state=on name=" + esc(name) + " net=" + (direct ? "direct" : "router") : std::string("LINK state=off name=")).c_str());
++}
++
+ // The divider moved by a hold ended (PA-GAME-023): one OPT line, outside the options list. Nothing without a channel.
+ void party_send_split(int value) {
+     if (!party_up()) return;
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index d8f9150..168f78d 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -85,6 +85,8 @@ void party_send_split(int value);
+ // the stacked divider and the PiP layout after a hold moved them (OPT key=screen.split_stacked, OPT key=screen.layout)
+ void party_send_split_stacked(int value);
+ void party_send_layout(int value);
++// Autodiscovery linked this console with |name| or that ended: a LINK line for Party on each change. The channel's own thread
++void party_track_link(bool on, const std::string& name, bool direct);
+ // the stylus mode after the player changed it (OPT key=stylus_mode, by itself); nothing without a channel
+ void party_send_stylus_mode(bool on);
+ void party_close();
+-- 
+2.56.1
+

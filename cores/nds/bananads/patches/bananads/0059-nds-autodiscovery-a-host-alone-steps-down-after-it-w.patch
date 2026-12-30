@@ -1,0 +1,123 @@
+From 2f5c1a6a4156a731c185cce455ec9b6c4b55bcb8 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:06:27 +0000
+Subject: [PATCH 59/62] nds: autodiscovery: a host alone steps down after it
+ was promoted too (PA-EMU-009)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/emu.cpp | 64 +++++++++++++++++++++++++++-----------------
+ bananads/src/emu.h   |  1 +
+ 2 files changed, 40 insertions(+), 25 deletions(-)
+
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index fde5950..186e21d 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1198,7 +1198,7 @@ void Emu::lan_tag_update() {
+     LAN& lan = static_cast<LAN&>(MPInterface::Get());
+     const bool playing = mp_active();
+     lan.SetDiscoveryStatus(playing ? 1 : 0);
+-    lan.SetDiscoveryTag(gamecode_, (auto_on_ ? LAN::DiscoveryFlag_Auto : 0) | (playing ? LAN::DiscoveryFlag_Playing : 0));
++    lan.SetDiscoveryTag(gamecode_, (auto_on_ || auto_promoted_ ? LAN::DiscoveryFlag_Auto : 0) | (playing ? LAN::DiscoveryFlag_Playing : 0));
+ }
+ 
+ // the heard hosts as lan_auto_pick wants them: the tagged ones (an untagged host stays the caller's own
+@@ -1229,6 +1229,37 @@ static std::vector<LanAutoCandidate> lan_auto_candidates(LAN& lan, const char* g
+     return out;
+ }
+ 
++// Two consoles that opened the game at once are both hosts: the one the rule names joins the other. Also after
++// lan_promote, which every Auto host goes through at once (2026-12-27: it wasn't, and the two never met).
++void Emu::lan_auto_step_down() {
++    LAN& lan = static_cast<LAN&>(MPInterface::Get());
++    // never with others in our session; the game in MP mode alone (mp_active with only us) may still
++    // step down: lan_auto_tick only runs on the emulator thread between frames (run_frame's end) or in
++    // service_net with the game paused, under net_mu_, so lan_auto_join's stop + StartClient happen at a
++    // frame boundary and no frame is cut -- the next frame simply runs over the new session
++    if (lan.GetNumPlayers() > 1) { auto_lower_count_ = 0; return; }
++    // the step-down rule (lan_auto_pick): the same answer heard twice in a row, as before
++    const auto cands = lan_auto_candidates(lan, gamecode_, false, &auto_my_ip_);
++    const LanAutoPick pick =
++        lan_auto_pick(auto_my_ip_, lan.GetDiscoveryNonce(), lan.GetNumPlayers(), cands.data(), cands.size());
++    if (pick.index < 0) { auto_lower_count_ = 0; return; }
++    const uint32_t lower = cands[(size_t)pick.index].addr;
++    const uint32_t lower_tick = cands[(size_t)pick.index].last_tick;
++    if (lower != auto_lower_ip_) { auto_lower_ip_ = lower; auto_lower_count_ = 1; auto_lower_tick_ = lower_tick; }
++    else if (lower_tick != auto_lower_tick_) { auto_lower_count_++; auto_lower_tick_ = lower_tick; }
++    if (auto_lower_count_ >= 2) {
++        const char* why = pick.why == LanAutoPickWhy::ByHand ? "by hand"
++                          : pick.why == LanAutoPickWhy::Players ? "with players in it"
++                                                                : "with a lower address";
++        Log(LogLevel::Info, "[wifi] local wireless auto: %s hosts %.4s too, %s: it hosts, we join\n",
++            ipv4(lower).c_str(), gamecode_, why);
++        auto_lower_count_ = 0;
++        auto_on_ = true;  // (a promoted Host is Auto's again: if the join fails it looks for hosts, as any search)
++        auto_promoted_ = false;
++        lan_auto_join(lower, true);
++    }
++}
++
+ void Emu::lan_auto_tick() {
+     if ((!auto_on_ && !auto_promoted_) || !nds_) return;
+     const uint64_t t = now_us();
+@@ -1237,7 +1268,12 @@ void Emu::lan_auto_tick() {
+     if (!auto_on_) {
+         // Auto looks for 2 s and becomes Host or Guest; a game takes longer than that to reach Nintendo WFC, so the
+         // session stayed open for as long as it was online. It ends here, and it is Auto's again.
+-        if (!local_ || !nds_->Wifi.IsPoweredOn() || !wifi_on_wfc(nds_.get()) || mp_active()) return;
++        if (!local_) return;
++        if (!nds_->Wifi.IsPoweredOn() || !wifi_on_wfc(nds_.get()) || mp_active()) {
++            if (auto_phase_ == AutoPhase::Host && MPInterface::GetType() == MPInterface_LAN)
++                lan_auto_step_down();
++            return;
++        }
+         auto_promoted_ = false;
+         auto_on_ = true;
+         auto_wifi_off_frames_ = 0;
+@@ -1340,29 +1376,7 @@ void Emu::lan_auto_tick() {
+                 lan_auto_phase(AutoPhase::Online);
+                 break;
+             }
+-            // never with others in our session; the game in MP mode alone (mp_active with only us) may still
+-            // step down: lan_auto_tick only runs on the emulator thread between frames (run_frame's end) or in
+-            // service_net with the game paused, under net_mu_, so lan_auto_join's stop + StartClient happen at a
+-            // frame boundary and no frame is cut -- the next frame simply runs over the new session
+-            if (lan.GetNumPlayers() > 1) { auto_lower_count_ = 0; break; }
+-            // the step-down rule (lan_auto_pick): the same answer heard twice in a row, as before
+-            const auto cands = lan_auto_candidates(lan, gamecode_, false, &auto_my_ip_);
+-            const LanAutoPick pick =
+-                lan_auto_pick(auto_my_ip_, lan.GetDiscoveryNonce(), lan.GetNumPlayers(), cands.data(), cands.size());
+-            if (pick.index < 0) { auto_lower_count_ = 0; break; }
+-            const uint32_t lower = cands[(size_t)pick.index].addr;
+-            const uint32_t lower_tick = cands[(size_t)pick.index].last_tick;
+-            if (lower != auto_lower_ip_) { auto_lower_ip_ = lower; auto_lower_count_ = 1; auto_lower_tick_ = lower_tick; }
+-            else if (lower_tick != auto_lower_tick_) { auto_lower_count_++; auto_lower_tick_ = lower_tick; }
+-            if (auto_lower_count_ >= 2) {
+-                const char* why = pick.why == LanAutoPickWhy::ByHand ? "by hand"
+-                                  : pick.why == LanAutoPickWhy::Players ? "with players in it"
+-                                                                        : "with a lower address";
+-                Log(LogLevel::Info, "[wifi] local wireless auto: %s hosts %.4s too, %s: it hosts, we join\n",
+-                    ipv4(lower).c_str(), gamecode_, why);
+-                auto_lower_count_ = 0;
+-                lan_auto_join(lower, true);
+-            }
++            lan_auto_step_down();
+             break;
+         }
+         case AutoPhase::Joined:  // (a lost host: lan_refresh)
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index c560902..3ded0d5 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -310,6 +310,7 @@ private:
+     bool lan_start_join(const std::string& addr);
+     // Auto (emulator thread, net_mu_ held)
+     void lan_auto_tick();                             // every 100 ms while Auto is on
++    void lan_auto_step_down();                        // an Auto host alone, and another host of the game heard
+     void auto_read_config();                          // Auto's test knobs (wifi.local_auto_*)
+     void lan_read_test_modes();                       // the tests' Mode row picks (wifi.local_test_mode)
+     bool auto_wifi_on() const;                        // the game's wifi, as Auto sees it
+-- 
+2.56.1
+

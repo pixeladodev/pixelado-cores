@@ -1,0 +1,78 @@
+From a80738a338de2ea6ca5e6e9f0d451f0f291c7fd4 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 14:59:04 +0000
+Subject: [PATCH 64/67] nds: the link notice also goes out once autodiscovery
+ became host or guest (PA-EMU-009)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/emu.cpp            | 5 +++++
+ bananads/src/emu.h              | 1 +
+ bananads/src/frontend_fbdev.cpp | 2 +-
+ bananads/src/frontend_kms.cpp   | 2 +-
+ 4 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 5626602..e46f29a 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1478,6 +1478,10 @@ void Emu::lan_refresh(bool now) {
+         if (l != lan_players_seen_) {
+             lan_players_seen_ = l;
+             Log(LogLevel::Info, "[wifi] local wireless: %zu in the session%s%s\n", players.size(), l.empty() ? "" : ": ", l.c_str());
++            const bool from_auto = auto_on_ || auto_promoted_;
++            for (const LanPlayer& q : players)
++                if (from_auto && !q.me && !q.name.empty())
++                    Log(LogLevel::Info, "[wifi] local wireless auto: linked with %s\n", q.name.c_str());
+         }
+     }
+     std::vector<LanHost> hosts;
+@@ -1518,6 +1522,7 @@ void Emu::lan_refresh(bool now) {
+         std::lock_guard<std::mutex> l(lan_mu_);
+         if (lan_pending_.load(std::memory_order_acquire)) return;  // (a newer request: what it shows stays)
+         lan_st_.players = std::move(players);
++    lan_st_.from_auto = auto_on_ || auto_promoted_;
+         lan_st_.hosts = std::move(hosts);
+     }
+     lobbyctl_sync(*this);  // lan_status() locks lan_mu_; must not be called while this thread holds it
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 702dc98..4e92e86 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -222,6 +222,7 @@ public:
+         bool host_untagged = false;      // Auto, joined: a host that doesn't say its game (desktop melonDS)
+         bool join_only = false;          // Auto: Auto Join (it looks for a host and joins; it never hosts)
+         bool no_net = false;             // no network (Wi-Fi off or not connected): the mode waits for one
++        bool from_auto = false;          // the session is autodiscovery's, also once it became Host or Join (lan_promote)
+         bool on_direct_net = false;      // an address in 10.42.0.0/16 (another app's direct link): no latency warning
+         // Connection is not in this build. These stay false; the page always uses the network the console is on.
+         bool link_avail = false;         // the link script is there (link.script): the page has a Connection row
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 79bdee3..cddc6e2 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -2086,7 +2086,7 @@ struct FbFrontend {
+                     std::string peer;
+                     for (const auto& pl : link.players)
+                         if (!pl.me && peer.empty()) peer = pl.name;
+-                    party_track_link(link.mode == Emu::LanMode::Auto && !peer.empty(), peer, link.on_direct_net);
++                    party_track_link(link.from_auto && !peer.empty(), peer, link.on_direct_net);
+                 }
+             }
+             (void)ready;
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index c65420f..7ce1e11 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -3616,7 +3616,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             std::string peer;
+             for (const auto& pl : link.players)
+                 if (!pl.me && peer.empty()) peer = pl.name;
+-            party_track_link(link.mode == Emu::LanMode::Auto && !peer.empty(), peer, link.on_direct_net);
++            party_track_link(link.from_auto && !peer.empty(), peer, link.on_direct_net);
+         }
+         if (pfd[1].revents & POLLIN) {
+             uint64_t v;
+-- 
+2.56.1
+

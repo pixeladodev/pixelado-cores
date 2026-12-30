@@ -1,0 +1,35 @@
+From f3103ade8545223b7cd322a63d10f1c943799c0c Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:18:16 +0000
+Subject: [PATCH 66/67] nds: a session autodiscovery found goes back to looking
+ when its host leaves, instead of off for the rest of the game
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ bananads/src/emu.cpp | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 5eca5e1..9a5bb11 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1449,7 +1449,15 @@ void Emu::lan_refresh(bool now) {
+     if (host_gone) {  // the host quit, or the network lost it
+         Log(LogLevel::Info, "[wifi] local wireless join:%s: the host is gone\n", addr.c_str());
+         lan_stop();
+-        if (mode == LanMode::Auto) {  // a new host from those still here (or us)
++        if (mode == LanMode::Auto || auto_promoted_) {  // a new host from those still here (or us)
++            // A session Auto found is Auto's again: Off would stay for the rest of the game, and the player who
++            // closed theirs and opened it again would never find this one. A room joined by hand ends (below).
++            if (auto_promoted_) {
++                auto_promoted_ = false;
++                auto_on_ = true;
++                auto_wifi_off_frames_ = 0;
++                lan_conf_set(auto_join_only_ ? "autojoin" : "auto");
++            }
+             if (auto_wifi_on() && net_ok_) lan_auto_listen("The host left; looking again");
+             else lan_auto_phase(AutoPhase::Wait, "The host left");
+         } else {
+-- 
+2.56.1
+

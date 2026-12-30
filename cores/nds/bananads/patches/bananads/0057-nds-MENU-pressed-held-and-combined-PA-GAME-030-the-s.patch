@@ -1,7 +1,7 @@
 From 33bdcd703d9e0c70538cfe2ff429f016b6eabb40 Mon Sep 17 00:00:00 2001
 From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 08:00:57 +0000
-Subject: [PATCH 57/58] nds: MENU pressed, held and combined (PA-GAME-030); the
+Subject: [PATCH 57/62] nds: MENU pressed, held and combined (PA-GAME-030); the
  stylus touches with R1
 
 On fbdev with the stylus mode: a tap opens the menu on the release, a hold does nothing, MENU + START quits, and MENU + any

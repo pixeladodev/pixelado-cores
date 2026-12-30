@@ -29,8 +29,9 @@ OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
 mkdir -p "$OUT/bananads" "$OUT/melonds"
 
 slug() { printf '%s' "$1" | sed -e 's/[^A-Za-z0-9]\{1,\}/-/g' -e 's/^-//' -e 's/-$//' | cut -c1-64 | sed 's/-$//'; }
-# the commit's message without its subject line, verbatim (the description before the first diff)
-desc() { g "$1" cat-file commit "$2" | awk 'BEGIN{s=0} s==2{print; next} s==1{s=2; next} /^$/ && s==0{s=1; next}' | tail -n +2; }
+# the commit's message without its subject line, verbatim (the description before the first diff; a hand-written
+# patch without "diff --git" lines starts at "--- a/", and trees made before this carry it in the message)
+desc() { g "$1" cat-file commit "$2" | awk 'BEGIN{s=0} s==2 && /^(diff --git |--- a\/)/{exit} s==2{print; next} s==1{s=2; next} /^$/ && s==0{s=1; next}' | tail -n +2; }
 
 export_repo() {   # repo, out dir, diff path filter...
     local repo=$1 out=$2; shift 2
