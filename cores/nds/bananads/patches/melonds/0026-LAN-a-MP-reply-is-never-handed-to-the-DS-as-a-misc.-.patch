@@ -1,14 +1,15 @@
-From 52a99e87897e063d872bed6b807f287fea19e0e4 Mon Sep 17 00:00:00 2001
+From 2b5d8ff898e6f4059f87a2cd0bfe91cfa0330c41 Mon Sep 17 00:00:00 2001
 From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 18:10:43 +0000
-Subject: [PATCH] LAN: a MP reply is never handed to the DS as a misc. frame
+Subject: [PATCH 26/26] LAN: a MP reply is never handed to the DS as a misc.
+ frame
 
 ---
  src/net/LAN.cpp | 13 +++++++++++++
  1 file changed, 13 insertions(+)
 
 diff --git a/src/net/LAN.cpp b/src/net/LAN.cpp
-index 08e9057..36c5285 100644
+index 09b8346..9fa6e48 100644
 --- a/src/net/LAN.cpp
 +++ b/src/net/LAN.cpp
 @@ -2312,6 +2312,19 @@ int LAN::RecvPacketGeneric(u8* packet, bool block, u64* timestamp)

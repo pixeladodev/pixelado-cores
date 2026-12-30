@@ -67,6 +67,8 @@ static int g_view_trows;          /* rows from the bottom the shadow's last fram
 static px_canvas g_card;
 static uint32_t *g_null_game;     /* null: the game panel as it would be shown */
 static int g_hud_on, g_hud_fps = -1;   /* Pixelado's HUD (px_video_hud) and the rate it shows */
+static int g_hud_items = PXHUD_ITEM_FPS, g_hud_column;   /* hud.items (1: FPS alone, until Party sends it) and hud.column */
+static int g_hud_cpu = -1, g_hud_gpu = -1, g_hud_bat = -1;   /* hud.cpu/gpu/bat: whole units, -1 unknown */
 static pxtoast_queue *g_toasts;        /* Party's floating notices (px_party_toasts): the channel fills it, the loop and the presenter draw it (own lock) */
 static pxpanel *g_panel;               /* Party's picture for the second panel (px_party_panel): the channel fills it */
 static int g_panel_show;               /* show that picture there instead of the card (px_video_panel_show, under pr_mu) */
@@ -155,17 +157,46 @@ static void clear_rows(uint32_t *dst, int pitch, int y0, int y1)
 
 /* the HUD over the game's picture just drawn; the toasts go over the picture as well, bottom-left, never on the HUD's
  * corner or band (toast.h's geometry). Both blend in cached memory (the shadow, or a grab's buffer) */
-static int hud_over(uint32_t *dst, int pitch, int fbdev, int hud_on, int hud_fps)
+static int hud_over(uint32_t *dst, int pitch, int fbdev, int hud_on, const pxhud_values *v)
 {
-    const pxhud_values v = { "GBA", hud_fps };
     if (hud_on) {
-        if (fbdev) pxhud_draw_corner(dst, pitch, g_W, g_H, &v);
+        if (fbdev) pxhud_draw_corner(dst, pitch, g_W, g_H, v);
         else {
             const pxhud_box video = { g_ox, g_oy, g_ow, g_oh };
-            pxhud_draw_band(dst, pitch, g_W, g_H, video, &v);
+            pxhud_draw_band(dst, pitch, g_W, g_H, video, v);
         }
     }
     return pxtoast_draw(g_toasts, dst, pitch, g_W, g_H);
+}
+
+/* the HUD as the shadow last drew it: when it changes, the band the old HUD covered is cleared first (the game
+ * picture redrawn over it covers the video area, but a chip that shrank or moved leaves its old plate on the black
+ * borders, where nothing redraws it). Only in render_shadow, which only the presenter (or the null loop) calls */
+static struct {
+    int valid, on, fbdev, box_x, box_y, box_w, rows;
+    pxhud_values v;
+} g_hud_prev;
+
+static void clear_rect(uint32_t *dst, int pitch, int x0, int y0, int x1, int y1)
+{
+    int y, x;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_W) x1 = g_W;
+    if (y1 > g_H) y1 = g_H;
+    for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++) dst[(size_t)y * (size_t)pitch + (size_t)x] = 0xFF000000u;
+}
+
+static void hud_snapshot(pxhud_values *v)
+{
+    v->system = "GBA";
+    v->fps_x10 = g_hud_fps;
+    v->items = g_hud_items;
+    v->column = g_hud_column;
+    v->cpu_c = g_hud_cpu;
+    v->gpu_c = g_hud_gpu;
+    v->bat_c = g_hud_bat;
 }
 
 /* the game's picture (src, g_fw wide, packed) into a cached buffer (pitch in pixels): each output row is built once in
@@ -188,12 +219,30 @@ static void draw_game(uint32_t *dst, int pitch, const uint16_t *src)
 
 /* the panel's shadow: the borders are kept black between frames, the stale toast rows are cleared before the next
  * game picture is drawn over them, then the HUD and the toasts blend here (cached memory) */
-static void render_shadow(const uint16_t *src, int hud_on, int hud_fps, int fbdev)
+static void render_shadow(const uint16_t *src, int hud_on, const pxhud_values *hud_v, int fbdev)
 {
+    pxhud_box hud_box;
+    int hud_rows = 0, hud_changed = 0;
     if (!src || !g_view || g_ow > 4096 || g_oh <= 0) return;
+    if (fbdev) { hud_box.x = 0; hud_box.y = 0; hud_box.w = g_W; hud_box.h = g_H; }
+    else { hud_box.x = g_ox; hud_box.y = g_oy; hud_box.w = g_ow; hud_box.h = g_oh; }
+    if (hud_on) hud_rows = pxhud_band_rows(hud_box.w, hud_box.h, hud_v->items, hud_v->column);
+    hud_changed = !g_hud_prev.valid || g_hud_prev.on != hud_on || g_hud_prev.fbdev != fbdev ||
+                  g_hud_prev.box_x != hud_box.x || g_hud_prev.box_y != hud_box.y || g_hud_prev.box_w != hud_box.w ||
+                  g_hud_prev.rows != hud_rows || g_hud_prev.v.fps_x10 != hud_v->fps_x10 ||
+                  g_hud_prev.v.items != hud_v->items || g_hud_prev.v.column != hud_v->column ||
+                  g_hud_prev.v.cpu_c != hud_v->cpu_c || g_hud_prev.v.gpu_c != hud_v->gpu_c || g_hud_prev.v.bat_c != hud_v->bat_c;
     if (g_view_dirty) {
         clear(g_view, g_W, 0xFF000000u);
         g_view_dirty = 0;
+    } else if (hud_changed && g_hud_prev.valid && g_hud_prev.on && g_hud_prev.rows > 0) {
+        clear_rect(g_view, g_W, g_hud_prev.box_x, g_hud_prev.box_y, g_hud_prev.box_x + g_hud_prev.box_w,
+                   g_hud_prev.box_y + g_hud_prev.rows);   /* what the old HUD covered, before the game redraws it */
+        if (g_view_trows > 0) {
+            int y0 = g_H - g_view_trows;
+            if (y0 < 0) y0 = 0;
+            clear_rows(g_view, g_W, y0, g_H);
+        }
     } else if (g_view_trows > 0) {
         int y0 = g_H - g_view_trows;
         if (y0 < 0) y0 = 0;
@@ -201,7 +250,15 @@ static void render_shadow(const uint16_t *src, int hud_on, int hud_fps, int fbde
     }
     g_view_trows = 0;
     draw_game(g_view, g_W, src);
-    g_view_trows = hud_over(g_view, g_W, fbdev, hud_on, hud_fps);
+    g_hud_prev.valid = 1;
+    g_hud_prev.on = hud_on;
+    g_hud_prev.fbdev = fbdev;
+    g_hud_prev.box_x = hud_box.x;
+    g_hud_prev.box_y = hud_box.y;
+    g_hud_prev.box_w = hud_box.w;
+    g_hud_prev.rows = hud_rows;
+    g_hud_prev.v = *hud_v;
+    g_view_trows = hud_over(g_view, g_W, fbdev, hud_on, hud_v);
 }
 
 #if defined(PX_HAVE_KMS) || defined(PX_HAVE_FBDEV)
@@ -220,11 +277,11 @@ static void copy_view(uint32_t *dst, int pitch)
 #endif
 
 /* a fresh cached copy of the panel (a grab): black borders, the game, the HUD and the toasts */
-static void render_fresh(uint32_t *dst, int pitch, const uint16_t *src, int hud_on, int hud_fps, int fbdev)
+static void render_fresh(uint32_t *dst, int pitch, const uint16_t *src, int hud_on, const pxhud_values *hud_v, int fbdev)
 {
     clear(dst, pitch, 0xFF000000u);
     draw_game(dst, pitch, src);
-    hud_over(dst, pitch, fbdev, hud_on, hud_fps);
+    hud_over(dst, pitch, fbdev, hud_on, hud_v);
 }
 
 /* ======================================== fbdev (muOS) ======================================== */
@@ -308,11 +365,11 @@ static int fbdev_open(const px_video_cfg *cfg)
 
 /* the frame, scaled, into the back buffer, then shown with FBIOPAN_DISPLAY (which returns at the panel's vsync). Only
  * the presenter's thread calls it (see below). */
-static void fbdev_present(const uint16_t *src, int hud_on, int hud_fps)
+static void fbdev_present(const uint16_t *src, int hud_on, const pxhud_values *hud_v)
 {
     const int off = fbd.can_pan ? fbd.pan_y : 0;
     uint32_t *dst = (uint32_t *)(void *)(fbd.map + (size_t)off * (size_t)fbd.line);
-    render_shadow(src, hud_on, hud_fps, 1);
+    render_shadow(src, hud_on, hud_v, 1);
     copy_view(dst, fbd.line / 4);
     if (fbd.can_pan) {
         struct fb_var_screeninfo var;
@@ -358,28 +415,28 @@ static void pr_lock_idle(void)
 }
 
 #ifdef PX_HAVE_KMS
-static void kms_present(const uint16_t *src, int hud_on, int hud_fps);
+static void kms_present(const uint16_t *src, int hud_on, const pxhud_values *hud_v);
 static void kms_service(void);
-static void kms_repaint(const uint16_t *src, int hud_on, int hud_fps);
+static void kms_repaint(const uint16_t *src, int hud_on, const pxhud_values *hud_v);
 #endif
 
-static void present_frame(const uint16_t *src, int hud_on, int hud_fps)
+static void present_frame(const uint16_t *src, int hud_on, const pxhud_values *hud_v)
 {
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
-        fbdev_present(src, hud_on, hud_fps);
+        fbdev_present(src, hud_on, hud_v);
         return;
     }
 #endif
 #ifdef PX_HAVE_KMS
     if (g_kms) {
-        kms_present(src, hud_on, hud_fps);
+        kms_present(src, hud_on, hud_v);
         return;
     }
 #endif
     (void)src;
     (void)hud_on;
-    (void)hud_fps;
+    (void)hud_v;
     if (pr.test_ms > 0) {
         struct timespec t = {pr.test_ms / 1000, (long)(pr.test_ms % 1000) * 1000000L};
         nanosleep(&t, NULL);
@@ -402,7 +459,9 @@ static void *pr_run(void *arg)
             const uint16_t *src;
             (void)mode_repaint;
             long long t0 = 0, dt = 0;
-            const int on = g_hud_on, fps = g_hud_fps;
+            const int on = g_hud_on;
+            pxhud_values hv;
+            hud_snapshot(&hv);
             if (pending) {   /* the newest frame: it becomes the one on the panel, its old buffer the handover */
                 uint16_t *t = pr.last;
                 pr.last = pr.slot;
@@ -424,10 +483,10 @@ static void *pr_run(void *arg)
             if (stats_on) t0 = px_now_us();
             if (present) {
 #ifdef PX_HAVE_KMS
-                if (g_kms && mode_repaint) kms_repaint(src, on, fps);
+                if (g_kms && mode_repaint) kms_repaint(src, on, &hv);
                 else
 #endif
-                    present_frame(src, on, fps);
+                    present_frame(src, on, &hv);
             } else {
 #ifdef PX_HAVE_KMS
                 if (g_kms) kms_service();
@@ -594,6 +653,28 @@ void px_video_hud_fps(int fps_x10)
 {
     pr_lock();
     g_hud_fps = fps_x10;
+    pr_unlock();
+}
+/* Party's HUD keys (common/README.md, "Pixelado's HUD"): kept here only, never saved; the presenter reads them
+ * under pr_mu with every present. hud_temp kind: 0 CPU, 1 GPU, 2 battery; value < 0: unknown (no chip) */
+void px_video_hud_items(int items)
+{
+    pr_lock();
+    g_hud_items = items & PXHUD_ITEMS_ALL;
+    pr_unlock();
+}
+void px_video_hud_column(int column)
+{
+    pr_lock();
+    g_hud_column = column != 0;
+    pr_unlock();
+}
+void px_video_hud_temp(int kind, int value)
+{
+    pr_lock();
+    if (kind == 0) g_hud_cpu = value;
+    else if (kind == 1) g_hud_gpu = value;
+    else if (kind == 2) g_hud_bat = value;
     pr_unlock();
 }
 
@@ -818,7 +899,7 @@ static void kms_service(void)
 }
 
 /* the newest frame into a free dumb buffer and a page flip (the presenter's thread only) */
-static void kms_present(const uint16_t *src, int hud_on, int hud_fps)
+static void kms_present(const uint16_t *src, int hud_on, const pxhud_values *hud_v)
 {
     int t;
     k_events(0);
@@ -829,19 +910,19 @@ static void kms_present(const uint16_t *src, int hud_on, int hud_fps)
             if (i != k_front && i != k_pend) { t = i; break; }
     }
     if (t < 0) return;   /* (can't happen with three buffers) */
-    render_shadow(src, hud_on, hud_fps, 0);
+    render_shadow(src, hud_on, hud_v, 0);
     copy_view((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4));
     k_queued = t;
     k_flip_queued();
 }
 
 /* after Party had the screen: our planes and modeset back, the last frame rendered again (the presenter's thread) */
-static void kms_repaint(const uint16_t *src, int hud_on, int hud_fps)
+static void kms_repaint(const uint16_t *src, int hud_on, const pxhud_values *hud_v)
 {
     int t = k_front >= 0 ? k_front : 0;
     k_pend = k_queued = -1;
     planes_clean();
-    render_shadow(src, hud_on, hud_fps, 0);
+    render_shadow(src, hud_on, hud_v, 0);
     copy_view((uint32_t *)(void *)gbuf[t].map, (int)(gbuf[t].pitch / 4));
     if (setcrtc(game_i(), gbuf[t].fb)) px_log("[kms] repaint: the game panel (%s)", strerror(errno));
     k_front = t;
@@ -1024,7 +1105,7 @@ void px_video_frame(const uint16_t *src, int w, int h, int pitch)
         return;
     }
     if (g_ceded) return;   /* (the live menu: the game keeps its frames, Party's menu is on the panels) */
-    render_shadow(g_frame, g_hud_on, g_hud_fps, 0);   /* (g_view is g_null_game on the null backend) */
+    { pxhud_values hv; hud_snapshot(&hv); render_shadow(g_frame, g_hud_on, &hv, 0); }   /* (g_view is g_null_game on the null backend) */
 }
 
 px_canvas *px_video_card(void) { return &g_card; }
@@ -1072,7 +1153,7 @@ int px_video_grab(int panel, uint32_t *dst, int w, int h)
 #ifdef PX_HAVE_FBDEV
     if (g_fbdev) {
         pr_lock_idle();
-        render_fresh(dst, w, g_frame, g_hud_on, g_hud_fps, 1);
+        { pxhud_values hv; hud_snapshot(&hv); render_fresh(dst, w, g_frame, g_hud_on, &hv, 1); }
         pr_unlock();
         return 1;
     }
@@ -1085,11 +1166,11 @@ int px_video_grab(int panel, uint32_t *dst, int w, int h)
 #ifdef PX_HAVE_KMS
         if (g_kms) {
             pr_lock_idle();
-            render_fresh(dst, w, g_frame, g_hud_on, g_hud_fps, 0);
+            { pxhud_values hv; hud_snapshot(&hv); render_fresh(dst, w, g_frame, g_hud_on, &hv, 0); }
             pr_unlock();
         } else
 #endif
-            render_fresh(dst, w, g_frame, g_hud_on, g_hud_fps, 0);
+            { pxhud_values hv; hud_snapshot(&hv); render_fresh(dst, w, g_frame, g_hud_on, &hv, 0); }
     } else
         memcpy(dst, g_card.px, (size_t)w * (size_t)h * 4);
     return 1;

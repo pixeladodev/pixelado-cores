@@ -66,9 +66,12 @@ channel (`common/`). About 3,000 lines of C99.
   frame as found are saved on open and put back on close (MUOS-APPS §7.6). While Party has the screen nothing is
   presented (`drop_master`); `repaint` shows the last frame again. `XDG_RUNTIME_DIR` and `PIPEWIRE_RUNTIME_DIR`
   default to `/run`, where muOS's PipeWire socket lives. Build it with `make -C retro FBDEV=1 MUOS=1 KMS=0`.
-- **HUD:** Pixelado's HUD (the system and frame rate chips, in the brand's baked font) in place of the FPS counter:
-  `--hud`, Party's `OPT key=hud` / `CMD op=set key=hud value=0|1`, kept as `hud=on|off` in the core's settings file.
-  On KMS it is a band across the top of the game picture; on fbdev, the panel's top-right corner.
+- **HUD:** Pixelado's HUD (the frame rate chip and, when Party chooses them, the CPU/GPU/battery chips, in the
+  brand's baked font) in place of the FPS counter: `--hud`, Party's `OPT key=hud` / `CMD op=set key=hud value=0|1`,
+  kept as `hud=on|off` in the core's settings file; the `hud-items` cap and the `hud.items`/`hud.column`/`hud.cpu`/
+  `hud.gpu`/`hud.bat` keys are Party's and are never saved (`common/README.md`). On KMS it is a band across the top of
+  the game picture; on fbdev, the panel's top-right corner. When the band changes size the shadow clears what the
+  old HUD covered.
 - **Toasts:** Party's floating notices (`TOAST_IMG`, `TOAST_CLEAR`) arrive as images, stack up to three and are drawn
   bottom-left over the picture (`common/README.md`).
 - **The second panel (PA-GAME-031):** with two panels (KMS, or null pretending two) the core offers `panel-image`:

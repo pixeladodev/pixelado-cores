@@ -81,6 +81,12 @@ void px_video_panel_show(int on);
  * corner of the panel. The counter card drops its own FPS while it is on. */
 void px_video_hud(int on);
 void px_video_hud_fps(int fps_x10);
+/* Party's HUD items (keys hud.items, hud.column, hud.cpu, hud.gpu, hud.bat; common/README.md): the chosen chips and
+ * layout (items: the PXHUD_ITEM_* bits, column flag) and a temperature (kind 0 CPU, 1 GPU, 2 battery; whole units,
+ * < 0 unknown). Kept only here, never saved; until Party sends them: FPS alone in a row, no temperatures */
+void px_video_hud_items(int items);
+void px_video_hud_column(int column);
+void px_video_hud_temp(int kind, int value);
 int px_video_grab(int panel, uint32_t *dst, int w, int h);
 int px_video_drop_master(void);
 int px_video_take_master(int ms);

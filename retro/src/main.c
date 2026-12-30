@@ -548,6 +548,11 @@ static void h_opt_set(void *c, const char *k, int v)
     else if (!strcmp(k, "brightness")) px_sys_brightness_set(v);
     else if (!strcmp(k, "fps")) g_fps_on = v != 0;
     else if (!strcmp(k, "hud")) hud_apply(v != 0, 1);
+    else if (!strcmp(k, "hud.items")) px_video_hud_items(v);   /* (Party keeps these; the core never saves them) */
+    else if (!strcmp(k, "hud.column")) px_video_hud_column(v);
+    else if (!strcmp(k, "hud.cpu")) px_video_hud_temp(0, v);
+    else if (!strcmp(k, "hud.gpu")) px_video_hud_temp(1, v);
+    else if (!strcmp(k, "hud.bat")) px_video_hud_temp(2, v);
     else if (!strcmp(k, "screen.scale")) scale_apply(v == PX_SCALE_INTEGER || v == PX_SCALE_STRETCH ? v : PX_SCALE_FIT, 1);
 }
 static int h_hud_get(void *c) { (void)c; return g_hud_on; }
@@ -886,6 +891,7 @@ int main(int argc, char **argv)
     }
     if (party_fd && *party_fd) {
         if (px_states_on()) px_party_set_states(1, (int)px_states_version());   /* (HELLO: caps=states, statever) */
+        px_party_set_hud_items(1);   /* (HELLO: caps=hud-items; the HUD draws Party's chosen chips) */
         if (px_party_open(atoi(party_fd), PX_SYS,
                           "pause-own,screen,live-menu,toast-image,ff-sound",
                           g_title, 0, gid)) {

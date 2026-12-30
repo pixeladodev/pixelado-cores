@@ -26,6 +26,7 @@ static int fails;
 /* ---- the core's side: a fake host that records what Party asked for ---- */
 typedef struct {
     int scale_seen, vol, bri, scale, sound, holds_on, holds_off, quits, others_ms, masters_dropped, masters_taken, repaints, idles, held_ms;
+    int hud_items, hud_column, hud_cpu, hud_gpu, hud_bat;
     long long t0;
 } fake;
 
@@ -55,7 +56,7 @@ static int f_others(void *c, char *names, size_t cap)
     return 0;
 }
 static void f_open(void *c, int *v, int *b, int *fps, int *scale) { (void)c; *v = 50; *b = 80; *fps = 0; *scale = 1; }
-static void f_set(void *c, const char *k, int v) { fake *f = c; if (!strcmp(k, "volume")) f->vol = v; if (!strcmp(k, "brightness")) f->bri = v; if (!strcmp(k, "screen.scale")) { f->scale = v; f->scale_seen |= 1 << (v & 7); } }
+static void f_set(void *c, const char *k, int v) { fake *f = c; if (!strcmp(k, "volume")) f->vol = v; if (!strcmp(k, "brightness")) f->bri = v; if (!strcmp(k, "screen.scale")) { f->scale = v; f->scale_seen |= 1 << (v & 7); } if (!strcmp(k, "hud.items")) f->hud_items = v; if (!strcmp(k, "hud.column")) f->hud_column = v; if (!strcmp(k, "hud.cpu")) f->hud_cpu = v; if (!strcmp(k, "hud.gpu")) f->hud_gpu = v; if (!strcmp(k, "hud.bat")) f->hud_bat = v; }
 static int f_tick(void *c, int *v, int *b) { (void)c; (void)v; (void)b; return 0; }
 static void f_close(void *c) { (void)c; }
 static void f_sound(void *c, int id) { ((fake *)c)->sound = id; }
@@ -78,6 +79,7 @@ static int core_child(int fd, int scenario)
     px_party_host h;
     px_party_menu_result r;
     memset(&f, 0, sizeof f);
+    f.hud_items = f.hud_column = f.hud_cpu = f.hud_gpu = f.hud_bat = -99;   /* (nothing received yet) */
     memset(&h, 0, sizeof h);
     h.ctx = &f;
     h.drop_master = f_drop; h.take_master = f_take; h.panel_size = f_size; h.grab = f_grab; h.repaint = f_repaint;
@@ -113,12 +115,15 @@ static int core_child(int fd, int scenario)
     }
     if (scenario == 7) {
         int i;
+        px_party_set_hud_items(1);
         if (!px_party_open(fd, "gba", "pause-own,screen,live-menu", "Link Test", 0, "9c1e22f0")) return 90;
-        for (i = 0; i < 400 && (f.sound != 2 || f.vol != 55 || pxtoast_count(px_party_toasts()) != 2); i++) {
+        for (i = 0; i < 400 && (f.sound != 2 || f.vol != 55 || pxtoast_count(px_party_toasts()) != 2 || f.hud_gpu != 57); i++) {
             if (!px_party_poll(&h)) return 71;
             usleep(2000);
         }
         if (f.sound != 2 || f.vol != 55) return 72;
+        /* the HUD keys arrived through px_party_poll with their full names, the unknown temperature as -1 */
+        if (f.hud_items != 13 || f.hud_column != 1 || f.hud_cpu != -1 || f.hud_gpu != 57 || f.hud_bat != 31) return 76;
         if (pxtoast_count(px_party_toasts()) != 2) return 73;
         /* the TOAST_CLEAR of the script empties the stack */
         for (i = 0; i < 400 && pxtoast_count(px_party_toasts()) != 0; i++) {
@@ -142,6 +147,8 @@ static int core_child(int fd, int scenario)
         if (f.holds_off != 1) return 13;
         if (f.masters_dropped != 1 || f.masters_taken != 1 || f.repaints != 1) return 14;
         if (f.idles < 1) return 15;
+        if (f.hud_items != 9) return 18;   /* CMD op=set key=hud.items through the menu */
+        if (f.hud_cpu != -1) return 19;    /* a negative value, with the dot in the key */
         return 0;
     case 2:   /* Party silent: our own menu */
         return r == PX_PARTY_FALLBACK && f.masters_taken == 1 ? 0 : 20;
@@ -321,6 +328,10 @@ static int run(int scenario)
         CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "screen.scale"), "OK op=set screen.scale 2");
         say(sv[0], "CMD op=set key=screen.scale value=integer");
         CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "screen.scale"), "OK op=set screen.scale");
+        say(sv[0], "CMD op=set key=hud.items value=9");
+        CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "hud.items"), "OK op=set hud.items");
+        say(sv[0], "CMD op=set key=hud.cpu value=-1");
+        CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "hud.cpu"), "OK op=set hud.cpu -1");
         say(sv[0], "SOUND id=select");
         say(sv[0], "PING t=5");
         CHECK(expect(sv[0], "PONG", NULL, &l) && !strcmp(px_line_str(&l, "t", ""), "5"), "PONG");
@@ -460,10 +471,21 @@ static int run_poll(void)
     close(sv[1]);
     printf("scenario 7 (px_party_poll)\n");
     CHECK(expect(sv[0], "HELLO", NULL, &l), "no HELLO");
+    CHECK(strstr(px_line_str(&l, "caps", ""), "hud-items") != NULL, "HELLO caps hud-items");
     say(sv[0], "PING t=4");
     CHECK(expect(sv[0], "PONG", NULL, &l) && !strcmp(px_line_str(&l, "t", ""), "4"), "PONG from px_party_poll");
     say(sv[0], "CMD op=set key=volume value=55");
     CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "volume"), "OK op=set from px_party_poll");
+    say(sv[0], "CMD op=set key=hud.items value=13");
+    CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "hud.items"), "OK hud.items from px_party_poll");
+    say(sv[0], "CMD op=set key=hud.column value=1");
+    CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "hud.column"), "OK hud.column from px_party_poll");
+    say(sv[0], "CMD op=set key=hud.cpu value=-1");
+    CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "hud.cpu"), "OK hud.cpu -1 from px_party_poll");
+    say(sv[0], "CMD op=set key=hud.gpu value=57");
+    CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "hud.gpu"), "OK hud.gpu from px_party_poll");
+    say(sv[0], "CMD op=set key=hud.bat value=31");
+    CHECK(expect(sv[0], "OK", NULL, &l) && !strcmp(px_line_str(&l, "key", ""), "hud.bat"), "OK hud.bat from px_party_poll");
     say(sv[0], "SOUND id=back");
     say_img(sv[0], 1, 40, 12, 4000);
     say_img(sv[0], 2, 40, 12, 6000);

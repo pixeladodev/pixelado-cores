@@ -1,0 +1,468 @@
+From a80402ab001e33af3c9a5f650853eaf612a31d6f Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:05:38 +0000
+Subject: [PATCH] nds: the HUD draws the chips Party chooses (FPS, CPU, GPU,
+ battery), in a row or a column
+
+Party sends hud.items, hud.column and the temperatures (hud.cpu, hud.gpu, hud.bat) over the channel, only to a core that said hud-items in its HELLO; the core keeps none of them and never reads sensors. Until they arrive the HUD is the FPS alone, byte for byte as before. The vendored hud copies are common's, byte for byte. On KMS the overlay plane redraws only when the signature (rate, items, column, temperatures, toasts) moves, as before.
+
+Co-Authored-By: opencode-agent[bot] <opencode-agent[bot]@users.noreply.github.com>
+---
+ bananads/src/frontend_fbdev.cpp  |   7 ++
+ bananads/src/frontend_kms.cpp    |  18 ++++-
+ bananads/src/menu.c              |  24 +++++--
+ bananads/src/menu.h              |   9 +++
+ bananads/src/partyctl.cpp        |   6 +-
+ bananads/src/partyctl.h          |   3 +
+ bananads/src/pixelado/hud.c      | 119 ++++++++++++++++++++++++++++---
+ bananads/src/pixelado/hud.h      |  41 ++++++++---
+ bananads/src/pixelado/hud_font.h |   4 ++
+ 9 files changed, 204 insertions(+), 27 deletions(-)
+
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index a5a731d..da81f3b 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -1709,6 +1709,12 @@ struct FbFrontend {
+                 return;
+             }
+             if (key == "hud") { f->set_hud(v != 0); return; }
++            // Party's HUD items (kept by Party, never saved here): the chosen chips, the layout and the temperatures
++            if (key == "hud.items") { bmenu_hud_items_set(v); return; }
++            if (key == "hud.column") { bmenu_hud_column_set(v); return; }
++            if (key == "hud.cpu") { bmenu_hud_temp(0, v); return; }
++            if (key == "hud.gpu") { bmenu_hud_temp(1, v); return; }
++            if (key == "hud.bat") { bmenu_hud_temp(2, v); return; }
+             if (key == "volume") {
+                 f->vol_pct = std::clamp(v, 0, 100);
+                 Log(LogLevel::Info, "[fbdev] volume %d%% -> mixer %s\n", f->vol_pct,
+@@ -2027,6 +2033,7 @@ struct FbFrontend {
+             if (const char* e = getenv("PIXELADO_FF_SOUND")) ff_sound = e[0] != '0';  // (always, Party or not)
+             if (!pfd.empty()) {
+                 bananads::party_set_toast_image(true);   // (drawn into the framebuffer in every present)
++                bananads::party_set_hud_items(true);   // (drawn into the framebuffer: bmenu_fps_panel)
+                 if (stylus_mode_present) bananads::party_set_stylus_mode(true);
+                 if (emu.states_on()) bananads::party_set_states(true, (int)emu.state_version());
+                 if (stylus_mode_present) bananads::party_set_menu_chords(true);  // (MENU opens on release here)
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 6eeb2eb..3301884 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -652,11 +652,20 @@ struct Display {
+             memcpy(b.map + y * b.pitch, row, w * 4);
+         }
+     }
+-    // a signature of what the overlay shows: the HUD's rate and every active toast's text and tone
++    // a signature of what the overlay shows: the HUD's rate, its chosen items and temperatures, and every active toast
+     unsigned long long overlay_sig(int v) const {
+         unsigned long long h = 1469598103934665603ull;
+         const auto mix = [&](unsigned long long x) { h ^= x; h *= 1099511628211ull; };
+         mix((unsigned long long)(bmenu_hud_on() ? v + 2 : 0));
++        if (bmenu_hud_on()) {   // (the chosen chips and their values: a change redraws the overlay plane, and only then)
++            int cpu = -1, gpu = -1, bat = -1;
++            bmenu_hud_temps(&cpu, &gpu, &bat);
++            mix((unsigned long long)(bmenu_hud_items() + 1));
++            mix((unsigned long long)(bmenu_hud_column() + 1));
++            mix((unsigned long long)(cpu + 2));
++            mix((unsigned long long)(gpu + 2));
++            mix((unsigned long long)(bat + 2));
++        }
+         mix(pxtoast_changes(toasts));   // (the stack's changes: a new toast, an expiry, a clear)
+         return h;
+     }
+@@ -2563,6 +2572,12 @@ struct KmsParty : PartyHost {
+             return;
+         }
+         if (key == "hud") { set_hud(v != 0); return; }
++        // Party's HUD items (kept by Party, never saved here): the chosen chips, the layout and the temperatures
++        if (key == "hud.items") { bmenu_hud_items_set(v); return; }
++        if (key == "hud.column") { bmenu_hud_column_set(v); return; }
++        if (key == "hud.cpu") { bmenu_hud_temp(0, v); return; }
++        if (key == "hud.gpu") { bmenu_hud_temp(1, v); return; }
++        if (key == "hud.bat") { bmenu_hud_temp(2, v); return; }
+         bmenu_ext_set(key.c_str(), v);
+     }
+     // Party's in-game menu: the DS buttons and the stylus as words (CMD op=set key=ds.buttons|ds.stylus), applied at once
+@@ -2847,6 +2862,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             if (pfd.empty() && getenv("PIXELADO_PARTY_FD")) pfd = getenv("PIXELADO_PARTY_FD");
+             if (!pfd.empty()) {
+                 bananads::party_set_toast_image(g_hud_drawable);   // (the toasts need the HUD's plane here: see hud_drawable)
++                bananads::party_set_hud_items(g_hud_drawable);   // (only where the HUD can be drawn: see hud_drawable)
+                 if (emu.states_on()) bananads::party_set_states(true, (int)emu.state_version());
+                 bananads::party_set_ff_sound(true);
+                 const bool ok = party_open(atoi(pfd.c_str()), bmenu_game(), h.resume_on, cfg.str("room.gid", ""));
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index 4e53c3b..57348ba 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -2057,16 +2057,32 @@ static char op_l1[128], op_l2[160], op_badge[600]; static uint32_t op_accent;
+ /* Pixelado's HUD (pixelado/hud.h): the core draws it in place of the FPS counter while the frontend's setting (kms.hud,
+  * Party's HUD row) is on. hud_fps: the frames a second x10 the frontend measures twice a second, -1: none. */
+ static int hud_on, hud_fps = -1;
++static int hud_items = PXHUD_ITEM_FPS, hud_column;   /* hud.items/hud.column from Party (never saved here) */
++static int hud_cpu = -1, hud_gpu = -1, hud_bat = -1;   /* hud.cpu/hud.gpu/hud.bat, -1: unknown */
+ void bmenu_hud(int on) { hud_on = on != 0; }
+ int bmenu_hud_on(void) { return hud_on; }
+ void bmenu_hud_fps(int fps_x10) { hud_fps = fps_x10; }
++void bmenu_hud_items_set(int items) { hud_items = items & PXHUD_ITEMS_ALL; }
++void bmenu_hud_column_set(int column) { hud_column = column != 0; }
++void bmenu_hud_temp(int kind, int value) {
++    if (kind == 0) hud_cpu = value;
++    else if (kind == 1) hud_gpu = value;
++    else if (kind == 2) hud_bat = value;
++}
++int bmenu_hud_items(void) { return hud_items; }
++int bmenu_hud_column(void) { return hud_column; }
++void bmenu_hud_temps(int *cpu, int *gpu, int *bat) { *cpu = hud_cpu; *gpu = hud_gpu; *bat = hud_bat; }
++static pxhud_values hud_values(void) {
++    pxhud_values v = { "NDS", hud_fps, hud_items, hud_column, hud_cpu, hud_gpu, hud_bat };
++    return v;
++}
+ int bmenu_hud_value(void) { return hud_fps < 0 ? -1 : (hud_fps + 5) / 10; }   /* the rate's whole number, -1: a dash */
+-int bmenu_hud_rows(int w, int h) {   /* the top rows the HUD's band takes: its margin and its chip, at the picture's scale */
+-    return pxhud_band_rows(w, h);
++int bmenu_hud_rows(int w, int h) {   /* the top rows the HUD's band takes for the chosen items */
++    return pxhud_band_rows(w, h, hud_items, hud_column);
+ }
+ int bmenu_hud_band(uint32_t *px, int pitch, int w, int h) {   /* the band over a w x h picture (the video area: the panel) */
+     if (!hud_on || !px) return 0;
+-    const pxhud_values v = { "NDS", hud_fps };
++    const pxhud_values v = hud_values();
+     const pxhud_box video = { 0, 0, w, h };
+     pxhud_draw_band(px, pitch, w, h, video, &v);
+     return 1;
+@@ -2284,7 +2300,7 @@ static ovpic OC;
+ static int oc_val = -2, oc_ff = -1, oc_game = -2, oc_w = -1;
+ int bmenu_fps_panel(uint32_t *px, int pitch, int w, int h) {
+     if (hud_on && px) {   /* Pixelado's HUD in the top-right corner, in place of the counter */
+-        const pxhud_values v = { "NDS", hud_fps };
++        const pxhud_values v = hud_values();
+         pxhud_draw_corner(px, pitch, w, h, &v);
+         return 1;
+     }
+diff --git a/bananads/src/menu.h b/bananads/src/menu.h
+index b85c4e9..56a84a3 100644
+--- a/bananads/src/menu.h
++++ b/bananads/src/menu.h
+@@ -154,6 +154,15 @@ void bmenu_fps_game(int fps_x10);
+ void bmenu_hud(int on);
+ int bmenu_hud_on(void);
+ void bmenu_hud_fps(int fps_x10);
++/* Party's HUD items (keys hud.items, hud.column, hud.cpu, hud.gpu, hud.bat; common/README.md): the chosen chips and
++ * layout, and a temperature (kind 0 CPU, 1 GPU, 2 battery; whole units, < 0 unknown). Kept only here, never saved;
++ * until Party sends them: FPS alone in a row, no temperatures */
++void bmenu_hud_items_set(int items);
++void bmenu_hud_column_set(int column);
++void bmenu_hud_temp(int kind, int value);
++int bmenu_hud_items(void);
++int bmenu_hud_column(void);
++void bmenu_hud_temps(int* cpu, int* gpu, int* bat);
+ int bmenu_hud_rows(int w, int h);
+ int bmenu_hud_value(void);   /* the rate's whole number the HUD shows, -1: a dash */
+ int bmenu_hud_band(uint32_t* px, int pitch, int w, int h);
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index e7027c4..fc0a59b 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -47,6 +47,7 @@ bool g_toast_image = false;  // HELLO says toast-image: set by the frontend that
+ bool g_stylus_mode = false;   // HELLO says stylus-mode: set by the frontend that has the mode (party_set_stylus_mode)
+ bool g_menu_chords = false;   // HELLO says menu-chords: set where the MENU chords work (party_set_menu_chords)
+ bool g_ff_sound = false;      // HELLO says ff-sound: Party shows the "Fast-forward sound" row (party_set_ff_sound)
++bool g_hud_items = false;     // HELLO says hud-items: Party sends the HUD's items/column/temperatures (party_set_hud_items)
+ bool g_states = false;        // HELLO says states + statever: set with PIXELADO_STATES_DIR (party_set_states)
+ int g_statever = 0;
+ PartyHost* g_h = nullptr;    // the host of the call in progress (the log and the panel size of what the reader takes)
+@@ -484,9 +485,9 @@ bool party_open(int fd, const std::string& title, int resume, const std::string&
+     g_fdq = pxfdq{};
+     party_toasts_impl();
+     char b[256];
+-    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu%s%s%s%s%s resume=%d", (int)getpid(),
++    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu%s%s%s%s%s%s resume=%d", (int)getpid(),
+              g_toast_image ? ",toast-image" : "", g_stylus_mode ? ",stylus-mode" : "", g_menu_chords ? ",menu-chords" : "",
+-             g_ff_sound ? ",ff-sound" : "", g_states ? ",states" : "", resume);
++             g_ff_sound ? ",ff-sound" : "", g_states ? ",states" : "", g_hud_items ? ",hud-items" : "", resume);
+     if (g_states) {   // (statever rides after resume=%d's field, as its own key=value)
+         char extra[32];
+         snprintf(extra, sizeof extra, " statever=%d", g_statever);
+@@ -695,6 +696,7 @@ void party_set_toast_image(bool on) { g_toast_image = on; }
+ void party_set_stylus_mode(bool on) { g_stylus_mode = on; }
+ void party_set_menu_chords(bool on) { g_menu_chords = on; }
+ void party_set_ff_sound(bool on) { g_ff_sound = on; }
++void party_set_hud_items(bool on) { g_hud_items = on; }
+ void party_set_states(bool on, int statever) {
+     g_states = on;
+     g_statever = statever;
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 4960330..425986d 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -135,5 +135,8 @@ void party_set_states(bool on, int statever);
+ void party_set_menu_chords(bool on);
+ // the frontend can fast forward with its sound or without (HELLO's caps=ff-sound, PA-EMU-028): call before party_open
+ void party_set_ff_sound(bool on);
++// the frontend draws the HUD's extra chips (HELLO's caps=hud-items): Party then sends hud.items, hud.column,
++// hud.cpu, hud.gpu and hud.bat as CMD op=set numbers (through opt_set); call before party_open
++void party_set_hud_items(bool on);
+ 
+ }  // namespace bananads
+diff --git a/bananads/src/pixelado/hud.c b/bananads/src/pixelado/hud.c
+index 63ac897..1a9b782 100644
+--- a/bananads/src/pixelado/hud.c
++++ b/bananads/src/pixelado/hud.c
+@@ -14,6 +14,7 @@
+ #define CHIP_MARGIN 6  /* from the picture's (or the video area's) top-right corner */
+ #define CHIP_RADIUS 4  /* the plate's corner */
+ #define CHIP_BOX_H (PXHUD_FONT_ROWS + 2 * CHIP_PADY)  /* the chip's height at 1x: 21 px */
++#define CHIP_GAP 4     /* between two chips, at 1x */
+ #define MAX_RUN 16     /* codepoints in one run ("100 FPS" and the dashes fit) */
+ 
+ #define C_BACKDROP 0x070B17u  /* night.950 */
+@@ -24,6 +25,7 @@
+ #define C_BAD 0xFF4F6Eu       /* status.bad */
+ 
+ #define CP_DASH 0x2014u       /* the em dash of a missing value */
++#define CP_DEGREE 0x00B0u     /* the degree sign of a temperature */
+ 
+ /* a run of codepoints, as the glyph table has them */
+ typedef struct {
+@@ -33,8 +35,16 @@ typedef struct {
+ 
+ int pxhud_scale(int panel_w) { return panel_w >= 960 ? 2 : 1; }
+ 
+-int pxhud_band_rows(int panel_w, int h) {
+-    const int r = (CHIP_MARGIN + CHIP_BOX_H) * pxhud_scale(panel_w);
++int pxhud_band_rows(int panel_w, int h, int items, int column) {
++    if (h <= 0) return 0;
++    int n = 0;
++    items &= PXHUD_ITEMS_ALL;
++    if (!items) return 0;
++    if (column) {
++        for (int b = 0; b < 4; b++) n += (items >> b) & 1;
++    } else
++        n = 1;
++    const int r = (CHIP_MARGIN + n * CHIP_BOX_H + (n - 1) * CHIP_GAP) * pxhud_scale(panel_w);
+     return r > h ? h : r;
+ }
+ 
+@@ -46,6 +56,20 @@ pxhud_tone pxhud_fps_tone(int fps_x10) {
+     return PXHUD_BAD;
+ }
+ 
++pxhud_tone pxhud_temp_tone(int deg_c) {
++    if (deg_c < 0) return PXHUD_NEUTRAL;
++    if (deg_c >= 80) return PXHUD_BAD;
++    if (deg_c >= 70) return PXHUD_WARN;
++    return PXHUD_NEUTRAL;
++}
++
++pxhud_tone pxhud_bat_tone(int value) {
++    if (value < 0) return PXHUD_NEUTRAL;
++    if (value >= 48) return PXHUD_BAD;
++    if (value >= 42) return PXHUD_WARN;
++    return PXHUD_NEUTRAL;
++}
++
+ static uint32_t tone_ink(pxhud_tone t) {
+     switch (t) {
+         case PXHUD_GOOD: return C_GOOD;
+@@ -75,6 +99,14 @@ static void run_fps(run_t *r, int fps_x10) {
+     for (const char *s = "FPS"; *s; s++) run_push(r, (unsigned char)*s);
+ }
+ 
++/* a temperature's run: "CPU 62°" (label, value, degree sign); only called for a known value */
++static void run_temp(run_t *r, const char *label, int value) {
++    for (const char *s = label; *s; s++) run_push(r, (unsigned char)*s);
++    run_push(r, ' ');
++    run_int(r, value);
++    run_push(r, CP_DEGREE);
++}
++
+ static const pxhud_glyph *glyph_of(uint32_t cp) {
+     for (size_t g = 0; g < sizeof PXHUD_GLYPHS / sizeof PXHUD_GLYPHS[0]; g++)
+         if (PXHUD_GLYPHS[g].cp == cp) return &PXHUD_GLYPHS[g];
+@@ -148,18 +180,83 @@ static void draw_chip(uint32_t *px, int pitch, int w, int h, int x, int y, int c
+     }
+ }
+ 
+-/* the frame rate's chip, right-aligned in the box's top-right corner, CHIP_MARGIN in from its edges. The system's name
+- * (v->system) is not drawn for now: the HUD is the rate alone. */
++/* one chip ready to draw: its run and its ink */
++typedef struct {
++    run_t run;
++    uint32_t ink;
++} chip_t;
++
++/* the chips the values ask for and can show, in drawing order: a column's (FPS, CPU, GPU, BAT) or a row's, left to
++ * right (CPU, GPU, BAT, FPS). The frame rate always (a dash when missing, as before), a temperature only when its
++ * value is known */
++static int build_chips(const pxhud_values *v, chip_t chips[4]) {
++    static const int kinds[2][4] = {
++        { PXHUD_ITEM_CPU, PXHUD_ITEM_GPU, PXHUD_ITEM_BAT, PXHUD_ITEM_FPS },   /* a row, left to right */
++        { PXHUD_ITEM_FPS, PXHUD_ITEM_CPU, PXHUD_ITEM_GPU, PXHUD_ITEM_BAT },   /* a column, top to bottom */
++    };
++    const int items = v->items & PXHUD_ITEMS_ALL;
++    const int *order = kinds[v->column ? 1 : 0];
++    int n = 0;
++    for (int i = 0; i < 4; i++) {
++        const char *label = NULL;
++        int value = -1;
++        pxhud_tone tone = PXHUD_NEUTRAL;
++        if (!(items & order[i])) continue;
++        switch (order[i]) {
++            case PXHUD_ITEM_FPS:
++                chips[n].run.n = 0;
++                run_fps(&chips[n].run, v->fps_x10);
++                chips[n].ink = tone_ink(pxhud_fps_tone(v->fps_x10));
++                n++;
++                break;
++            case PXHUD_ITEM_CPU: label = "CPU"; value = v->cpu_c; tone = pxhud_temp_tone(value); break;
++            case PXHUD_ITEM_GPU: label = "GPU"; value = v->gpu_c; tone = pxhud_temp_tone(value); break;
++            default: label = "BAT"; value = v->bat_c; tone = pxhud_bat_tone(value); break;
++        }
++        if (label) {
++            if (value < 0) continue;   /* an unknown temperature's chip is not drawn */
++            chips[n].run.n = 0;
++            run_temp(&chips[n].run, label, value);
++            chips[n].ink = tone_ink(tone);
++            n++;
++        }
++    }
++    return n;
++}
++
++/* the chosen chips, right-aligned in the box's top-right corner, CHIP_MARGIN in from its edges. A row (column == 0):
++ * CPU GPU BAT FPS left to right, placed from the right (FPS first, where it always was), so a chip that would cross
++ * the left margin is dropped and the ones left of it with it (the CPU is reached last). A column: FPS CPU GPU BAT
++ * from the top, each right-aligned; without the FPS the next chip takes the top, and a chip too wide for the box is
++ * skipped (the ones below it still show). The system's name (v->system) is not drawn. */
+ void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box box, const pxhud_values *v) {
+     if (!px || !v || w <= 0 || h <= 0 || box.w <= 0 || box.h <= 0) return;
+     const int k = pxhud_scale(box.w);
+-    run_t fps;
+-    fps.n = 0;
+-    run_fps(&fps, v->fps_x10);
+-    const int mg = CHIP_MARGIN * k, cw = chip_width(&fps, k);
+-    const int y = box.y + mg, fx = box.x + box.w - mg - cw;
+-    if (fx < box.x + mg) return;   /* too narrow: nothing is drawn */
+-    draw_chip(px, pitch, w, h, fx, y, cw, k, &fps, tone_ink(pxhud_fps_tone(v->fps_x10)));
++    const int mg = CHIP_MARGIN * k, gap = CHIP_GAP * k;
++    chip_t chips[4];
++    const int n = build_chips(v, chips);
++    if (!n) return;
++    if (v->column) {
++        const int ch = CHIP_BOX_H * k;
++        int y = box.y + mg;
++        for (int i = 0; i < n; i++) {
++            const int cw = chip_width(&chips[i].run, k);
++            if (y >= box.y + box.h) break;
++            if (box.x + box.w - mg - cw >= box.x + mg) draw_chip(px, pitch, w, h, box.x + box.w - mg - cw, y, cw, k, &chips[i].run, chips[i].ink);
++            else continue;   /* too wide for this box: skipped, the next chip takes its place below the top */
++            y += ch + gap;
++        }
++    } else {
++        const int y = box.y + mg;
++        int right = box.x + box.w - mg;   /* the next chip's right edge */
++        for (int i = n - 1; i >= 0; i--) {   /* from the right: FPS, BAT, GPU, CPU */
++            const int cw = chip_width(&chips[i].run, k);
++            const int x = right - cw;
++            if (x < box.x + mg) break;   /* does not fit at the left: this chip and the ones left of it are dropped */
++            draw_chip(px, pitch, w, h, x, y, cw, k, &chips[i].run, chips[i].ink);
++            right = x - gap;
++        }
++    }
+ }
+ 
+ void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v) {
+diff --git a/bananads/src/pixelado/hud.h b/bananads/src/pixelado/hud.h
+index 6a16439..6c78e78 100644
+--- a/bananads/src/pixelado/hud.h
++++ b/bananads/src/pixelado/hud.h
+@@ -1,10 +1,12 @@
+ /* pixelado-hud: the Pixelado HUD of the cores, drawn by the core itself on the picture it shows (the screen is the core's
+- * during a game: common/README.md, "The screen handover"). Two chips, as Pixelado Stream's HUD draws its own: the
+- * system's name (NDS, GBA) and the frame rate (60 FPS). Nothing else: no latency, bitrate, quality or temperature.
++ * during a game: common/README.md, "The screen handover"). Chips as Pixelado Stream's HUD draws its own: the frame rate
++ * (60 FPS) and, when Party chooses them, the temperatures only it knows (CPU, GPU, BAT, in whole degrees C).
+  *
+  * The tone is a threshold, never a guess: the frame rate is good from 55 FPS, a warning from 40, bad below (the
+- * rate rounded to a whole number). A missing value is drawn as an em dash: "— FPS" for the rate. For now the HUD is
+- * the rate alone: the system's name is kept in the values but not drawn.
++ * rate rounded to a whole number). A temperature is muted below its warning point (CPU/GPU 70 C, battery 42 C), a
++ * warning from there (GPU/CPU 80 C, battery 48 C is bad). A missing frame rate is drawn as an em dash: "— FPS"; a chip
++ * whose temperature is unknown (-1, or never received) is not drawn at all. The system's name is kept in the values
++ * but not drawn.
+  *
+  * Geometry is in pixels of a 480p panel (1 px per design unit) and doubles on the 1024x768 class (pxhud_scale). The
+  * text is Pixelify Sans Medium baked in hud_font.h, one cell per pixel: no antialiasing, every position an integer. The
+@@ -26,9 +28,21 @@
+ extern "C" {
+ #endif
+ 
++/* which chips are shown (pxhud_values.items): Party sends them as hud.items; until that arrives, 1 (FPS alone) */
++#define PXHUD_ITEM_FPS 1
++#define PXHUD_ITEM_CPU 2
++#define PXHUD_ITEM_GPU 4
++#define PXHUD_ITEM_BAT 8
++#define PXHUD_ITEMS_ALL (PXHUD_ITEM_FPS | PXHUD_ITEM_CPU | PXHUD_ITEM_GPU | PXHUD_ITEM_BAT)
++
+ typedef struct {
+     const char *system;   /* "NDS", "GBA": the letters the baked font has; NULL or other text: a missing value */
+     int fps_x10;          /* the frames a second, x10 (the emulated rate); < 0: a missing value */
++    int items;            /* the PXHUD_ITEM_* bits chosen (Party's hud.items; only the low four bits are read) */
++    int column;           /* 0: a row (CPU GPU BAT FPS, right-aligned); 1: a column (FPS CPU GPU BAT, from the top) */
++    int cpu_c;            /* CPU temperature, whole degrees C; < 0: unknown, its chip is not drawn */
++    int gpu_c;            /* GPU temperature, whole degrees C; < 0: unknown, its chip is not drawn */
++    int bat_c;            /* battery, whole units as Party sends it (hud.bat); < 0: unknown, its chip is not drawn */
+ } pxhud_values;
+ 
+ typedef struct {
+@@ -45,17 +59,26 @@ typedef enum {
+ /* the module size in pixels for a panel of w pixels wide: 1 on the 480p class (640, 720), 2 on the 1024 one */
+ int pxhud_scale(int panel_w);
+ 
+-/* the rows from the top of a w x h picture that the HUD's band takes (its margin and its chip), at the picture's scale */
+-int pxhud_band_rows(int panel_w, int h);
++/* the rows from the top of a w x h picture that the HUD's band takes for the chosen items (its margin, its chips and
++ * the gaps between them), at the picture's scale. A row takes one chip's height; a column, one per chosen item. 0 when
++ * no item is chosen or the picture has no rows */
++int pxhud_band_rows(int panel_w, int h, int items, int column);
+ 
+ /* the tone of a frame rate (x10): PXHUD_NEUTRAL when it is missing */
+ pxhud_tone pxhud_fps_tone(int fps_x10);
+ 
+-/* the rate's chip in the top-right corner of a whole picture: a single screen (muOS RG34XXSP, 720x480) or a panel */
++/* the tone of a CPU/GPU temperature (whole degrees C): muted below 70, a warning from 70, bad from 80;
++ * PXHUD_NEUTRAL when unknown (< 0) */
++pxhud_tone pxhud_temp_tone(int deg_c);
++
++/* the tone of the battery value: muted below 42, a warning from 42, bad from 48; PXHUD_NEUTRAL when unknown (< 0) */
++pxhud_tone pxhud_bat_tone(int value);
++
++/* the chosen chips in the top-right corner of a whole picture: a single screen (muOS RG34XXSP, 720x480) or a panel */
+ void pxhud_draw_corner(uint32_t *px, int pitch, int w, int h, const pxhud_values *v);
+ 
+-/* the rate's chip in the top-right corner of a box inside the picture (the video area of a dual screen's panel); clipped
+- * to the picture. The box is in the picture's pixels. */
++/* the chosen chips in the top-right corner of a box inside the picture (the video area of a dual screen's panel); clipped
++ * to the picture. The box is in the picture's pixels. Chips are 4 px apart at 1x (CHIP_GAP scaled) */
+ void pxhud_draw_band(uint32_t *px, int pitch, int w, int h, pxhud_box box, const pxhud_values *v);
+ 
+ #ifdef __cplusplus
+diff --git a/bananads/src/pixelado/hud_font.h b/bananads/src/pixelado/hud_font.h
+index f8a93f1..408d729 100644
+--- a/bananads/src/pixelado/hud_font.h
++++ b/bananads/src/pixelado/hud_font.h
+@@ -33,6 +33,10 @@ static const pxhud_glyph PXHUD_GLYPHS[] = {
+     { 0x0041u, 12, { 0x000C0u, 0x000E0u, 0x003B0u, 0x003B8u, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x007FCu, 0x007FCu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu } },   /* A */
+     { 0x0020u, 4, { 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* space */
+     { 0x2014u, 10, { 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x003FCu, 0x003FCu, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* em dash */
++    { 0x0043u, 12, { 0x003F0u, 0x003F0u, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0000Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x003F0u, 0x003F0u } },   /* C */
++    { 0x0055u, 12, { 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x0060Cu, 0x003F0u, 0x003F0u } },   /* U */
++    { 0x0054u, 12, { 0x003F0u, 0x003F0u, 0x006ECu, 0x006CCu, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u, 0x000C0u } },   /* T */
++    { 0x00B0u, 6, { 0x00000u, 0x0003Cu, 0x00024u, 0x00024u, 0x0001Cu, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u, 0x00000u } },   /* � */
+ };
+ 
+ #endif /* PXHUD_FONT_H */
+-- 
+2.56.1
+

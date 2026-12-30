@@ -74,6 +74,11 @@ typedef struct px_party_host {
  * PIXELADO_STATES_DIR): call before px_party_open */
 void px_party_set_states(int on, int statever);
 
+/* the frontend says whether it draws the HUD's extra chips (HELLO caps=hud-items): Party then sends the HUD keys
+ * (hud.items, hud.column, hud.cpu, hud.gpu, hud.bat) as CMD op=set through opt_set, right after the HELLO and
+ * whenever they change; the core keeps none of them. Call before px_party_open */
+void px_party_set_hud_items(int on);
+
 /* the second panel Party draws (PA-GAME-031): the frontend says whether it has one to show (a KMS core with two
  * panels; never fbdev/muOS or one panel) and its size in pixels: call before px_party_open, and again when the
  * size changes. HELLO then carries caps=panel-image and a PANEL w= h= line follows it (again when the size

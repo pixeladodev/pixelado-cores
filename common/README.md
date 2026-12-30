@@ -167,10 +167,34 @@ the core's own business (`retro/src/autolink.c`); the DS core's is its LAN sessi
 
 ## Pixelado's HUD
 
-`pxhud_*` draws the system chip and the frame rate chip in the brand's baked font (`src/hud_font.h`): across the top of
-the game picture on KMS (`pxhud_draw_band`), or in the panel's top-right corner on fbdev (`pxhud_draw_corner`). The
-cores send `OPT key=hud type=bool` and accept `CMD op=set key=hud value=0|1`; the choice is saved as `hud=on|off` in
-the core's settings file. It replaces the old FPS counter while it is on.
+`pxhud_*` draws the frame rate chip and, when chosen, the CPU, GPU and battery chips in the brand's baked font
+(`src/hud_font.h`): across the top of the game picture on KMS (`pxhud_draw_band`), or in the panel's top-right corner
+on fbdev (`pxhud_draw_corner`). The cores send `OPT key=hud type=bool` and accept `CMD op=set key=hud value=0|1`; the
+choice is saved as `hud=on|off` in the core's settings file. It replaces the old FPS counter while it is on.
+
+A core that can draw the extra chips adds `hud-items` to its HELLO's `caps=` (with `px_party_set_hud_items(1)` in the
+retro cores, `party_set_hud_items` in the DS core). Party then sends these `CMD op=set key=<k> value=<int>` lines —
+only to a core that said so, right after the HELLO and whenever they change, through the same `opt_set` as every other
+setting, dots in the key and negative values included:
+
+| Key | Value | What |
+|---|---|---|
+| `hud.items` | bits: 1 FPS, 2 CPU, 4 GPU, 8 battery | which chips are shown; until it arrives, `1` (FPS alone, the HUD of before) |
+| `hud.column` | 0\|1 | 0 a row, 1 a column; until it arrives, 0 |
+| `hud.cpu`, `hud.gpu`, `hud.bat` | whole units (degrees C), or `-1` unknown | sent every 2 s by Party, only when they change, and only while the HUD is on and that item is chosen |
+
+The core never reads sensors and never saves any of these keys: Party keeps them and sends `hud.items` and
+`hud.column` right after the HELLO. A chip whose value is unknown (`-1`, or never received) is not drawn — except the
+frame rate, which keeps its "— FPS" dash, so `hud.items=1` is the picture of before, byte for byte.
+
+Drawing (`pxhud_draw_band` / `pxhud_draw_corner`, chips as before: plate, 13 px font, 4 px apart at 1x): a row, right
+aligned, left to right CPU GPU BAT FPS (the FPS stays where it always was; a chip that does not fit at the left is
+dropped, the CPU reached last, fitting from the right: FPS, BAT, GPU, CPU). A column, right aligned, from the top:
+FPS CPU GPU BAT; without the FPS the next chip takes the top. Text: `CPU 62°`, `GPU 57°`, `BAT 31°`, `60 FPS`. Ink of a
+temperature: CPU and GPU muted below 70, a warning from 70, bad from 80; the battery muted below 42, a warning from
+42, bad from 48 (`pxhud_temp_tone`, `pxhud_bat_tone`). `pxhud_band_rows(panel_w, h, items, column)` tells the rows the
+chosen items need (a row: one chip; a column: one per item, with the gaps), which the callers use to size the overlay
+plane or the dirty band.
 
 ## `--link-query`: the link mode of a game code
 

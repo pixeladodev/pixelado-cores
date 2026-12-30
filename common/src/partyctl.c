@@ -48,6 +48,7 @@ static char g_linkst_state[16];                       /* the LINKST last sent ("
 static int g_linkst_players = -1;
 static int g_states;      /* HELLO says states + statever: set with PIXELADO_STATES_DIR (px_party_set_states) */
 static int g_statever;
+static int g_hud_items;   /* HELLO says hud-items: Party sends hud.items/hud.column/hud.cpu/hud.gpu/hud.bat (opt_set) */
 static int g_mfd = -1;          /* the frame's memfd, sent with the first release and again when its size changes */
 static size_t g_msize;
 static uint8_t *g_map;
@@ -409,9 +410,9 @@ int px_party_open(int fd, const char *engine, const char *caps, const char *titl
     memset(&g_fdq, 0, sizeof g_fdq);
     px_line_esc(t, sizeof t, title ? title : "");
     px_line_esc(g, sizeof g, gid ? gid : "");
-    snprintf(b, sizeof b, "HELLO role=engine engine=%s proto=1 pid=%d caps=%s%s%s resume=%d%s%s title=%s", engine,
-             (int)getpid(), caps, g_states ? ",states" : "", g_panel_on ? ",panel-image" : "", resume,
-             g[0] ? " gid=" : "", g, t);
+    snprintf(b, sizeof b, "HELLO role=engine engine=%s proto=1 pid=%d caps=%s%s%s%s resume=%d%s%s title=%s", engine,
+             (int)getpid(), caps, g_states ? ",states" : "", g_panel_on ? ",panel-image" : "",
+             g_hud_items ? ",hud-items" : "", resume, g[0] ? " gid=" : "", g, t);
     if (g_states) {
         char extra[32];
         snprintf(extra, sizeof extra, " statever=%d", g_statever);
@@ -468,6 +469,8 @@ void px_party_set_states(int on, int statever)
     g_states = on;
     g_statever = statever;
 }
+
+void px_party_set_hud_items(int on) { g_hud_items = on != 0; }
 
 int px_party_up(void)
 {

@@ -1,7 +1,7 @@
-From 0009d8b6cecf3f0234587c887a9409453ef13496 Mon Sep 17 00:00:00 2001
+From bf912b88b8273a4e6fc5cc0b7bbc8a14b53fecac Mon Sep 17 00:00:00 2001
 From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 09:11:26 +0000
-Subject: [PATCH] LAN: a black box of the last MP exchanges
+Subject: [PATCH 25/26] LAN: a black box of the last MP exchanges
 
 A fixed-size ring (16384 events, no allocation or locking on the emulation thread) records every MP exchange a console takes part in: CMD sent/resent, replies accepted/stale/blank in RecvReplies, replies destroyed by the 16 ms queue rule or the cleanup, the RecvReplies exit, presentation in MPClientReplyRX, StartRX over a reception in progress, FinishRX delivered or dropped (reason = line), RX buffer full, ACK sent with cmdcount/clientfail; on a client: CMD new/repeated/duplicated, early/normal/default/blank/repeated replies, SendMPReply before the slot move, erep Late mismatches, ACK received/dup/stale, StartRX busy, reply-slot writes and clears. Each event carries the 802.11 sequence number, the CMD timestamp, a CRC32 of the frame body and its first 32 bytes, so an exchange can be followed across consoles.
 
@@ -211,7 +211,7 @@ index 83ccf34..1579eeb 100644
          val = 0; // checkme (write-only port)
          break;
 diff --git a/src/net/LAN.cpp b/src/net/LAN.cpp
-index e5c31c5..08e9057 100644
+index e5c31c5..09b8346 100644
 --- a/src/net/LAN.cpp
 +++ b/src/net/LAN.cpp
 @@ -47,6 +47,12 @@
@@ -246,7 +246,7 @@ index e5c31c5..08e9057 100644
 +    if (v < 0)
 +    {
 +        const char* e = getenv("BANANADS_BLACKBOX");
-+        v = (e && e[0] == '0' && !e[1]) ? 0 : 1;
++        v = (e && e[0] == '1' && !e[1]) ? 1 : 0;   // off unless asked for
 +    }
 +    return v != 0;
 +}
@@ -771,7 +771,7 @@ index ec1d594..eafa83e 100644
  {
 diff --git a/src/net/MPBlackbox.h b/src/net/MPBlackbox.h
 new file mode 100644
-index 0000000..6ce20e8
+index 0000000..bf835aa
 --- /dev/null
 +++ b/src/net/MPBlackbox.h
 @@ -0,0 +1,70 @@
@@ -803,7 +803,7 @@ index 0000000..6ce20e8
 +// for 10 s (the freeze signature: a reply one side believes delivered never reaches the
 +// other's game). Everything runs on the emulation thread (ENet is only serviced there), so
 +// recording takes no lock; the dump is copied out and written on a helper thread.
-+// BANANADS_BLACKBOX=0 turns it off; BANANADS_BLACKBOX_DIR overrides the dump directory
++// Off by default; BANANADS_BLACKBOX=1 turns it on; BANANADS_BLACKBOX_DIR overrides the dump directory
 +// (default: the log file's directory when it can be found, else BANANADS_DATA, else ".").
 +namespace melonDS { namespace mpbb
 +{

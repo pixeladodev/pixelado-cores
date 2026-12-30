@@ -26,7 +26,7 @@
 /* the characters the HUD paints: digits, F P S (FPS), N D S (NDS), G B A (GBA), the em dash for a missing value,
  * and the space */
 static const long CODES[] = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'F', 'P', 'S', 'N', 'D', 'G', 'B', 'A',
-                             ' ', 0x2014};
+                             ' ', 0x2014, 'C', 'U', 'T', 0x00B0};
 #define NCODES ((int)(sizeof CODES / sizeof CODES[0]))
 
 static FT_Outline *outline;
