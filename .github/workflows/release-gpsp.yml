@@ -47,6 +47,11 @@ jobs:
           recompiler) on this repository's own libretro frontend (\`retro/\`), with the link cable and the wireless
           adapter played over the network, the room's pause and the screen handed to Party.
 
+          What changed since 0.1.0: any GBA game can be tried in a room over the real-time
+          link cable (based on Ninoh-FOX's cable from gpSP PR 292), with the guest ahead
+          by default so both consoles run at full speed; every frame is presented;
+          fast-forward keeps its sound at its own pitch, or mutes it.
+
           Licence: **GPL-3.0-or-later** (gpSP is GPL-2.0-or-later, combined here under the GPL v3). Source:
           <https://github.com/pixeladodev/pixelado-cores/tree/$tag> (\`cores/gba/gpsp/\`, \`retro/\` and \`common/\`);
           the zip carries \`LICENSE\`, \`NOTICE\` and \`SOURCE\`, and the credits are also in \`NOTICE\` at the

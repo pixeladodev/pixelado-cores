@@ -47,6 +47,12 @@ jobs:
           on **melonDS**, with local wireless play over the network, DS Download Play, the room's pause and the
           screen handed to Party for its menu.
 
+          What changed since 0.1.0: the HUD shows the chips Pixelado Party chooses (FPS,
+          CPU, GPU and battery temperatures) in a row or a column; a repeated multiplayer
+          reply reaches the game once, so rooms no longer freeze or drop to half speed;
+          autodiscovery finds the other console when both host; fast-forward keeps its
+          sound at its own pitch, or mutes it.
+
           Licence: **GPL-3.0-or-later**. Source: <https://github.com/pixeladodev/pixelado-cores/tree/$tag/$core>
           (the shared code is in \`common/\`); the zip carries \`LICENSE\`, \`NOTICE\` and \`SOURCE\`, and the
           credits are also in \`NOTICE\` at the repository root.
