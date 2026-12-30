@@ -4,6 +4,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include "ffsound.h"
 #include "px.h"
 #include "pixelado/line.h"
 #include "pixelado/partyctl.h"
@@ -112,6 +113,11 @@ static int g_audio_linked;   /* the link session owns the pace and the audio rat
 static int g_ff_on;  /* fast-forward: two core runs a loop, the last one's picture, the sound halved */
 static int16_t *g_ffbuf;
 static size_t g_ffcap, g_ffn;
+/* "Fast-forward sound" (PA-EMU-028): on, the two runs' sound keeps its pitch (ffsound.c); off, silence with a short
+ * fade. The mode of the last buffer written: 0 normal, 1 shortened, 2 muted */
+static int g_ff_sound = 1, g_ff_mode;
+static int16_t *g_ffout;
+static size_t g_ffoutcap;
 static const char *const FF_NAMES[] = {"none", "l2", "r2", "l3", "r3"};
 
 /* an active session for the link rules (live menu, no fast-forward): in a room, its host/guest link up; in
@@ -141,23 +147,62 @@ static void ff_set(int on)
  * (grown when it must, never per frame) */
 static void ff_add(const int16_t *s, size_t n)
 {
-    const size_t out = (n + 1) / 2;
-    size_t i;
-    if (g_ffn + out > g_ffcap) {
+    if (g_ffn + n > g_ffcap) {
         size_t cap = g_ffcap ? g_ffcap : 4096;
         int16_t *b;
-        while (cap < g_ffn + out) cap *= 2;
+        while (cap < g_ffn + n) cap *= 2;
         b = realloc(g_ffbuf, cap * 2 * sizeof *b);
         if (!b) return;
         g_ffbuf = b;
         g_ffcap = cap;
     }
-    for (i = 0; i < n; i += 2) {
-        const size_t j = i + 1 < n ? i + 1 : i;
-        int16_t *o = g_ffbuf + 2 * g_ffn++;
-        o[0] = (int16_t)((s[2 * i] + s[2 * j]) / 2);
-        o[1] = (int16_t)((s[2 * i + 1] + s[2 * j + 1]) / 2);
+    memcpy(g_ffbuf + 2 * g_ffn, s, n * 2 * sizeof *s);
+    g_ffn += n;
+}
+
+/* a 256-frame ramp over the start of |s|, up (from silence) or down (to silence, the rest zeros) */
+static void ff_ramp(int16_t *s, size_t n, int up)
+{
+    size_t i;
+    for (i = 0; i < n; i++) {
+        float g = i < 256 ? (float)i / 256.0f : 1.0f;
+        if (!up) g = 1.0f - g;
+        s[2 * i] = (int16_t)(s[2 * i] * g);
+        s[2 * i + 1] = (int16_t)(s[2 * i + 1] * g);
     }
+}
+
+/* what to write this loop: |s| holds one core run's sound, or two one after the other when |mode| is not 0 */
+static const int16_t *ff_output(const int16_t *s, size_t *n, int mode)
+{
+    size_t half = *n / 2, i;
+    if (mode == 0 && g_ff_mode == 0) return s;
+    if (*n > g_ffoutcap) {
+        int16_t *b = realloc(g_ffout, *n * 2 * sizeof *b);
+        if (!b) return s;
+        g_ffout = b;
+        g_ffoutcap = *n;
+    }
+    if (mode == 0) {
+        memcpy(g_ffout, s, *n * 2 * sizeof *s);
+        if (g_ff_mode == 1) px_ffs_leave(g_ffout, *n);
+        else ff_ramp(g_ffout, *n, 1);
+    } else if (mode == 1) {
+        if (g_ff_mode != 1) px_ffs_reset();
+        *n = px_ffs_process(s, *n, g_ffout, g_ffoutcap);
+        if (g_ff_mode == 2) ff_ramp(g_ffout, *n, 1);
+    } else {
+        if (g_ff_mode == 0) {  /* what was coming, faded out */
+            for (i = 0; i < half; i++) g_ffout[2 * i] = s[2 * i], g_ffout[2 * i + 1] = s[2 * i + 1];
+            ff_ramp(g_ffout, half, 0);
+        } else {
+            memset(g_ffout, 0, half * 2 * sizeof *g_ffout);
+            if (g_ff_mode == 1) px_ffs_leave(g_ffout, half);
+        }
+        *n = half;
+    }
+    g_ff_mode = mode;
+    return g_ffout;
 }
 
 static void on_signal(int s) { (void)s; g_stop = 1; }
@@ -390,6 +435,7 @@ static void h_opt_set(void *c, const char *k, int v)
             px_log("[ff] button %s", FF_NAMES[v]);
         }
     }
+    else if (!strcmp(k, "ff.sound")) g_ff_sound = v != 0;
     else if (!strcmp(k, "brightness")) px_sys_brightness_set(v);
     else if (!strcmp(k, "fps")) g_fps_on = v != 0;
     else if (!strcmp(k, "hud")) hud_apply(v != 0, 1);
@@ -563,6 +609,7 @@ int main(int argc, char **argv)
             if (!strcmp(ffb, FF_NAMES[b])) break;
         px_input_ff_button(ffb && b <= PX_FF_R3 ? b : PX_FF_R2);
     }
+    if (getenv("PIXELADO_FF_SOUND")) g_ff_sound = atoi(getenv("PIXELADO_FF_SOUND")) != 0;
     /* the build's own option defaults first, the command line's over them */
     snprintf(defopts, sizeof defopts, "%s", PX_DEFAULT_OPTIONS);
     {
@@ -724,7 +771,9 @@ int main(int argc, char **argv)
     }
     if (party_fd && *party_fd) {
         if (px_states_on()) px_party_set_states(1, (int)px_states_version());   /* (HELLO: caps=states, statever) */
-        if (px_party_open(atoi(party_fd), PX_SYS, "pause-own,screen,live-menu,toast-image", g_title, 0, gid)) {
+        if (px_party_open(atoi(party_fd), PX_SYS,
+                          "pause-own,screen,live-menu,toast-image,ff-sound",
+                          g_title, 0, gid)) {
             int pw = 0, ph = 0;
             px_log("[party] on Party's channel (fd %s)", party_fd);
             if (px_video_second_panel(&pw, &ph)) {
@@ -907,6 +956,7 @@ int main(int argc, char **argv)
                         if (g_st.on) st_add(&g_st.loop_sum, &g_st.loop_max, px_now_us() - tv);
                     }
                 }
+                if (s && n) s = ff_output(s, &n, runs == 2 ? (g_ff_sound ? 1 : 2) : 0);
                 if (s && n) {
                     px_audio_write(s, n);
                     g_st.samples += n;
@@ -1005,5 +1055,6 @@ int main(int argc, char **argv)
     px_input_close();
     px_video_close();
     free(g_ffbuf);
+    free(g_ffout);
     return rc;
 }

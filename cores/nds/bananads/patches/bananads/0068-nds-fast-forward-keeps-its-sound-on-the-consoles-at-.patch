@@ -1,0 +1,981 @@
+From 6aba18f7b9a8c45aa2fdc789e73994a959279b38 Mon Sep 17 00:00:00 2001
+From: Pixelado Dev <350114043+pixeladodev@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:19:50 +0000
+Subject: [PATCH] nds: fast forward keeps its sound on the consoles, at its own
+ pitch, or mutes it
+
+Co-Authored-By: opencode-agent[bot] <opencode-agent[bot]@users.noreply.github.com>
+---
+ bananads/CMakeLists.txt              |   5 +
+ bananads/src/alsa.cpp                | 105 ++++----
+ bananads/src/fast_forward.h          | 182 ++++++++++++++
+ bananads/src/frontend.h              |   6 +-
+ bananads/src/frontend_fbdev.cpp      |  27 ++-
+ bananads/src/frontend_kms.cpp        |  24 +-
+ bananads/src/partyctl.cpp            |   8 +-
+ bananads/src/partyctl.h              |   2 +
+ bananads/tests/fast_forward_test.cpp | 349 +++++++++++++++++++++++++++
+ 9 files changed, 658 insertions(+), 50 deletions(-)
+ create mode 100644 bananads/src/fast_forward.h
+ create mode 100644 bananads/tests/fast_forward_test.cpp
+
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index f6275f8..20c7b5a 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -380,6 +380,11 @@ add_executable(bananads-stretch-test tests/stretch_test.cpp src/stretch.cpp)
+ target_include_directories(bananads-stretch-test PRIVATE src)
+ add_test(NAME stretch COMMAND bananads-stretch-test)
+ 
++# Fast forward's sound against a simulated SPU (tests/fast_forward_test.cpp, PA-EMU-028; header only)
++add_executable(bananads-fast-forward-test tests/fast_forward_test.cpp src/stretch.cpp)
++target_include_directories(bananads-fast-forward-test PRIVATE src)
++add_test(NAME fast-forward COMMAND bananads-fast-forward-test)
++
+ # kms.pace_phase's arithmetic (src/pacephase.h): where the emulator's frames start in the refresh.
+ add_executable(bananads-pacephase-test tests/pacephase_test.cpp)
+ target_include_directories(bananads-pacephase-test PRIVATE src)
+diff --git a/bananads/src/alsa.cpp b/bananads/src/alsa.cpp
+index c310ef8..f46dbcc 100644
+--- a/bananads/src/alsa.cpp
++++ b/bananads/src/alsa.cpp
+@@ -18,6 +18,7 @@
+ #include <vector>
+ 
+ #include "Platform.h"
++#include "fast_forward.h"
+ #include "frontend.h"
+ #include "stretch.h"
+ 
+@@ -32,7 +33,8 @@ std::atomic<int> g_audio_backlog{0}, g_audio_tempo{1000};
+ struct Alsa {
+     Emu* emu;
+     std::atomic<bool> run{true};
+-    std::atomic<bool> mute{false};  // alsa_mute: the game's sound faded to silence (the menu's sounds still play)
++    // alsa_set_fast's speed and sound in one atomic (speed | sound<<8: set from two threads, read as one value)
++    std::atomic<int> ff_state{0x100};  // (0 off; the sound bit set: PA-EMU-028)
+     std::atomic<float> duck{1.f};   // alsa_duck: the game's sound lowered to this (the menu over a running game)
+     std::thread out, in;
+     std::string out_dev, in_dev;
+@@ -135,8 +137,8 @@ static void out_thread(Alsa* a) {
+     // frames' pulls, which takes out the frame-by-frame sawtooth) and stretches the sound to keep it at the target:
+     // a skew below 1 makes more output samples per emulated one (the sound slows and lowers with the game, smoothly).
+     // Proportional for short dips, integral for a game that runs slow for a while, and a slew limit so it glides.
+-    // It holds still while nothing comes (the menu, a load) and while muted (fast-forward). Only the sound changes,
+-    // the emulation never sees it.
++    // It holds still while nothing comes (the menu, a load) and while fast-forwarding (FastForward, below). Only
++    // the sound changes, the emulation never sees it.
+     // Off, all of that is the resampler's and the pitch follows the speed (and the frame-by-frame jitter: a heavy
+     // frame moved it by several percent). With audio.stretch (on) there are two calmer loops instead:
+     //  - the resampler's rate, within +-0.5% (inaudible), slowly holds the backlog at its target: the drift between
+@@ -151,10 +153,17 @@ static void out_thread(Alsa* a) {
+     int64_t win_us = 0;
+     long win_made = 0;
+     int win_spu = 0;
+-    bool was_muted = false, refill = false;  // (refill: fast-forward's queue dropped, silent until primed again)
++    bool refill = false;  // (fast-forward left the queue dropped: silent until primed again, then faded in)
+     bool primed = false;  // the buffer filled to its target once since the sound started (or came back from a pause)
+     bool ever_primed = false;
+     Stretch st;
++    FastForward ff;  // fast-forward's sound (PA-EMU-028, src/fast_forward.h): play, fast-with-sound (the stretch at
++                     // the game's speed), or mute; the servo learns nothing while it is busy
++    struct EmuSource {  // FastForward's Source: what the SPU made since the last call
++        Emu* e;
++        int audio(int16_t* p, int n) { return e->audio(p, n); }
++    };
++    EmuSource src{a->emu};
+     std::vector<int16_t> fresh(4096 * 2);
+     FILE* dump_in = a->dump.empty() ? nullptr : fopen((a->dump + ".in.raw").c_str(), "wb");
+     FILE* dump_out = a->dump.empty() ? nullptr : fopen((a->dump + ".out.raw").c_str(), "wb");
+@@ -191,43 +200,48 @@ static void out_thread(Alsa* a) {
+                 note_params(pcm);
+             }
+         }
+-        // fast-forward over (the mute let go, kms.ff_mute): what is still queued was made at its speed, and the SPU's
+-        // ring dropped its oldest samples all along (it fills twice as fast as this plays), so the ~60 ms left in it and
+-        // in the stretch buffer are pieces cut apart: played as the sound faded back in, a crackle (BananaLinux #159).
+-        // They go, and the sound starts again from the game's fresh samples once the buffer is full (silent until then)
+-        const bool muted = a->mute.load(std::memory_order_relaxed);
+-        if (was_muted && !muted && a->stretch && a->servo) {
+-            for (int left = a->emu->audio_backlog(); left > 0;) {
+-                const int g = a->emu->audio(fresh.data(), std::min(left, (int)fresh.size() / 2));
+-                if (g <= 0) break;
+-                left -= g;
+-            }
+-            st.reset();
+-            primed = false;
+-            refill = true;
+-            hn = 0;
+-            last[0] = last[1] = 0;
+-        }
+-        was_muted = muted;
+         if (refill && primed) refill = false;
+         int backlog = a->servo || a->stats ? a->emu->audio_backlog() : 0;
+         const int spu_backlog = backlog;
+-        int got, pulled;
+-        if (a->stretch) {
+-            // everything the SPU made comes out (its ring holds only ~43 ms, less than the buffer's target), up to
+-            // four targets queued (one while muted: fast-forward comes back at the usual latency); beyond that the
+-            // SPU's ring drops the oldest
+-            const int keep = a->mute.load(std::memory_order_relaxed) ? 1 : 4;
+-            const int want = keep * a->servo_target + Stretch::kLookahead - st.pending();
+-            pulled = want > 0 ? a->emu->audio(fresh.data(), std::min(want, (int)fresh.size() / 2)) : 0;
+-            if (pulled > 0) st.push(fresh.data(), pulled);
++        int got, pulled = 0;
++        // Fast forward (PA-EMU-028): with its sound on the stretch plays at the game's speed and pitch (everything
++        // the SPU makes comes out every chunk, so its ring never drops a sample, and the tempo follows the queue);
++        // with it off (or at "max", or with audio.stretch off: no stretch, no fast sound) the SPU is drained and the
++        // chunk is silence. Leaving either way drops what was queued (it was made at the wrong speed, pieces cut
++        // apart: played as the sound faded back in, a crackle, BananaLinux #159) and the sound starts again from
++        // fresh samples once the buffer is full. The reset below is that drop, plus the servo's restart: it learns
++        // nothing while fast-forwarding, and restarts clean instead of remembering its speed.
++        const int ff_state = a->ff_state.load(std::memory_order_relaxed);
++        ff.set_fast(ff_state & 0xff, (ff_state & 0x100) != 0 && a->stretch);
++        ff.apply_mode(src, st, fresh.data(), (int)fresh.size() / 2, primed, [&](FastForward::Mode m) {
++            primed = false;
++            refill = m == FastForward::kPlay;  // (faded in by the gain below once primed; in fast/mute ff ramps)
++            if (m == FastForward::kPlay) gain = 0.f;  // (that fade-in starts from silence, never from the old level)
++            hn = 0;
++            last[0] = last[1] = 0;
++            win_us = 0;
++            tempo = skew = rate = sent = 1.0;
++            integ = glide = 0.0;
++            draining = cutting = false;
++            since_primed = 0;
++            a->emu->set_audio_skew(1.0);
++        });
++        if (ff.mode() == FastForward::kFast) {
++            got = ff.fast_chunk(src, st, fresh.data(), (int)fresh.size() / 2, buf.data(), chunk, pulled, backlog);
++            tempo = ff.fast_tempo();
++        } else if (ff.mode() == FastForward::kMute) {
++            got = ff.mute_chunk(src, fresh.data(), (int)fresh.size() / 2, buf.data(), chunk, pulled);
++            backlog = 0;
++            tempo = 1.0;
++        } else if (a->stretch) {
++            got = ff.normal_chunk(src, st, fresh.data(), (int)fresh.size() / 2, buf.data(), chunk, tempo,
++                                  a->servo_target, a->first_prime, a->servo, primed, ever_primed, backlog, pulled);
+             if (dump_in && pulled > 0) fwrite(fresh.data(), 4, pulled, dump_in);
+-            backlog += st.pending() - Stretch::kLookahead;
+-            // at the start and after a pause: silence until the buffer is full, then it plays
+-            if (!primed && a->servo && backlog >= (ever_primed ? a->servo_target : a->first_prime)) primed = ever_primed = true;
+-            got = primed || !a->servo ? st.pull(buf.data(), chunk, tempo) : 0;
+         } else {
+             got = pulled = a->emu->audio(buf.data(), chunk);
++            // No stretch, no priming to wait for: sound comes as it is made. (Without this, a fast-forward's refill
++            // above would never clear here: primed is only set by the stretch branch, and the gain would stay at 0.)
++            if (got > 0) primed = true;
+             if (dump_in && got > 0) fwrite(buf.data(), 4, got, dump_in);
+         }
+         bool hold = true;
+@@ -235,7 +249,7 @@ static void out_thread(Alsa* a) {
+             const int64_t now = mono_us();
+             dry = pulled > 0 || got > 0 ? 0 : (now - last_got_us > 40000 ? 9 : dry);
+             if (pulled > 0 || got > 0) last_got_us = now;
+-            hold = dry > 8 || a->mute.load(std::memory_order_relaxed);
++            hold = dry > 8 || ff.busy();  // (fast-forwarding: the servo holds still and learns nothing)
+             if (dry > 8) primed = false;
+             if (!primed) glide = 0.0, draining = cutting = false;  // (a new start: nothing long is queued)
+             // (sampled every 5 ms, a chunk's time: partial writes below make pulls more frequent while it's short)
+@@ -377,9 +391,11 @@ static void out_thread(Alsa* a) {
+                 st_min = st_max = skew; st_sum = st_back = 0;
+             }
+         }
+-        // muted (fast-forward): faded over ~5 ms each way, so neither end clicks; lowered (the menu over a running
+-        // game) the same way
+-        const float target = a->mute.load(std::memory_order_relaxed) || refill ? 0.f : a->duck.load(std::memory_order_relaxed);
++        // Fading out of play mode toward a mute (fast forward without its sound): the fast-forward ramp, over the
++        // chunk as written (in fast mode fast_chunk already ramped its own). Then the refill and duck fades below:
++        // faded over ~5 ms each way, so neither end clicks; lowered (the menu over a running game) the same way
++        if (ff.mode() == FastForward::kPlay && ff.busy()) ff.ramp(buf.data(), n);
++        const float target = refill ? 0.f : a->duck.load(std::memory_order_relaxed);
+         if (gain != target || target != 1.f)  // (held at a level under 1 every sample is scaled)
+             for (int i = 0; i < n; i++) {
+                 gain = target > gain ? std::min(target, gain + 1.f / 240) : std::max(target, gain - 1.f / 240);
+@@ -528,9 +544,14 @@ void alsa_release(Alsa* a) {
+     alsa_stop(a);
+ }
+ 
+-void alsa_mute(Alsa* a, bool on) {
+-    if (!a || a->mute.exchange(on) == on) return;
+-    Log(LogLevel::Info, "[alsa] game sound %s\n", on ? "faded out (fast-forward)" : "back");
++void alsa_set_fast(Alsa* a, int speed, bool sound) {
++    if (!a) return;
++    // One atomic for both: the speed is set from the emulator's thread and the sound from Party's, and the sound
++    // thread must never read a new speed with the old sound (or the other way round)
++    const int packed = (speed & 0xff) | (sound ? 0x100 : 0);
++    if (a->ff_state.exchange(packed, std::memory_order_relaxed) == packed) return;
++    Log(LogLevel::Info, "[alsa] fast-forward %s%s\n", speed ? (speed == 99 ? "max" : speed == 2 ? "2x" : "3x") : "off",
++        speed ? (sound ? ", with its sound" : ", silent") : "");
+ }
+ 
+ void alsa_duck(Alsa* a, float level) {
+diff --git a/bananads/src/fast_forward.h b/bananads/src/fast_forward.h
+new file mode 100644
+index 0000000..aeb6905
+--- /dev/null
++++ b/bananads/src/fast_forward.h
+@@ -0,0 +1,182 @@
++// Fast forward's sound (PA-EMU-028), for the consoles' sound thread (src/alsa.cpp). The logic is Android's
++// stretch_player.h (set_fast/fast_chunk/apply_mode/ramp), carried over to the ALSA loop: the normal production
++// below is that loop's stretch branch, word for word, and the fast modes sit beside it. Kept apart from the loop
++// so it can be tested against a simulated SPU (tests/fast_forward_test.cpp) without ALSA.
++//
++// With sound, fast forward plays the game's sound at the game's speed and pitch: everything the SPU makes is taken
++// out every chunk and pushed through the time stretch at a tempo that follows the queue (so a game that does not
++// reach the speed still plays whole, at the speed it does reach). Without it (or at "max", 99) the game's sound is
++// read and thrown away. Either way the rate servo learns nothing: the caller holds its updates while this is busy,
++// and every change of mode that drops the queue restarts it (the OnReset hook). Entering fast forward from play is
++// seamless (the same stream, only faster: nothing to drop); every other change fades out over kRamp frames first,
++// then drops what is queued, so neither end clicks and no tail of the old sound survives.
++//
++// Source: int audio(int16_t*, int max_frames) (what the SPU made since the last call).
++#pragma once
++#include <algorithm>
++#include <cstdint>
++
++#include "stretch.h"
++
++namespace bananads {
++
++class FastForward {
++public:
++    enum Mode { kPlay, kFast, kMute };
++    static constexpr int kRamp = 256;        // frames of the fades around fast forward (5 ms at 48 kHz)
++    static constexpr int kAimQueue = 1440;   // 30 ms queued: the fast tempo's aim, and its prime level
++    static constexpr int kStarveChunks = 8;  // chunks with nothing new (8 x 256 frames ~ 43 ms) before silence
++
++    // speed: 0 off, 2 or 3, 99 as fast as it goes. Takes effect from the next chunk
++    void set_fast(int speed, bool sound) {
++        speed_ = speed;
++        want_ = speed == 0 ? kPlay : sound && speed <= 3 ? kFast : kMute;
++    }
++    Mode mode() const { return mode_; }
++    // fast-forwarding, or on the way there or back (fading): the servo holds still and the caller ramps from kPlay
++    bool busy() const { return mode_ != kPlay || want_ != kPlay; }
++    bool starved() const { return starved_; }  // nothing new for ~43 ms: faded out, silent (a pause under fast-forward)
++    double fast_tempo() const { return fast_tempo_; }
++    int queued() const { return queued_; }
++    float gain() const { return gain_; }
++
++    // the gain moves to 1, or to 0 before a change that drops the queue. Applied by the caller to a chunk produced
++    // in play mode while fading out (in fast mode fast_chunk applies it itself; in mute the chunk is silence)
++    void ramp(int16_t* dst, int n) {
++        const float to = mode_ == want_ && mode_ != kMute && !starved_ ? 1.0f : 0.0f;
++        if (gain_ == 1.0f && to == 1.0f) return;
++        for (int i = 0; i < n; i++) {
++            gain_ = to > gain_ ? std::min(to, gain_ + 1.0f / kRamp) : std::max(to, gain_ - 1.0f / kRamp);
++            dst[2 * i] = (int16_t)(dst[2 * i] * gain_);
++            dst[2 * i + 1] = (int16_t)(dst[2 * i + 1] * gain_);
++        }
++    }
++
++    // The mode change, if one is due. on_reset(new_mode) runs when the queue was dropped (the caller restarts its
++    // priming and its servo there); primed_in is the caller's primed flag, inherited by a seamless entry to fast
++    template <class Source, class OnReset>
++    void apply_mode(Source& src, Stretch& st, int16_t* fresh, int fresh_frames, bool primed_in, OnReset&& on_reset) {
++        if (want_ == mode_) return;
++        if (mode_ == kPlay && want_ == kFast) {  // the same stream, only faster: nothing to drop
++            mode_ = kFast;
++            fast_tempo_ = 1.0;
++            primed_ = primed_in;
++            dry_chunks_ = 0;
++            starved_ = false;
++            return;
++        }
++        if (mode_ != kMute && gain_ > 0.0f) return;  // still fading out
++        st.reset();
++        drain(src, fresh, fresh_frames);
++        last_[0] = last_[1] = 0;
++        primed_ = false;
++        gain_ = 0.0f;
++        fast_tempo_ = 1.0;
++        queued_ = 0;
++        dry_chunks_ = 0;
++        starved_ = false;
++        mode_ = want_;
++        on_reset(mode_);
++    }
++
++    // Play mode: the sound thread's stretch branch as it was (everything the SPU made comes out, up to four
++    // targets queued; beyond that the SPU's ring drops the oldest). backlog enters as the SPU's backlog and gains
++    // what the stretch holds, exactly as the loop counted it
++    template <class Source>
++    int normal_chunk(Source& src, Stretch& st, int16_t* fresh, int fresh_frames, int16_t* dst, int n, double tempo,
++                     int servo_target, int first_prime, bool servo, bool& primed, bool& ever_primed, int& backlog,
++                     int& pulled) {
++        const int keep = 4;
++        const int want = keep * servo_target + Stretch::kLookahead - st.pending();
++        pulled = want > 0 ? src.audio(fresh, std::min(want, fresh_frames)) : 0;
++        if (pulled > 0) st.push(fresh, pulled);
++        backlog += st.pending() - Stretch::kLookahead;
++        // at the start and after a pause: silence until the buffer is full, then it plays
++        if (!primed && servo && backlog >= (ever_primed ? servo_target : first_prime)) primed = ever_primed = true;
++        return primed || !servo ? st.pull(dst, n, tempo) : 0;
++    }
++
++    // Fast forward with sound: everything the SPU made comes out (its ring holds ~43 ms, and at 2-3x it fills that
++    // much faster; one pull of fresh_frames empties it, repeated a few times against a burst, never blocking: each
++    // read is at most the ring's contents). The tempo follows the queue, so a game that does not reach the speed
++    // still plays whole
++    template <class Source>
++    int fast_chunk(Source& src, Stretch& st, int16_t* fresh, int fresh_frames, int16_t* dst, int n, int& pulled,
++                   int& backlog) {
++        pulled = 0;
++        for (int i = 0; i < 4; i++) {
++            const int g = src.audio(fresh, fresh_frames);
++            if (g <= 0) break;
++            if (starved_) {  // samples again after a starved stretch: what was queued meanwhile is stale, it goes
++                st.reset();
++                primed_ = false;
++                last_[0] = last_[1] = 0;
++                starved_ = false;
++            }
++            st.push(fresh, g);
++            pulled += g;
++        }
++        // Nothing new for ~43 ms is a pause (the menu, a hold), whatever the caller was told: fade out and go
++        // silent, so a held last sample never buzzes under it. The entry chunk still plays out what the stretch
++        // holds, faded; after that the chunk is exact silence until samples come again
++        if (pulled > 0)
++            dry_chunks_ = 0;
++        else if (++dry_chunks_ >= kStarveChunks)
++            starved_ = true;
++        queued_ = std::max(0, st.pending() - Stretch::kLookahead);
++        backlog = queued_;
++        const int speed = std::clamp(speed_ ? speed_ : 2, 2, 3);
++        const int aim = speed * kAimQueue;
++        if (!primed_ && queued_ >= kAimQueue) primed_ = true;
++        const double t = std::clamp(speed * (double)queued_ / aim, 0.6, speed * 1.25);  // (0.6: the normal servo's floor)
++        fast_tempo_ += 0.15 * (t - fast_tempo_);
++        if (starved_ && dry_chunks_ > kStarveChunks) {
++            std::fill(dst, dst + 2 * n, (int16_t)0);
++            last_[0] = last_[1] = 0;
++            ramp(dst, n);
++            return n;
++        }
++        const int got = primed_ ? st.pull(dst, n, fast_tempo_) : 0;
++        if (got > 0) last_[0] = dst[2 * got - 2], last_[1] = dst[2 * got - 1];
++        for (int i = got; i < n; i++) dst[2 * i] = last_[0], dst[2 * i + 1] = last_[1];
++        ramp(dst, n);
++        // (on the entry chunk got may be short or 0: returning n keeps the caller's hold-the-last-sample fill
++        // from overwriting this fade with the unfaded held sample)
++        return starved_ ? n : got;
++    }
++
++    // Fast forward muted (or at "max"): read and discard everything the SPU makes, so its ring never fills and
++    // nothing old is left when the sound comes back; the chunk is silence
++    template <class Source>
++    int mute_chunk(Source& src, int16_t* fresh, int fresh_frames, int16_t* dst, int n, int& pulled) {
++        pulled = drain(src, fresh, fresh_frames);
++        std::fill(dst, dst + 2 * n, (int16_t)0);
++        queued_ = 0;
++        last_[0] = last_[1] = 0;
++        return n;
++    }
++
++private:
++    template <class Source>
++    int drain(Source& src, int16_t* fresh, int fresh_frames) {
++        int total = 0;
++        for (int i = 0; i < 4; i++) {
++            const int g = src.audio(fresh, fresh_frames);
++            if (g <= 0) break;
++            total += g;
++        }
++        return total;
++    }
++
++    Mode mode_ = kPlay, want_ = kPlay;
++    int speed_ = 0;
++    float gain_ = 1.0f;
++    double fast_tempo_ = 1.0;
++    int queued_ = 0;
++    int16_t last_[2] = {0, 0};
++    bool primed_ = false;  // fast mode's own prime (inherited from play on a seamless entry)
++    int dry_chunks_ = 0;   // consecutive fast chunks the SPU made nothing for
++    bool starved_ = false;  // ~43 ms without samples: faded out and silent until they come again
++};
++
++}  // namespace bananads
+diff --git a/bananads/src/frontend.h b/bananads/src/frontend.h
+index 7006f1f..1dd4d0e 100644
+--- a/bananads/src/frontend.h
++++ b/bananads/src/frontend.h
+@@ -36,7 +36,9 @@ Alsa* alsa_start(Emu& emu, const Config& cfg);
+ void alsa_ui_load(Alsa* a, int id, const int16_t* pcm, int frames, int rate, int channels);
+ void alsa_ui_play(Alsa* a, int id);
+ void alsa_stop(Alsa* a);
+-void alsa_mute(Alsa* a, bool on);
++// fast forward (PA-EMU-028): speed 0 off, 2, 3 or 99; with sound the game keeps playing at its own pitch (silence
++// at "max", or with audio.stretch off)
++void alsa_set_fast(Alsa* a, int speed, bool sound);
+ // Close the device in this process. Banana Lobby uses this when a game ends and the process
+ // stays up, so the library can open the output again. alsa_stop's child would hold it until exit.
+ void alsa_release(Alsa* a);
+@@ -51,7 +53,7 @@ struct AlsaDiag {
+     unsigned period_frames = 0, buffer_frames = 0, rate = 0;
+     std::string device;
+ };
+-void alsa_diag(Alsa* a, AlsaDiag& d);  // the game's sound faded out (fast-forward: sped-up sound is chopped noise), or back
++void alsa_diag(Alsa* a, AlsaDiag& d);
+ void alsa_duck(Alsa* a, float level);  // the game's sound at this level (0-1): lowered under the menu over a running game
+ #endif
+ 
+diff --git a/bananads/src/frontend_fbdev.cpp b/bananads/src/frontend_fbdev.cpp
+index 09799f6..a5a731d 100644
+--- a/bananads/src/frontend_fbdev.cpp
++++ b/bananads/src/frontend_fbdev.cpp
+@@ -729,6 +729,7 @@ struct FbFrontend {
+     // A button may have several jobs (PA-EMU-017): bits of DsButtonAction, 0 or DSB_NONE for none.
+     uint32_t btn_job[DSB_COUNT] = {};
+     std::atomic<int> ff_speed{0};         // fast-forward: 0 off, else the speed (2 or 3; 99: as fast as it goes)
++    std::atomic<bool> ff_sound{true};     // fast-forward's sound (PA-EMU-028: off = silence while it runs)
+     int ff_default = 2;                   // fast-forward's speed when its button toggles it on
+     bool room_session = false;            // launched by a Party room: fast-forward never works (PA-EMU-012)
+     StylusStick stylus_stick = StylusStick::Left;  // PIXELADO_DS_STYLUS (default left on fbdev/muOS)
+@@ -1016,7 +1017,16 @@ struct FbFrontend {
+         emu.set_hold_wait([&] { return held() ? (room_pause(), true) : false; });
+         int touched = -1, ff_cur = 0;
+         while (run.load() && !g_quit && !emu.stopped()) {
+-            if (pause_req.load() || (menu_on && emu.room_hold_others() > 0)) { room_pause(); continue; }
++            if (pause_req.load() || (menu_on && emu.room_hold_others() > 0)) {
++#ifdef BANANADS_ALSA
++                if (ff_cur) {  // (the menu or a hold pauses us: fast-forward's sound stops now, not on resuming)
++                    ff_cur = 0;
++                    alsa_set_fast(snd, 0, ff_sound.load(std::memory_order_relaxed));
++                }
++#endif
++                room_pause();
++                continue;
++            }
+             emu.set_keys(in_keys.load(std::memory_order_relaxed));
+             const int t = in_touch.load(std::memory_order_relaxed);
+             if (t != touched) {
+@@ -1048,6 +1058,9 @@ struct FbFrontend {
+             if (ffs != ff_cur) {
+                 ff_cur = ffs;
+                 pace.set_speed(ffs ? ffs : 1);
++#ifdef BANANADS_ALSA
++                alsa_set_fast(snd, ffs, ff_sound.load(std::memory_order_relaxed));  // (PA-EMU-028)
++#endif
+                 Log(LogLevel::Info, "[fbdev] fast-forward %s\n", ffs ? (ffs == 99 ? "max" : ffs == 2 ? "2x" : "3x") : "off");
+             }
+             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()
+@@ -1671,6 +1684,13 @@ struct FbFrontend {
+             }
+         }
+         void opt_set(const std::string& key, int v) override {
++            if (key == "ff.sound") {   // (PA-EMU-028: applies at once, fast-forwarding or not)
++                f->ff_sound = v != 0;
++#ifdef BANANADS_ALSA
++                alsa_set_fast(f->snd, f->ff_speed.load(std::memory_order_relaxed), v != 0);
++#endif
++                return;
++            }
+             if (key == "screen.layout") {
+                 if (v >= 0 && v < LAY_COUNT) {
+                     f->set_layout(v);
+@@ -1743,6 +1763,9 @@ struct FbFrontend {
+     void open_menu(int start) {
+         holds_cancel();   // (a divider hold ends without a swap when a menu opens, PA-GAME-023)
+         ff_speed = 0;
++#ifdef BANANADS_ALSA
++        alsa_set_fast(snd, 0, ff_sound.load(std::memory_order_relaxed));  // (now, not when the emulator thread resumes)
++#endif
+         emu.mic().blow(0);
+         // Live menu (PA-GAME-016, PARTY-074): with others in the local wireless session our menu does not pause the
+         // game, whether or not the game is in MP mode now. Party draws the menu while the emulator keeps running
+@@ -2001,11 +2024,13 @@ struct FbFrontend {
+             bmenu_init(&h);
+             std::string pfd = cfg.str("party.fd", "");
+             if (pfd.empty() && getenv("PIXELADO_PARTY_FD")) pfd = getenv("PIXELADO_PARTY_FD");
++            if (const char* e = getenv("PIXELADO_FF_SOUND")) ff_sound = e[0] != '0';  // (always, Party or not)
+             if (!pfd.empty()) {
+                 bananads::party_set_toast_image(true);   // (drawn into the framebuffer in every present)
+                 if (stylus_mode_present) bananads::party_set_stylus_mode(true);
+                 if (emu.states_on()) bananads::party_set_states(true, (int)emu.state_version());
+                 if (stylus_mode_present) bananads::party_set_menu_chords(true);  // (MENU opens on release here)
++                bananads::party_set_ff_sound(true);
+                 const bool ok = party_open(atoi(pfd.c_str()), bmenu_game(), h.resume_on, cfg.str("room.gid", ""));
+                 party_channel = ok;
+                 Log(LogLevel::Info, "[fbdev] %s (fd %s)\n",
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 1d35cf9..6eeb2eb 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -96,6 +96,7 @@ static std::atomic<bool> g_quit{false};
+ static std::atomic<bool> g_save{false};  // SIGUSR1: the quit writes the resume state, resume.on_quit or not
+ static std::atomic<bool> g_nosave{false};  // the menu's Quit without saving: no resume state (SIGUSR1's still is)
+ static std::atomic<int> g_ff{0};  // fast-forward: 0 off, else the speed (99: as fast as it goes)
++static std::atomic<bool> g_ff_sound{true};  // fast-forward's sound (PA-EMU-028: off = silence while it runs)
+ static std::atomic<bool> g_ff_blocked{false};  // a room/multiplayer session is active: fast-forward never works (PA-EMU-012)
+ static int g_wake = -1;  // eventfd: a signal or a new frame wakes the presenter
+ 
+@@ -2554,6 +2555,13 @@ struct KmsParty : PartyHost {
+     }
+     void opts_open(int* vol, int* bri, int* fps) override { bmenu_ext_open(vol, bri, fps); }
+     void opt_set(const std::string& key, int v) override {
++        if (key == "ff.sound") {   // (PA-EMU-028: applies at once, fast-forwarding or not)
++            g_ff_sound = v != 0;
++#ifdef BANANADS_ALSA
++            alsa_set_fast(mh->snd, g_ff.load(std::memory_order_relaxed), v != 0);
++#endif
++            return;
++        }
+         if (key == "hud") { set_hud(v != 0); return; }
+         bmenu_ext_set(key.c_str(), v);
+     }
+@@ -2829,12 +2837,18 @@ int run_kms(Emu& emu, const Config& cfg) {
+         start_mark("menu options");
+         bmenu_init(&h);
+         start_mark("menu init");
++        // fast-forward's sound (PA-EMU-028, read before Party's channel opens, Party or not): on by default;
++        // PIXELADO_FF_SOUND=0 turns it off, and the old kms.ff_mute (on: no sound while fast-forwarding) means
++        // the same as ff.sound=0 now
++        if (const char* e = getenv("PIXELADO_FF_SOUND")) g_ff_sound = e[0] != '0';
++        if (cfg.flag("kms.ff_mute", false)) g_ff_sound = false;
+         {   // Pixelado Party runs us as its child: its end of the channel (ROOM-PROTOCOL.md §12.2)
+             std::string pfd = cfg.str("party.fd", "");
+             if (pfd.empty() && getenv("PIXELADO_PARTY_FD")) pfd = getenv("PIXELADO_PARTY_FD");
+             if (!pfd.empty()) {
+                 bananads::party_set_toast_image(g_hud_drawable);   // (the toasts need the HUD's plane here: see hud_drawable)
+                 if (emu.states_on()) bananads::party_set_states(true, (int)emu.state_version());
++                bananads::party_set_ff_sound(true);
+                 const bool ok = party_open(atoi(pfd.c_str()), bmenu_game(), h.resume_on, cfg.str("room.gid", ""));
+                 Log(LogLevel::Info, "[party] %s (fd %s)\n", ok ? "Pixelado Party's channel: the menu is Party's"
+                                                               : "no channel to Pixelado Party: our own menu", pfd.c_str());
+@@ -2952,7 +2966,6 @@ int run_kms(Emu& emu, const Config& cfg) {
+         long script_end = 0;
+         for (const KmsPress& p : script) script_end = std::max(script_end, p.at + p.len);
+         if (!script.empty()) Log(LogLevel::Info, "[kms] kms.input: %zu presses, to frame %ld\n", script.size(), script_end);
+-        const bool ff_mute = cfg.flag("kms.ff_mute", true);
+         // kms.lowlat: the deadline the next frame aims at (0: none yet), and kms.lowlat_pad_us on top of the frames'
+         // measured times (decaying maxima, Display::emu_us and pres_us)
+         long long aim = 0;
+@@ -3020,6 +3033,13 @@ int run_kms(Emu& emu, const Config& cfg) {
+         });
+         while (run.load(std::memory_order_relaxed) && !g_quit && !emu.stopped()) {
+             if (pause_req.load(std::memory_order_acquire) || (menu_on && emu.room_hold_others() > 0)) {
++#ifdef BANANADS_ALSA
++                if (ff) {  // (paused by the menu or a hold: fast-forward's sound stops now, not on resuming;
++                           // ff back to 0 here so the change block below re-applies it when we come back)
++                    ff = 0;
++                    alsa_set_fast(snd, 0, g_ff_sound.load(std::memory_order_relaxed));
++                }
++#endif
+                 room_pause();
+                 continue;
+             }
+@@ -3063,7 +3083,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 ff = f;
+                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
+ #ifdef BANANADS_ALSA
+-                alsa_mute(snd, ff && ff_mute);  // kms.ff_mute (on): no chopped sound while fast-forwarding
++                alsa_set_fast(snd, ff, g_ff_sound.load(std::memory_order_relaxed));  // (PA-EMU-028)
+ #endif
+                 Log(LogLevel::Info, "[kms] fast-forward %s\n", ff ? (ff == 99 ? "max" : ff == 2 ? "2x" : "3x") : "off");
+             }
+diff --git a/bananads/src/partyctl.cpp b/bananads/src/partyctl.cpp
+index f106f9c..e7027c4 100644
+--- a/bananads/src/partyctl.cpp
++++ b/bananads/src/partyctl.cpp
+@@ -46,6 +46,7 @@ bool g_toasts_up = false;
+ bool g_toast_image = false;  // HELLO says toast-image: set by the frontend that can draw them (party_set_toast_image)
+ bool g_stylus_mode = false;   // HELLO says stylus-mode: set by the frontend that has the mode (party_set_stylus_mode)
+ bool g_menu_chords = false;   // HELLO says menu-chords: set where the MENU chords work (party_set_menu_chords)
++bool g_ff_sound = false;      // HELLO says ff-sound: Party shows the "Fast-forward sound" row (party_set_ff_sound)
+ bool g_states = false;        // HELLO says states + statever: set with PIXELADO_STATES_DIR (party_set_states)
+ int g_statever = 0;
+ PartyHost* g_h = nullptr;    // the host of the call in progress (the log and the panel size of what the reader takes)
+@@ -482,10 +483,10 @@ bool party_open(int fd, const std::string& title, int resume, const std::string&
+     pxfdq_clear(&g_fdq);
+     g_fdq = pxfdq{};
+     party_toasts_impl();
+-    char b[160];
+-    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu%s%s%s%s resume=%d", (int)getpid(),
++    char b[256];
++    snprintf(b, sizeof b, "HELLO role=engine engine=ds proto=1 pid=%d caps=pause-own,screen,live-menu%s%s%s%s%s resume=%d", (int)getpid(),
+              g_toast_image ? ",toast-image" : "", g_stylus_mode ? ",stylus-mode" : "", g_menu_chords ? ",menu-chords" : "",
+-             g_states ? ",states" : "", resume);
++             g_ff_sound ? ",ff-sound" : "", g_states ? ",states" : "", resume);
+     if (g_states) {   // (statever rides after resume=%d's field, as its own key=value)
+         char extra[32];
+         snprintf(extra, sizeof extra, " statever=%d", g_statever);
+@@ -693,6 +694,7 @@ pxtoast_queue* party_toasts() { return party_toasts_impl(); }
+ void party_set_toast_image(bool on) { g_toast_image = on; }
+ void party_set_stylus_mode(bool on) { g_stylus_mode = on; }
+ void party_set_menu_chords(bool on) { g_menu_chords = on; }
++void party_set_ff_sound(bool on) { g_ff_sound = on; }
+ void party_set_states(bool on, int statever) {
+     g_states = on;
+     g_statever = statever;
+diff --git a/bananads/src/partyctl.h b/bananads/src/partyctl.h
+index 168f78d..4960330 100644
+--- a/bananads/src/partyctl.h
++++ b/bananads/src/partyctl.h
+@@ -133,5 +133,7 @@ void party_set_states(bool on, int statever);
+ // the frontend says whether the MENU chords work there (HELLO's caps=menu-chords, PA-EMU-024): fbdev only, where
+ // MENU opens on release; on kms F + a button is BananaDS's own hotkeys, so the chords do not serve there
+ void party_set_menu_chords(bool on);
++// the frontend can fast forward with its sound or without (HELLO's caps=ff-sound, PA-EMU-028): call before party_open
++void party_set_ff_sound(bool on);
+ 
+ }  // namespace bananads
+diff --git a/bananads/tests/fast_forward_test.cpp b/bananads/tests/fast_forward_test.cpp
+new file mode 100644
+index 0000000..f545528
+--- /dev/null
++++ b/bananads/tests/fast_forward_test.cpp
+@@ -0,0 +1,349 @@
++// Fast forward's sound (src/fast_forward.h, PA-EMU-028) against a simulated SPU: a 440 Hz tone at 48 kHz stereo,
++// 800 frames a game frame, in a ring of ~43 ms that drops (and counts) what is overwritten unread, as the real
++// SPU's does. The game runs at a given reached speed while fast-forwarding; the player takes 256-frame chunks out,
++// as the ALSA loop does.
++//
++// Scenarios: 2x and 3x with sound (nothing dropped, tone keeps its pitch), games that only reach 1.4x and 0.7x
++// (still play whole), sound off and "max" (silence), the sound setting toggled mid-fast-forward, the four
++// audio.servo x audio.stretch combinations (no permanent mute after fast-forward without the stretch path),
++// samples stopping mid-fast-forward (a pause: faded silence, never a held sample), entry and exit with no step
++// larger than the tone's own, no allocation in the steady fast chunk, and play mode's output identical byte
++// for byte to the d6036c2 sound thread's stretch branch (copied below as the reference).
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <new>
++#include <vector>
++
++#include "fast_forward.h"
++
++using namespace bananads;
++
++static int fails = 0;
++#define CHECK(c)                                                         \
++    do {                                                                 \
++        if (!(c)) {                                                      \
++            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
++            fails++;                                                     \
++        }                                                                \
++    } while (0)
++
++// allocation counting, switched on only around the steady-state chunks
++static std::atomic<long> g_allocs{0};
++static std::atomic<bool> g_counting{false};
++void* operator new(std::size_t n) {
++    if (g_counting.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
++    if (void* p = std::malloc(n)) return p;
++    throw std::bad_alloc();
++}
++void* operator new[](std::size_t n) { return operator new(n); }
++void operator delete(void* p) noexcept { std::free(p); }
++void operator delete[](void* p) noexcept { std::free(p); }
++void operator delete(void* p, std::size_t) noexcept { std::free(p); }
++void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
++
++// the simulated SPU: one game frame (800 samples) at a time into a 2048-frame ring
++struct Spu {
++    static constexpr int kCap = 2048;
++    int16_t ring[2 * kCap] = {};
++    long w = 0, r = 0, dropped = 0;
++    double phase = 0;
++    void frame() {
++        for (int i = 0; i < 800; i++, w++) {
++            const int16_t v = (int16_t)(9000 * std::sin(phase += 2 * M_PI * 440 / 48000));
++            ring[2 * (w % kCap)] = ring[2 * (w % kCap) + 1] = v;
++        }
++        if (w - r > kCap) dropped += w - kCap - r, r = w - kCap;
++    }
++    int backlog() const { return (int)(w - r); }
++    int audio(int16_t* out, int max) {
++        const int n = std::min(max, backlog());
++        for (int i = 0; i < n; i++, r++) {
++            out[2 * i] = ring[2 * (r % kCap)];
++            out[2 * i + 1] = ring[2 * (r % kCap) + 1];
++        }
++        return n;
++    }
++};
++
++// the player as the ALSA loop drives it: production, hold the last sample over a short chunk, the
++// fast-forward ramp on a play-mode chunk that is fading out, and the refill gain (the loop's gain section).
++// servo/stretch are audio.servo/audio.stretch: the loop's stretch path exists only with both on, and the
++// direct path primes itself (got > 0) -- without that, a fast-forward's refill would never clear there
++struct Player {
++    Stretch st;
++    FastForward ff;
++    std::vector<int16_t> fresh = std::vector<int16_t>(4096 * 2);
++    bool primed = false, ever_primed = false;
++    bool servo = true, stretch = true;  // (the loop's a->stretch: servo && audio.stretch)
++    bool refill = false;
++    float gain = 1.f;
++    int ff_speed = 0;
++    bool ff_sound = true;
++    int16_t last[2] = {0, 0};
++    static constexpr int kTarget = 1440, kFirst = 2880;
++    void set_fast(int speed, bool sound) {
++        ff_speed = speed;
++        ff_sound = sound;
++    }
++    int chunk(Spu& src, int16_t* dst, double tempo = 1.0) {
++        if (refill && primed) refill = false;
++        int backlog = src.backlog(), pulled = 0, got;
++        ff.set_fast(ff_speed, ff_sound && stretch);
++        ff.apply_mode(src, st, fresh.data(), (int)fresh.size() / 2, primed, [&](FastForward::Mode m) {
++            primed = false;
++            refill = m == FastForward::kPlay;
++            if (m == FastForward::kPlay) gain = 0.f;
++        });
++        if (ff.mode() == FastForward::kFast)
++            got = ff.fast_chunk(src, st, fresh.data(), (int)fresh.size() / 2, dst, 256, pulled, backlog);
++        else if (ff.mode() == FastForward::kMute)
++            got = ff.mute_chunk(src, fresh.data(), (int)fresh.size() / 2, dst, 256, pulled);
++        else if (stretch)
++            got = ff.normal_chunk(src, st, fresh.data(), (int)fresh.size() / 2, dst, 256, tempo, kTarget, kFirst,
++                                  servo, primed, ever_primed, backlog, pulled);
++        else {
++            got = pulled = src.audio(dst, 256);
++            if (got > 0) primed = true;
++        }
++        if (got > 0) last[0] = dst[2 * got - 2], last[1] = dst[2 * got - 1];
++        for (int i = got; i < 256; i++) dst[2 * i] = last[0], dst[2 * i + 1] = last[1];
++        if (ff.mode() == FastForward::kPlay && ff.busy()) ff.ramp(dst, 256);
++        const float target = refill ? 0.f : 1.f;
++        if (gain != target || target != 1.f)
++            for (int i = 0; i < 256; i++) {
++                gain = target > gain ? std::min(target, gain + 1.f / 240) : std::max(target, gain - 1.f / 240);
++                dst[2 * i] = (int16_t)(dst[2 * i] * gain);
++                dst[2 * i + 1] = (int16_t)(dst[2 * i + 1] * gain);
++            }
++        return got;
++    }
++};
++
++// the reference: src/alsa.cpp's stretch branch at d6036c2, copied (keep 4: never muted outside fast-forward)
++struct RefPlayer {
++    Stretch st;
++    bool primed = false, ever_primed = false;
++    int16_t last[2] = {0, 0};
++    int chunk(Spu& src, int16_t* fresh, int16_t* dst, double tempo) {
++        int backlog = src.backlog();
++        const int keep = 4;
++        const int want = keep * Player::kTarget + Stretch::kLookahead - st.pending();
++        const int pulled = want > 0 ? src.audio(fresh, std::min(want, 4096)) : 0;
++        if (pulled > 0) st.push(fresh, pulled);
++        backlog += st.pending() - Stretch::kLookahead;
++        if (!primed && backlog >= (ever_primed ? Player::kTarget : Player::kFirst)) primed = ever_primed = true;
++        const int got = primed ? st.pull(dst, 256, tempo) : 0;
++        if (got > 0) last[0] = dst[2 * got - 2], last[1] = dst[2 * got - 1];
++        for (int i = got; i < 256; i++) dst[2 * i] = last[0], dst[2 * i + 1] = last[1];
++        return got;
++    }
++};
++
++static void normal_identical() {
++    Spu a, b;
++    Player p;
++    RefPlayer ref;
++    std::vector<int16_t> fresh(4096 * 2), out_a(256 * 2), out_b(256 * 2);
++    double next = 0;
++    long mismatch = 0;
++    for (long t = 0; t < 6 * 48000; t += 256) {
++        while (next <= t / 48.0) a.frame(), b.frame(), next += 1000.0 / 60;
++        const double tempo = t < 2 * 48000 ? 1.0 : t < 3 * 48000 ? 0.85 : t < 4 * 48000 ? 0.95 : 1.0;
++        const int ga = p.chunk(a, out_a.data(), tempo);
++        const int gb = ref.chunk(b, fresh.data(), out_b.data(), tempo);
++        if (ga != gb || std::memcmp(out_a.data(), out_b.data(), 256 * 2 * sizeof(int16_t)) != 0) mismatch++;
++    }
++    printf("  normal play vs d6036c2: %ld chunk mismatches in 6 s (tempos 1 / 0.85 / 0.95 / 1)\n", mismatch);
++    CHECK(mismatch == 0);
++    CHECK(a.dropped == b.dropped);
++}
++
++// one run: fast-forward [2 s, 5 s) at `speed` (the game reaching `reached`), sound as given; the tone must be
++// whole (counted in [3 s, 5 s)), in and out included, and back at full speed after
++static void fast(int speed, bool sound, double reached) {
++    Spu spu;
++    Player p;
++    std::vector<int16_t> buf(256 * 2);
++    double next = 0, last = 0, biggest = 0;
++    long crossings = 0, counted = 0, silent = 0, dropped_before = 0, late_cross = 0, late_count = 0;
++    long allocs = 0;
++    bool have_drop = false;
++    for (long t = 0; t < 8 * 48000; t += 256) {
++        const bool on = t >= 2 * 48000 && t < 5 * 48000;
++        p.set_fast(on ? speed : 0, sound);
++        while (next <= t / 48.0) spu.frame(), next += 1000.0 / 60 / (on ? reached : 1.0);
++        if (t == 2 * 48000) dropped_before = spu.dropped, have_drop = true;
++        g_counting = t >= 3 * 48000 && t < 5 * 48000;
++        const long before = g_allocs.load();
++        p.chunk(spu, buf.data());
++        g_counting = false;
++        allocs += g_allocs.load() - before;
++        for (int i = 0; i < 256; i++) {
++            const double v = buf[2 * i];
++            if (t > 48000) biggest = std::max(biggest, std::fabs(v - last));
++            if (on && t >= 3 * 48000) {
++                counted++;
++                if (last < 0 && v >= 0) crossings++;
++                if (v == 0) silent++;
++            }
++            if (t >= 7 * 48000) {
++                late_count++;
++                if (last < 0 && v >= 0) late_cross++;
++            }
++            last = v;
++        }
++    }
++    const double hz = counted ? crossings * 48000.0 / counted : 0;
++    const double late_hz = late_count ? late_cross * 48000.0 / late_count : 0;
++    const long dropped = have_drop ? spu.dropped - dropped_before : -1;
++    printf("  fast %d (reached %.1f), sound %d: dropped %ld, %.0f Hz in fast-forward, %.0f Hz after, largest step %.0f, allocs %ld\n",
++           speed, reached, (int)sound, dropped, hz, late_hz, biggest, allocs);
++    CHECK(allocs == 0);
++    CHECK(dropped == 0);
++    CHECK(biggest < 9000 * 2 * M_PI * 440 / 48000 * 1.6);
++    CHECK(std::fabs(late_hz - 440) < 9);
++    if (sound && speed <= 3) CHECK(std::fabs(hz - 440) < 9 && silent < counted / 50);
++    else CHECK(counted > 0 && silent == counted);
++}
++
++// the sound setting changed mid-fast-forward: on [2,4), off [4,6), on [6,8), at 2x reached
++static void fast_toggle() {
++    Spu spu;
++    Player p;
++    std::vector<int16_t> buf(256 * 2);
++    double next = 0, last = 0, biggest = 0;
++    long silent = 0, counted = 0, crossings = 0, counted_on = 0;
++    for (long t = 0; t < 9 * 48000; t += 256) {
++        const bool toggling = t >= 2 * 48000;
++        const bool sound = t < 4 * 48000 || t >= 6 * 48000;
++        const bool on = toggling && t < 8 * 48000;
++        p.set_fast(on ? 2 : 0, sound);
++        while (next <= t / 48.0) spu.frame(), next += 1000.0 / 60 / (on ? 2.0 : 1.0);
++        p.chunk(spu, buf.data());
++        for (int i = 0; i < 256; i++) {
++            const double v = buf[2 * i];
++            if (t > 48000) biggest = std::max(biggest, std::fabs(v - last));
++            if (t >= 5 * 48000 && t < 6 * 48000) {
++                counted++;
++                if (v == 0) silent++;
++            }
++            if (t >= 7 * 48000 && t < 8 * 48000) {
++                counted_on++;
++                if (last < 0 && v >= 0) crossings++;
++            }
++            last = v;
++        }
++    }
++    const double hz = counted_on ? crossings * 48000.0 / counted_on : 0;
++    printf("  fast 2x toggled off and on: silent %ld/%ld while off, %.0f Hz after re-enabling, largest step %.0f, dropped %ld\n",
++           silent, counted, hz, biggest, spu.dropped);
++    CHECK(counted > 0 && silent == counted);
++    CHECK(std::fabs(hz - 440) < 9);
++    CHECK(biggest < 9000 * 2 * M_PI * 440 / 48000 * 1.6);
++    CHECK(spu.dropped == 0);
++}
++
++// The four audio.servo x audio.stretch combinations: fast-forward with sound, then muted, then off. In the
++// combinations without the stretch path the loop produces directly and nothing ever primes the stretch buffer,
++// so the refill after fast-forward must clear from the direct production -- or the game stays muted for good
++static void combos() {
++    for (bool servo : {true, false})
++        for (bool stretch_cfg : {true, false}) {
++            Spu spu;
++            Player p;
++            p.servo = servo;
++            p.stretch = servo && stretch_cfg;  // (the loop's a->stretch)
++            std::vector<int16_t> buf(256 * 2);
++            double next = 0, last = 0, biggest = 0;
++            long silent_mute = 0, counted_mute = 0, silent_play = 0, counted_play = 0, cross_play = 0;
++            for (long t = 0; t < 5 * 48000; t += 256) {
++                const bool on = t >= 48000 && t < 3 * 48000;
++                p.set_fast(on ? 2 : 0, t < 2 * 48000);
++                while (next <= t / 48.0) spu.frame(), next += 1000.0 / 60 / (on ? 2.0 : 1.0);
++                p.chunk(spu, buf.data());
++                for (int i = 0; i < 256; i++) {
++                    const double v = buf[2 * i];
++                    if (t > 24000) biggest = std::max(biggest, std::fabs(v - last));
++                    if (t >= 5 * 48000 / 2 && t < 3 * 48000) {
++                        counted_mute++;
++                        if (v == 0) silent_mute++;
++                    }
++                    if (t >= 4 * 48000) {
++                        counted_play++;
++                        if (v == 0) silent_play++;
++                        if (last < 0 && v >= 0) cross_play++;
++                    }
++                    last = v;
++                }
++            }
++            const double hz = counted_play ? cross_play * 48000.0 / counted_play : 0;
++            printf("  servo %d, stretch %d: silent %ld/%ld while muted, %.0f Hz after fast-forward (%ld silent of %ld), largest step %.0f\n",
++                   (int)servo, (int)stretch_cfg, silent_mute, counted_mute, hz, silent_play, counted_play, biggest);
++            CHECK(counted_mute > 0 && silent_mute == counted_mute);
++            CHECK(counted_play > 0 && silent_play < counted_play / 10);
++            CHECK(std::fabs(hz - 440) < 12);
++            CHECK(biggest < 9000 * 2 * M_PI * 440 / 48000 * 1.6);
++        }
++}
++
++// Fast-forwarding while the emulator stops making samples (the menu over us, a hold): after ~43 ms the sound
++// fades out and goes exactly silent -- never the last sample held -- and comes back whole when samples do
++static void starved() {
++    Spu spu;
++    Player p;
++    std::vector<int16_t> buf(256 * 2);
++    double next = 0, last = 0, biggest = 0;
++    long silent = 0, counted = 0, crossings = 0, counted_on = 0, dropped_before = 0, biggest_at = 0;
++    for (long t = 0; t < 8 * 48000; t += 256) {
++        const bool on = t >= 2 * 48000 && t < 6 * 48000;
++        const bool producing = !(t >= 3 * 48000 + 24000 && t < 4 * 48000 + 24000);  // [3.5 s, 4.5 s): paused
++        p.set_fast(on ? 2 : 0, true);
++        if (producing) {
++            while (next <= t / 48.0) spu.frame(), next += 1000.0 / 60 / (on ? 2.0 : 1.0);
++        } else {
++            next = t / 48.0;  // (the paused emulator's clock stops with it; no burst on resuming)
++        }
++        if (t == 2 * 48000) dropped_before = spu.dropped;
++        p.chunk(spu, buf.data());
++        for (int i = 0; i < 256; i++) {
++            const double v = buf[2 * i];
++            if (t > 48000 && std::fabs(v - last) > biggest) biggest = std::fabs(v - last), biggest_at = t + i;
++            if (t >= 4 * 48000 && t < 4 * 48000 + 24000) {
++                counted++;
++                if (v == 0) silent++;
++            }
++            if (t >= 5 * 48000 && t < 6 * 48000) {
++                counted_on++;
++                if (last < 0 && v >= 0) crossings++;
++            }
++            last = v;
++        }
++    }
++    const double hz = counted_on ? crossings * 48000.0 / counted_on : 0;
++    printf("  fast 2x, samples stop for 1 s: silent %ld/%ld while stopped, %.0f Hz after, largest step %.0f (at %.2f s), dropped %ld\n",
++           silent, counted, hz, biggest, biggest_at / 48000.0, spu.dropped - dropped_before);
++    CHECK(counted > 0 && silent == counted);
++    CHECK(std::fabs(hz - 440) < 9);
++    CHECK(biggest < 9000 * 2 * M_PI * 440 / 48000 * 1.6);
++    CHECK(spu.dropped - dropped_before == 0);
++}
++
++int main() {
++    normal_identical();
++    fast(2, true, 2.0);
++    fast(3, true, 3.0);
++    fast(2, true, 1.4);
++    fast(2, true, 0.7);
++    fast(2, false, 2.0);
++    fast(99, true, 5.0);
++    fast_toggle();
++    combos();
++    starved();
++    if (fails) fprintf(stderr, "%d failed\n", fails);
++    else printf("fast forward: all passed\n");
++    return fails ? 1 : 0;
++}
+-- 
+2.56.1
+
